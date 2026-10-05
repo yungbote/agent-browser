@@ -898,6 +898,31 @@ async fn small_damage_is_a_picture_while_any_viewer_draws_no_exact_units() {
     plain.assert_ordered();
 }
 
+/// Exact units spend from their own byte credit, at most the path's rate:
+/// small damage at rest leaves exact, and small damage that keeps coming
+/// past the credit leaves as pictures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_damage_past_the_exact_byte_credit_is_a_picture() {
+    let rig = rig();
+    let mut viewer = Viewer::new(rig.subscribe_exact());
+    viewer.motion().await;
+    viewer.refined().await;
+    // 125 bytes a second: one exact unit, then a debt of seconds.
+    viewer.subscription.set_link_rate(LinkRate {
+        bits_per_second: 1_000,
+        burst_bytes: 64 * 1024,
+    });
+    rig.paint(100, 140, RED);
+    assert!(
+        viewer.unit().await.exact.is_some(),
+        "a key at rest is exact"
+    );
+    rig.paint(100, 140, BLUE);
+    let next = viewer.until_shows(120, BLUE).await;
+    assert!(next.exact.is_none(), "past the credit, a picture");
+    viewer.assert_ordered();
+}
+
 /// Exact units are full-colour pixels, so only a 4:4:4 stream carries them:
 /// a viewer of a subsampled stream that declared them gets pictures, whose
 /// colour a later picture keeps.

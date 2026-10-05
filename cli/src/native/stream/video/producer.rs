@@ -27,8 +27,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use super::policy::{
-    period, rate, Band, CodedSize, LinkRate, Pace, Quality, Refinement, RefinementCredit,
-    RefinementSweep, EXACT_ROWS,
+    period, rate, Band, ByteCredit, CodedSize, LinkRate, Pace, Quality, Refinement,
+    RefinementSweep, EXACT_BITS_PER_SECOND, EXACT_ROWS,
 };
 use super::shown::Shown;
 use super::stages::{self, Stages};
@@ -94,7 +94,14 @@ struct Encoding {
     /// What its viewers show, while every one draws exact units. Only the
     /// capture thread uses it.
     shown: Mutex<Option<Shown>>,
+    /// What exact units may still spend (`affords_exact`). Only the capture
+    /// thread uses it.
+    exact_credit: Mutex<ByteCredit>,
 }
+
+/// Picture buffers per encoding: held by the encoder, queued for it, and
+/// converted into by the capture.
+const BUFFERS: usize = 3;
 
 struct Mailbox {
     /// Buffers the capture side may convert into.
@@ -397,6 +404,7 @@ impl Encoding {
             changed: Condvar::new(),
             motion_bytes: AtomicU32::new(1),
             shown: Mutex::new(None),
+            exact_credit: Mutex::new(ByteCredit::default()),
         }
     }
 
@@ -530,6 +538,19 @@ impl Encoding {
         ))
     }
 
+    /// Whether exact units have byte credit for one more: they spend at most
+    /// `EXACT_BITS_PER_SECOND`, or the slowest viewer's path rate if lower.
+    fn affords_exact(&self) -> bool {
+        let now = Instant::now();
+        lock(&self.exact_credit).due(self.exact_rate(), now) <= now
+    }
+
+    fn exact_rate(&self) -> u32 {
+        self.link_rate().map_or(EXACT_BITS_PER_SECOND, |rate| {
+            rate.bits_per_second.min(EXACT_BITS_PER_SECOND)
+        })
+    }
+
     /// Whether this encoding has viewers and every one draws exact units.
     fn exact_viewers(&self) -> bool {
         let subscribers = lock(&self.subscribers);
@@ -586,6 +607,7 @@ impl Encoding {
             return;
         };
         unit.wire_bytes = wire_bytes;
+        lock(&self.exact_credit).spent(self.exact_rate(), wire_bytes, Instant::now());
         self.publish(Arc::new(unit));
     }
 
@@ -623,17 +645,25 @@ impl Encoding {
             let change = lock(&self.shown)
                 .as_mut()
                 .and_then(|shown| shown.change(pixels, stride, capture.visible, rows));
-            if let Some(change) = change {
-                mailbox.behind = false;
-                mailbox.unsent = None;
+            match change {
                 // Damage that changed nothing the viewer shows owes no unit.
-                if let Some(rect) = change {
+                Some(None) => {
+                    mailbox.behind = false;
+                    mailbox.unsent = None;
+                    return;
+                }
+                // Small damage that keeps coming past the byte credit is
+                // motion: it leaves as a picture.
+                Some(Some(rect)) if self.affords_exact() => {
+                    mailbox.behind = false;
+                    mailbox.unsent = None;
                     mailbox.pace.took(capture.read, period);
                     mailbox.exact_since_held = true;
                     drop(mailbox);
                     self.publish_exact(capture, reply, pixels, rect, coded);
+                    return;
                 }
-                return;
+                _ => {}
             }
         }
         let Some(mut buffer) = mailbox.free.pop() else {
@@ -710,7 +740,7 @@ impl Encoding {
         &self,
         holds: bool,
         refinement: &Refinement,
-        credit: &mut RefinementCredit,
+        credit: &mut ByteCredit,
         geometry: &dyn Fn() -> Instant,
     ) -> Option<Work> {
         let mut mailbox = lock(&self.mailbox);
@@ -1056,7 +1086,7 @@ fn encode_loop(producer: Weak<Inner>, encoding: Arc<Encoding>) {
     let mut encoder: Option<Box<dyn VideoEncoder>> = None;
     let mut held: Option<(Buffer, Capture)> = None;
     let mut refinement = Refinement::default();
-    let mut credit = RefinementCredit::default();
+    let mut credit = ByteCredit::default();
     let mut sweep: Option<RefinementSweep> = None;
     let mut native_key_bytes = 0usize;
     // The rows the stream shows below the still target: each unit of motion

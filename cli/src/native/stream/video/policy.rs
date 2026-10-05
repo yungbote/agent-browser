@@ -163,12 +163,19 @@ pub(super) const STILL_AFTER: Duration = Duration::from_millis(30);
 /// a hover changes fewer. Agreed with fe-browser-media until their decode and
 /// composite are measured; a 96-row band of the window codes in about 2 ms.
 pub(super) const EXACT_ROWS: u32 = 128;
+/// The most exact units spend, in bits per second (less on a slower path):
+/// small damage that comes bigger or faster than this is motion, which a
+/// picture codes for a fraction of the bytes. Typing (a key every 100 ms,
+/// a glyph 1.4 to 2.9 KB as PNG) spends a quarter of it.
+pub(super) const EXACT_BITS_PER_SECOND: u32 = 1_000_000;
 
-/// One refinement quantum of byte credit. An indivisible update can cost
-/// more than a quantum; its complete cost becomes debt, never an increased
-/// allowance or an excuse to queue further updates.
+/// Byte credit at a path's rate, held to one quantum (a fortieth of a
+/// second's bytes): refinement steps and exact units each spend their own.
+/// An indivisible update can cost more than a quantum; its complete cost
+/// becomes debt, never an increased allowance or an excuse to queue further
+/// updates.
 #[derive(Debug, Default)]
-pub(super) struct RefinementCredit {
+pub(super) struct ByteCredit {
     accounted: Option<Instant>,
     credit: f64,
     rate: Option<u32>,
@@ -225,7 +232,7 @@ impl RefinementSweep {
     }
 }
 
-impl RefinementCredit {
+impl ByteCredit {
     fn accrue(&mut self, rate: u32, now: Instant) {
         if let Some(at) = self.accounted {
             self.credit += now.saturating_duration_since(at).as_secs_f64()
@@ -590,7 +597,7 @@ mod tests {
     #[test]
     fn refinement_credit_charges_the_whole_indivisible_unit_and_never_ratchets_its_allowance() {
         let now = Instant::now();
-        let mut credit = RefinementCredit::default();
+        let mut credit = ByteCredit::default();
         assert_eq!(credit.due(500_000, now), now);
         credit.spent(500_000, 10_000, now);
         let at = credit.due(500_000, now);
@@ -614,7 +621,7 @@ mod tests {
     #[test]
     fn lowering_a_refinement_rate_does_not_erase_outstanding_byte_debt() {
         let now = Instant::now();
-        let mut credit = RefinementCredit::default();
+        let mut credit = ByteCredit::default();
         credit.spent(8_000_000, 50_000, now);
         assert_eq!(
             credit.due(1_000_000, now).duration_since(now),
