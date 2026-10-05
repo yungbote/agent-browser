@@ -180,6 +180,18 @@ async fn rest(received: &mut mpsc::UnboundedReceiver<Seen>, all: &mut Vec<Seen>)
     .expect("the picture comes to rest");
 }
 
+/// This process's CPU time so far (every thread's user and system time).
+fn process_cpu_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    // The fields after the command's closing parenthesis; utime and stime
+    // are the 14th and 15th fields of the whole line.
+    let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+    let ticks: f64 = fields[11].parse::<f64>().unwrap() + fields[12].parse::<f64>().unwrap();
+    // SAFETY: sysconf reads a constant of the running system.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    ticks * 1000.0 / per_second
+}
+
 fn stats(values: &[f64]) -> Value {
     if values.is_empty() {
         return json!({"n": 0});
@@ -1061,6 +1073,8 @@ async fn e2e_native_input_latency_stages() {
     rest(&mut received, &mut all).await;
     super::video::stages::logged::take();
     super::video::stages::logged::layouts();
+    measured::take();
+    let cpu_from = process_cpu_ms();
     let dragged_from = monotonic_us();
     let mut steps = Vec::new();
     for pass in 0..6 {
@@ -1078,6 +1092,8 @@ async fn e2e_native_input_latency_stages() {
     }
     let released = monotonic_us();
     let drag = gather(&mut received, Duration::from_millis(1500)).await;
+    let cpu_ms = process_cpu_ms() - cpu_from;
+    let (drag_encoded, drag_converted) = measured::take();
     let lines = super::video::stages::logged::take();
     let layouts = super::video::stages::logged::layouts();
     let units: Vec<(&Value, u64)> = drag
@@ -1174,6 +1190,14 @@ async fn e2e_native_input_latency_stages() {
             "presentations": steps.len(),
             "layouts": laid_out.len(),
             "layoutsShown": read_after_layout.len(),
+            // This process's CPU over the drag and its 1.5 s settle (the
+            // producer's capture, conversion and encode threads among it;
+            // Chrome and the helper are other processes), and how many
+            // captures were converted against how many were coded.
+            "processCpuMs": cpu_ms,
+            "conversions": drag_converted.len(),
+            "conversionMsTotal": drag_converted.iter().map(|each| each.convert.as_secs_f64() * 1000.0).sum::<f64>(),
+            "encodes": drag_encoded.len(),
             "pictures": during.len(),
             "picturesPerSecond": during.len() as f64 / ((released - dragged_from) as f64 / 1e6),
             "keyUnits": units.iter().filter(|(header, _)| header["key"] == true).count(),
