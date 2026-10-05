@@ -475,6 +475,8 @@ agent-browser state clean --older-than <days>  # Delete old states
 
 In an owned window (`AGENT_BROWSER_WINDOW_STREAM=1`), `open` and `navigate` use Chrome's address bar, and back, forward and reload use native keyboard shortcuts. Input follows the existing custody and interruption rules; navigation waits for the requested main-frame document, including redirects and fragment changes. A busy page or its focused password field does not block browser controls. Ordinary page typing keeps its secret-field checks. Headless and external CDP browsers keep their existing navigation adapter.
 
+In an owned window, `tab close` selects the tab with Chrome's own keys and presses Ctrl+W, as a person closes it. A page that asks before it is left closes once its dialog is accepted: the daemon accepts it unless `AGENT_BROWSER_NO_AUTO_DIALOG` is set, in which case the close fails with `browser_tab_close_held` and the tab stays open until `dialog accept` (`dialog dismiss` keeps it). While the page is one of Chrome's error pages (a `chrome-error:` document: a failed load, or a certificate, Safe Browsing or HTTPS-only warning), every agent press and key is refused with `browser_error_page`, whose `data` names `failedUrl` and `netError`; nothing is sent. Navigation (`open`, `back`, `forward`, `reload` and the tab commands) still works there, and proceeding past a warning is the person's decision. A failed `open` reports its net error once Chrome's error page has committed.
+
 ```bash
 agent-browser back                    # Go back
 agent-browser forward                 # Go forward
