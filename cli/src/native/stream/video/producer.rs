@@ -279,6 +279,9 @@ impl Producer {
         if let Some(failure) = &state.failed {
             return Err(VideoError::Unavailable(failure.clone()));
         }
+        // An encoding that failed has stopped and serves no one: a viewer of
+        // its codec starts a new one.
+        state.encodings.retain(|encoding| !encoding.stopped());
         let encoding = match state
             .encodings
             .iter()
@@ -407,6 +410,10 @@ impl Encoding {
     fn stop(&self) {
         lock(&self.mailbox).stop = true;
         self.changed.notify_all();
+    }
+
+    fn stopped(&self) -> bool {
+        lock(&self.mailbox).stop
     }
 
     fn fail(&self, reason: &str) {
