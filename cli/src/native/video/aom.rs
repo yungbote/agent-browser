@@ -70,13 +70,7 @@ mod control {
     pub(super) const SUPERBLOCK_SIZE: c_int = 56;
     pub(super) const ENABLE_CDEF: c_int = 58;
     pub(super) const ENABLE_ORDER_HINT: c_int = 79;
-    pub(super) const ENABLE_FILTER_INTRA: c_int = 98;
-    pub(super) const ENABLE_SMOOTH_INTRA: c_int = 99;
-    pub(super) const ENABLE_PAETH_INTRA: c_int = 100;
-    pub(super) const ENABLE_CFL_INTRA: c_int = 101;
     pub(super) const ENABLE_PALETTE: c_int = 104;
-    pub(super) const ENABLE_ANGLE_DELTA: c_int = 106;
-    pub(super) const ENABLE_DIAGONAL_INTRA: c_int = 141;
     pub(super) const DELTAQ_MODE: c_int = 107;
     pub(super) const COEFF_COST_UPD_FREQ: c_int = 126;
     pub(super) const MODE_COST_UPD_FREQ: c_int = 127;
@@ -579,25 +573,15 @@ impl AomEncoder {
         // make scrolled text 29x and key units 31% smaller; 128x128
         // superblocks, no CDEF and frozen cost tables cut 10-20% of the CPU
         // for 1% more bytes. Speeds 9, 10 and 11 cost the same here.
-        // Screen content is coded by the palette and the plain directional
-        // predictors; searching the filter, smooth, Paeth, chroma-from-luma,
-        // angle-delta and diagonal predictors as well made a key unit two to
-        // three times as slow for no bytes: 326 instead of 762 ms on a page
-        // of text at 2048x2048, 341 instead of 922 at 2816x2048 (the drag's
-        // size class), and 159 instead of 239 ms on the rendered app page for
-        // 1% more bytes and 0.4 dB less at the motion quantizer. Pictures of
-        // motion, whole page changes included, cost the same either way
-        // (`a_key_unit_by_coded_size_and_intra_tools`, `a_whole_page_change`).
+        // The intra predictors stay libaom's to choose: turning off the
+        // filter, smooth, Paeth, chroma-from-luma, angle-delta and diagonal
+        // ones changed neither key units nor whole page changes on libaom
+        // 3.12.1, the workspace image's (`a_key_unit_by_coded_size_and_intra_tools`
+        // and `a_whole_page_change` in image 978c7013986c).
         for (id, value) in [
             (control::CPU_USED, MOTION_SPEED),
             (control::TUNE_CONTENT, CONTENT_SCREEN),
             (control::ENABLE_PALETTE, 1),
-            (control::ENABLE_FILTER_INTRA, 0),
-            (control::ENABLE_SMOOTH_INTRA, 0),
-            (control::ENABLE_PAETH_INTRA, 0),
-            (control::ENABLE_CFL_INTRA, 0),
-            (control::ENABLE_ANGLE_DELTA, 0),
-            (control::ENABLE_DIAGONAL_INTRA, 0),
             (control::SUPERBLOCK_SIZE, SUPERBLOCK_128),
             (control::ENABLE_CDEF, 0),
             (control::COEFF_COST_UPD_FREQ, COST_UPDATE_OFF),

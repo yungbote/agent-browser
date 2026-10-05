@@ -583,20 +583,20 @@ fn a_typed_key_by_coded_size_region_and_threads() {
 }
 
 /// A key unit's time and size by coded size and intra tools, on a synthetic
-/// page of text: the encoder's own configuration, every intra predictor it
-/// leaves out searched again (`aomcx.h` 98-101, 106, 141), and without the
-/// palette (104) or intra block copy (105). Speed 11 and the quantizer
-/// changed it little. `VIDEO_BENCH_OUT` names a file for the results.
+/// page of text: the encoder's own configuration, the filter, smooth, Paeth,
+/// chroma-from-luma, angle-delta and diagonal predictors left out (`aomcx.h`
+/// 98-101, 106, 141), and without the palette (104) or intra block copy
+/// (105). Speed 11 and the quantizer changed it little. `VIDEO_BENCH_OUT`
+/// names a file for the results.
 #[test]
 #[ignore = "measurement harness"]
 fn a_key_unit_by_coded_size_and_intra_tools() {
     let mut results = Vec::new();
-    let every_predictor: &[(i32, i32)] =
-        &[(98, 1), (99, 1), (100, 1), (101, 1), (106, 1), (141, 1)];
+    let restricted: &[(i32, i32)] = &[(98, 0), (99, 0), (100, 0), (101, 0), (106, 0), (141, 0)];
     for (width, height) in [(2048usize, 2048usize), (2816, 2048)] {
         for (name, controls) in [
             ("encoder", &[][..]),
-            ("everyPredictor", every_predictor),
+            ("restrictedPredictors", restricted),
             ("noPalette", &[(104, 0)][..]),
             ("noIntraBlockCopy", &[(105, 0)][..]),
         ] {
