@@ -853,7 +853,7 @@ fn attribute(typed: &[Typed], lines: &[Value], arrivals: &HashMap<u64, u64>) -> 
     ];
     let mut samples: Vec<Vec<f64>> = vec![Vec::new(); STAGES.len()];
     let (mut totals, mut missing, mut waiting) = (Vec::new(), 0, 0);
-    let mut marked = Vec::new();
+    let (mut marked, mut units) = (Vec::new(), Vec::new());
     let field = |line: &Value, name: &str| line[name].as_u64().unwrap();
     for key in typed {
         let Some(line) = lines
@@ -900,6 +900,10 @@ fn attribute(typed: &[Typed], lines: &[Value], arrivals: &HashMap<u64, u64>) -> 
             samples[stage].push(ms(pair[1].saturating_sub(pair[0])));
         }
         marked.push(marks.map(|mark| mark - key.sent));
+        units.push(json!({
+            "exact": line["quality"] == "exact",
+            "rows": [line["rowsTop"], line["rowsBottom"]],
+        }));
         totals.push(ms(arrival - key.sent));
     }
     let mut stages = serde_json::Map::new();
@@ -917,6 +921,9 @@ fn attribute(typed: &[Typed], lines: &[Value], arrivals: &HashMap<u64, u64>) -> 
         // Each key's marks in µs after its send, in `STAGES` order with the
         // send first: for recomputing the table.
         "marksUs": marked,
+        // The unit that showed each key: exact or a picture, and the rows it
+        // carried (other damage in the same capture shows here).
+        "units": units,
     })
 }
 
@@ -992,15 +999,20 @@ async fn e2e_native_input_latency_stages() {
     rest(&mut received, &mut all).await;
     super::video::stages::logged::take();
 
+    // Keys a phase; more pool into steadier percentiles across runs.
+    let keys: usize = std::env::var("LATENCY_KEYS")
+        .ok()
+        .and_then(|keys| keys.parse().ok())
+        .unwrap_or(40);
     let mut phases = serde_json::Map::new();
     for (name, plan) in [
         (
             "probePace",
-            (40, Pace::AfterPicture(Duration::from_millis(300))),
+            (keys, Pace::AfterPicture(Duration::from_millis(300))),
         ),
         (
             "everyHundredTenMs",
-            (40, Pace::Every(Duration::from_millis(110))),
+            (keys, Pace::Every(Duration::from_millis(110))),
         ),
     ] {
         let from = all.len();
@@ -1043,7 +1055,7 @@ async fn e2e_native_input_latency_stages() {
     let typed_text = command(&mut state, json!({"action":"evaluate","script":"n"})).await["result"]
         .as_u64()
         .unwrap();
-    assert_eq!(typed_text, 80, "every key reached the page");
+    assert_eq!(typed_text as usize, 2 * keys, "every key reached the page");
 
     // A dock drag: 300 CSS px out and back, one size a frame, three times.
     rest(&mut received, &mut all).await;
