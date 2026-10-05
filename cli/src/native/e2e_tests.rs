@@ -20,6 +20,7 @@ use super::actions::{
     close_current_browser, execute_command, maybe_autosave_restore_state, DaemonState,
 };
 
+#[track_caller]
 fn assert_success(resp: &Value) {
     assert_eq!(
         resp.get("success").and_then(|v| v.as_bool()),
@@ -558,6 +559,7 @@ async fn e2e_semantic_landing_text_only_result_and_redaction() {
     assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
 }
 
+#[track_caller]
 fn assert_error_code(resp: &Value, code: &str) {
     assert_eq!(
         resp.get("success").and_then(Value::as_bool),
