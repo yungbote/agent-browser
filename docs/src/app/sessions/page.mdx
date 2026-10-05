@@ -126,6 +126,28 @@ The profile directory stores:
 - Browser cache
 - Login sessions
 
+## Browser host profile custody
+
+On a browser host (`AMBIT_WORKSPACE_ROLE=browser_host`), the daemon keeps one managed Chrome profile in `~/.agent-browser/profile-host` (mode 0700), and every launch uses it once one is installed. The host's private session moves it as one file, a profile unit; the caller seals and stores it. These commands are not MCP tools, and outside a browser host they are refused with `profile_not_a_browser_host`.
+
+```bash
+# Install a unit (or an empty profile) before the browser first starts
+agent-browser profile import --archive /tmp/unit.tar --json
+agent-browser profile import --fresh --json
+
+# The unit of the last graceful stop, without touching the running browser
+agent-browser profile export --archive /tmp/unit.tar --json
+
+# Quit the browser gracefully first (when the host ends)
+agent-browser profile export --archive /tmp/unit.tar --stop --json
+```
+
+- `import` replaces the profile only while no browser runs on it, after the unit's digest and every structure rule held; the archive file is removed whatever the outcome. The first launch after it restores the last session, so session cookies survive, and the unit holds no tabs.
+- Every graceful stop of the browser (hand-back from sign-in, `close`, the daemon's shutdown) packs the stopped profile. `export` copies that unit into a new 0600 file and answers `bytes`, `sha256`, the `manifest` and `entries` (one per origin holding cookies or IndexedDB, with `lastAccessedAt` and `expiresAt`, never a cookie's name or value); it answers `{"none":true}` when no graceful stop happened since the install. With `--stop`, a stop that had to be forced is refused (`profile_stop_forced`).
+- The unit (`ambit.browser-profile.v1`) is a POSIX tar of directories and regular files under `profile/`, sorted, behind a manifest whose `sha256` covers every byte after it, at most 256 MiB. Caches, crash and metrics files, Chrome's singleton files and the session (`Default/Sessions`, `Default/Session Storage`) are left out. A unit last used by a newer Chrome major than the host's is refused (`profile_chrome_newer`).
+- `profile forget --site <site>...` (removing sites from the running browser) and `import --forget-site` are refused with `profile_forget_unavailable` until the driver can prove a site's storage inventory in an installed profile.
+- A refusal carries its `code` (`profile_browser_running`, `profile_busy`, `profile_archive_unavailable`, `profile_unit_too_large`, `profile_unit_invalid`, `profile_digest_mismatch`, `profile_chrome_unavailable`, `profile_failed`) and a sentence that names a rule, never a value from the profile.
+
 ## Import auth from your browser
 
 If you are already logged in to a site in Chrome, you can grab that auth state and reuse it in agent-browser. This is the fastest way to bypass login flows, OAuth, SSO, or 2FA.

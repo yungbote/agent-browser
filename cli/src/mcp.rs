@@ -8,6 +8,9 @@
 //! `requireDaemon` delegates to --require-daemon. The foreground `daemon`
 //! command is intentionally omitted: a host supervisor owns its process and
 //! stdio lifetime, which cannot be represented by a bounded MCP tool call.
+//! The `profile import|export|forget` commands are intentionally omitted too:
+//! they move a browser host's whole profile, sign-ins included, and only the
+//! host's private session may run them, never a model's tool call.
 //! `requireSandbox` preserves the same daemon-owned Chrome launch policy.
 //! Host termination cancels active tool commands and pending Chrome startup
 //! without retrying the launch, and gives state saving a
