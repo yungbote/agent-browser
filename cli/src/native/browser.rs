@@ -217,6 +217,8 @@ pub(crate) fn error_code(error: &str) -> Option<&str> {
             | "browser_controlled_by_user"
             | "browser_effect_refused"
             | "browser_observation_stale"
+            | TAB_CLOSE_HELD
+            | super::error_pages::ERROR_PAGE
     ) || code.starts_with("webmcp_")
         || code.starts_with("browser_operation_");
     coded.then_some(code)
@@ -787,6 +789,9 @@ pub const TAB_GONE: &str = "tab_gone";
 pub const TAB_CLOSED_DURING_COMMAND: &str = "tab_closed_during_command";
 /// Code of the refusal of a tab reference that names no open tab.
 pub const TAB_NOT_FOUND: &str = "tab_not_found";
+/// Code of a native tab close the page held open behind its leave dialog,
+/// which the agent answers (contract browser-agent-input section 2).
+pub(crate) const TAB_CLOSE_HELD: &str = "browser_tab_close_held";
 
 /// `target <id>, last url <url>`, or `target <id>` when no URL is known.
 fn gone_tab(target_id: &str, last_url: &str) -> String {
@@ -2558,7 +2563,7 @@ impl BrowserManager {
                     && event.session_id.as_deref() == Some(session_id.as_str())
                     && event.params["type"] == "beforeunload"
                 {
-                    return Err("browser_tab_close_held: The page asks before it is left and its dialog is open; the tab is still open. Accept or dismiss the dialog.");
+                    return Err(format!("{TAB_CLOSE_HELD}: The page asks before it is left and its dialog is open; the tab is still open. Accept or dismiss the dialog."));
                 }
             }
         })
@@ -5152,6 +5157,14 @@ pub(crate) mod tests {
             (
                 format!("{}: The program failed before it issued any Playwright call. TimeoutError: page.waitForEvent: Timeout 200ms exceeded while waiting for event \"popup\"", crate::native::playwright::PROGRAM_ERROR),
                 "browser_program_error",
+            ),
+            (
+                format!("{TAB_CLOSE_HELD}: The page asks before it is left; a timeout would not close it"),
+                TAB_CLOSE_HELD,
+            ),
+            (
+                format!("{}: Chrome's error page for https://timeout.test/ is showing", crate::native::error_pages::ERROR_PAGE),
+                crate::native::error_pages::ERROR_PAGE,
             ),
         ] {
             assert_eq!(error_code(&error), Some(code), "{error}");
