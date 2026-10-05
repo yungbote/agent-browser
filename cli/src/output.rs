@@ -3691,6 +3691,43 @@ Examples:
 "##
         }
 
+        "profile" => {
+            r##"
+agent-browser profile - A browser host's profile custody
+
+Usage:
+  agent-browser profile import (--archive <file> | --fresh) [--forget-site <site>]...
+  agent-browser profile export --archive <file> [--stop]
+  agent-browser profile forget --site <site>...
+
+Runs only where AMBIT_WORKSPACE_ROLE=browser_host, in the host's private
+session; it is not an MCP tool. The daemon keeps one managed Chrome profile
+in ~/.agent-browser/profile-host (mode 0700), which every launch uses once
+one is installed.
+
+  import   Installs a profile unit (or an empty profile with --fresh) while
+           no browser runs on it. The archive is checked against its digest
+           and every structure rule before it replaces anything, and removed.
+  export   Writes the unit of the browser's last graceful stop into a new
+           0600 file and answers its size, sha256, manifest and the origins
+           it holds. --stop quits the browser first; a forced stop refuses.
+  forget   Removes sites from the running browser (not yet available).
+
+Refusals carry a code: profile_not_a_browser_host, profile_browser_running,
+profile_busy, profile_archive_unavailable, profile_unit_too_large,
+profile_unit_invalid, profile_digest_mismatch, profile_chrome_newer,
+profile_chrome_unavailable, profile_forget_unavailable, profile_stop_forced,
+profile_failed.
+
+Global Options:
+  --json               Output as JSON
+
+Examples:
+  agent-browser profile import --archive /tmp/unit.tar --json
+  agent-browser profile export --archive /tmp/unit.tar --stop --json
+"##
+        }
+
         "chat" => {
             r##"
 agent-browser chat - Natural language browser control via AI
@@ -4171,6 +4208,7 @@ Setup:
   doctor [--fix]             Diagnose install; auto-clean stale files
   dashboard start            Start the observability dashboard
   profiles                   List available Chrome profiles
+  profile <import|export>    Browser host profile custody (host only)
 
 Snapshot Options:
   -i, --interactive          Only interactive elements
