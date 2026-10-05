@@ -36,6 +36,7 @@ pub mod interaction;
 pub mod network;
 pub(crate) mod output_file;
 pub(crate) mod playwright;
+pub(crate) mod profile_host;
 #[allow(dead_code)]
 pub mod policy;
 #[allow(dead_code)]

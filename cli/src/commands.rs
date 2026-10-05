@@ -331,6 +331,77 @@ fn parse_cookie_header(header: &str) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+/// `profile import|export|forget`: a browser host's profile custody, run by
+/// its daemon (contract `browser-profile-custody.md`). Archive paths are made
+/// absolute here, since the daemon's working directory is its own.
+fn parse_profile(rest: &[&str], id: String) -> Result<Value, ParseError> {
+    const VALID: &[&str] = &["import", "export", "forget"];
+    const IMPORT: &str = "profile import (--archive <file> | --fresh) [--forget-site <site>]...";
+    const EXPORT: &str = "profile export --archive <file> [--stop]";
+    const FORGET: &str = "profile forget --site <site>...";
+    let mut archive: Option<String> = None;
+    let (mut fresh, mut stop, mut sites) = (false, false, Vec::new());
+    let (verb, usage, flags) = match rest.first().copied() {
+        Some("import") => ("import", IMPORT, &["--archive", "--fresh", "--forget-site"][..]),
+        Some("export") => ("export", EXPORT, &["--archive", "--stop"][..]),
+        Some("forget") => ("forget", FORGET, &["--site"][..]),
+        Some(other) => {
+            return Err(ParseError::UnknownSubcommand {
+                subcommand: other.to_string(),
+                valid_options: VALID,
+            })
+        }
+        None => {
+            return Err(ParseError::MissingArguments {
+                context: "profile".to_string(),
+                usage: "profile <import|export|forget>",
+            })
+        }
+    };
+    let invalid = |message: String| ParseError::InvalidValue { message, usage };
+    let mut words = rest[1..].iter();
+    while let Some(&word) = words.next() {
+        if !flags.contains(&word) {
+            return Err(invalid(format!("profile {verb} does not take {word}")));
+        }
+        match word {
+            "--fresh" => fresh = true,
+            "--stop" => stop = true,
+            flag => {
+                let value = words
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| invalid(format!("{flag} needs a value")))?;
+                if flag == "--archive" {
+                    if archive.is_some() {
+                        return Err(invalid("--archive is given once".to_string()));
+                    }
+                    let absolute = std::path::absolute(value)
+                        .map_err(|_| invalid("--archive is not a usable path".to_string()))?;
+                    archive = Some(absolute.to_string_lossy().into_owned());
+                } else {
+                    sites.push(value.to_string());
+                }
+            }
+        }
+    }
+    match verb {
+        "import" if archive.is_some() == fresh => Err(invalid(
+            "profile import takes exactly one of --archive and --fresh".to_string(),
+        )),
+        "import" => Ok(json!({ "id": id, "action": "profile_import", "archive": archive,
+            "fresh": fresh, "forgetSites": sites })),
+        "export" => match archive {
+            Some(archive) => {
+                Ok(json!({ "id": id, "action": "profile_export", "archive": archive, "stop": stop }))
+            }
+            None => Err(invalid("profile export needs --archive".to_string())),
+        },
+        _ if sites.is_empty() => Err(invalid("profile forget needs --site".to_string())),
+        _ => Ok(json!({ "id": id, "action": "profile_forget", "sites": sites })),
+    }
+}
+
 pub fn parse_command(args: &[String], flags: &Flags) -> Result<Value, ParseError> {
     parse_command_with_input(args, flags, None)
 }
@@ -1879,6 +1950,7 @@ fn parse_command_inner(
         },
 
         // === State ===
+        "profile" => parse_profile(&rest, id),
         "state" => {
             const VALID: &[&str] = &["save", "load", "list", "clear", "show", "clean", "rename"];
             match rest.first().copied() {
@@ -3676,6 +3748,55 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    // === Profile custody (browser host) ===
+
+    #[test]
+    fn profile_commands_reach_the_daemon_with_absolute_archives() {
+        let flags = default_flags();
+        let import = parse_command(
+            &args("profile import --archive unit.tar --forget-site a.test --forget-site b.test"),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(import["action"], "profile_import");
+        assert_eq!(
+            import["archive"],
+            std::env::current_dir().unwrap().join("unit.tar").to_str().unwrap()
+        );
+        assert_eq!(import["fresh"], false);
+        assert_eq!(import["forgetSites"], json!(["a.test", "b.test"]));
+        let fresh = parse_command(&args("profile import --fresh"), &flags).unwrap();
+        assert_eq!((fresh["archive"].clone(), fresh["fresh"].clone()), (Value::Null, json!(true)));
+        let export = parse_command(&args("profile export --archive /x/u.tar --stop"), &flags).unwrap();
+        assert_eq!(
+            (&export["action"], &export["archive"], &export["stop"]),
+            (&json!("profile_export"), &json!("/x/u.tar"), &json!(true))
+        );
+        let forget = parse_command(&args("profile forget --site a.test --site b.test"), &flags).unwrap();
+        assert_eq!(forget["action"], "profile_forget");
+        assert_eq!(forget["sites"], json!(["a.test", "b.test"]));
+    }
+
+    #[test]
+    fn a_profile_command_with_a_missing_or_foreign_argument_is_refused() {
+        for line in [
+            "profile",
+            "profile sync",
+            "profile import",
+            "profile import --fresh --archive u.tar",
+            "profile import --archive",
+            "profile import --archive a --archive b",
+            "profile import --fresh --stop",
+            "profile export",
+            "profile export --archive u.tar --fresh",
+            "profile forget",
+            "profile forget a.test",
+            "profile forget --site",
+        ] {
+            assert!(parse_command(&args(line), &default_flags()).is_err(), "{line}");
+        }
     }
 
     // === Cookies Tests ===

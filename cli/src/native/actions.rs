@@ -18,6 +18,8 @@ use super::auth;
 use super::browser::{should_track_target, BrowserManager, WaitUntil};
 use super::browser_control::{self, BrowserControl, ControlRequest};
 
+#[path = "profile_commands.rs"]
+mod profile_commands;
 #[path = "sign_in.rs"]
 mod sign_in;
 #[path = "window_actions.rs"]
@@ -376,6 +378,14 @@ impl DaemonState {
                 .is_some_and(|(prior, _)| prior != configuration)
         {
             self.retained_profile = None;
+        }
+        // A browser host with an installed profile keeps it as its private
+        // profile instead of a temporary one (`profile_commands`).
+        if eligible && self.retained_profile.is_none() {
+            if let Some((profile, restore)) = profile_commands::managed_profile() {
+                self.retained_profile = Some((configuration.clone(), profile));
+                options.restore_last_session |= restore;
+            }
         }
         options.retained_profile = self
             .retained_profile
@@ -1335,12 +1345,15 @@ impl DaemonState {
     /// Records how one of the view's browsers stopped. A forced stop may have
     /// lost what that browser wrote just before, such as a person's sign-in:
     /// the session log keeps it whatever the debug setting.
-    pub(crate) fn stopped(&self, stop: Stop) {
-        if stop == Stop::Forced {
-            session_log(
+    /// A graceful stop packs the managed profile on a browser host, before
+    /// any relaunch (`profile_commands::after_graceful_stop`).
+    pub(crate) async fn stopped(&self, stop: Stop) {
+        match stop {
+            Stop::Forced => session_log(
                 &self.session_id,
                 "the browser did not quit in time and was stopped; a recent sign-in may not be kept",
-            );
+            ),
+            Stop::Quit => profile_commands::after_graceful_stop(&self.session_id).await,
         }
     }
 
@@ -2622,10 +2635,14 @@ async fn close_active_provider_session(state: &mut DaemonState) {
 }
 
 /// Closes the view's browser, whichever is running (automation or sign-in),
-/// and tells every viewer why (`reason`). A browser that closed without
-/// being asked to keeps its launch, which a person's `restart` or the
-/// agent's next action repeats, and its reason goes to the session log.
-pub(crate) async fn close_current_browser(state: &mut DaemonState, reason: ClosedReason) {
+/// tells every viewer why (`reason`) and answers how it stopped (none when
+/// no browser ran). A browser that closed without being asked to keeps its
+/// launch, which a person's `restart` or the agent's next action repeats,
+/// and its reason goes to the session log.
+pub(crate) async fn close_current_browser(
+    state: &mut DaemonState,
+    reason: ClosedReason,
+) -> Option<Stop> {
     state.browser_closed = reason;
     state.browser_restarting = false;
     if reason == ClosedReason::Closed {
@@ -2639,13 +2656,16 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState, reason: Close
             state.restart_from = Some(relaunch);
         }
     }
+    let mut stopped = None;
     if let Some(mut mgr) = state.browser.take() {
         let stop = mgr.close().await;
-        state.stopped(stop);
+        state.stopped(stop).await;
+        stopped = Some(stop);
     }
     if let Some(sign_in) = state.sign_in.take() {
         let stop = sign_in.quit().await;
-        state.stopped(stop);
+        state.stopped(stop).await;
+        stopped = Some(stop);
     }
 
     close_active_provider_session(state).await;
@@ -2655,6 +2675,7 @@ pub(crate) async fn close_current_browser(state: &mut DaemonState, reason: Close
     state.webmcp_enabled = false;
     forget_browser_session(state);
     state.update_stream_client().await;
+    stopped
 }
 
 /// Forget what belonged to one browser process: its network attachment,
@@ -2756,7 +2777,7 @@ fn skip_launch_action(cmd: &Value, action: &str) -> bool {
             | "session_info"
             | "webmcp_result"
             | "webmcp_cancel"
-    )
+    ) || profile_commands::ACTIONS.contains(&action)
 }
 
 /// Whether a command acts on the session's active tab, the tab it addresses
@@ -3122,6 +3143,9 @@ fn dispatch_command<'a>(
             Box::pin(async move { stating(super::playwright::run(cmd, state).await, failure_data) })
         }
         "close" => Box::pin(async move { handle_close(state).await }),
+        "profile_import" | "profile_export" | "profile_forget" => {
+            Box::pin(async move { profile_commands::run(cmd, state).await })
+        }
         "snapshot" => Box::pin(async move { handle_snapshot(cmd, state).await }),
         "screenshot" => Box::pin(async move { handle_screenshot(cmd, state).await }),
         "click" => Box::pin(async move { stating(handle_click(cmd, state).await, failure_data) }),
@@ -4944,7 +4968,7 @@ async fn auto_launch(
     state.prepare_private_profile(&mut options, &configuration, retain_profile);
     if let Some(ca) = effective_ca_cert
         .as_ref()
-        .filter(|_| options.retained_profile.is_none())
+        .filter(|_| !options.retained_profile.as_ref().is_some_and(|profile| profile.has_nss_home()))
     {
         options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
     }
@@ -5744,7 +5768,12 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         if local_launch {
             if let Some(ca) = effective_ca_cert
                 .as_ref()
-                .filter(|_| launch_options.retained_profile.is_none())
+                .filter(|_| {
+                    !launch_options
+                        .retained_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.has_nss_home())
+                })
             {
                 launch_options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
             }
