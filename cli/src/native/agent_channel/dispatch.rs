@@ -32,6 +32,7 @@ use crate::mcp::host_bound::{step_result, Dispatch};
 use crate::native::actions::{execute_command_received, run_host_command, DaemonState, HostFence};
 use crate::native::browser_control::paced;
 use crate::native::documents;
+use crate::native::error_pages::ERROR_PAGE;
 use crate::native::feedback::{self, FeedbackRequest, REQUEST_FIELD};
 
 const DIALOG_OPEN: &str = "browser_dialog_open";
@@ -208,6 +209,24 @@ impl HostFence for StepFence<'_> {
                 "A JavaScript dialog is blocking the page, so the step's target could not be checked. Nothing was done; accept or dismiss the dialog first.",
                 json!({}),
             ));
+        }
+        // A judged step presses or types: on Chrome's error page it is
+        // refused as the driver refuses its input there, before its target
+        // is read, since no ceiling has anything to judge on that page.
+        if self.step.judged.is_some() {
+            let shown = state.browser.as_ref().and_then(|browser| {
+                let session = browser.active_session_id().ok()?;
+                browser.client.error_page(session)
+            });
+            if let Some(page) = shown {
+                let refused = page.refused();
+                return Err(target::refusal(
+                    command,
+                    ERROR_PAGE,
+                    &refused.error,
+                    refused.data.unwrap_or_default(),
+                ));
+            }
         }
         let node = target::check(self.step, command, state, self.recorders).await?;
         if command["action"] == "upload" && self.custody.files().guarded() {
