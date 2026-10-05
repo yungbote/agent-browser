@@ -288,15 +288,21 @@ impl Producer {
         if let Some(failure) = &state.failed {
             return Err(VideoError::Unavailable(failure.clone()));
         }
-        // An encoding that failed has stopped and serves no one: a viewer of
-        // its codec starts a new one.
+        // An exact unit is full-colour pixels: beside a picture whose colour
+        // is subsampled it would change tone once a picture replaced it
+        // (contract section 1), so only a 4:4:4 stream carries them.
+        let exact = exact && codec.chroma() == codec::Chroma::Full;
+        let subscriber = Arc::new(Subscriber::new(rate(requested_rate), exact));
+        // A retired encoding serves no one: its codec's next viewer joins a
+        // live one (`join`), and the retired ones leave the list here.
         state.encodings.retain(|encoding| !encoding.stopped());
-        let encoding = match state
+        let joined = state
             .encodings
             .iter()
-            .find(|encoding| encoding.codec == codec)
-        {
-            Some(encoding) => encoding.clone(),
+            .find(|encoding| encoding.codec == codec && encoding.join(&subscriber))
+            .cloned();
+        let encoding = match joined {
+            Some(encoding) => encoding,
             None => {
                 if !codec::encodes(codec) {
                     return Err(VideoError::Unavailable(format!(
@@ -305,6 +311,7 @@ impl Producer {
                     )));
                 }
                 let encoding = Arc::new(Encoding::new(codec));
+                encoding.join(&subscriber);
                 let worker = (Arc::downgrade(&self.inner), encoding.clone());
                 std::thread::Builder::new()
                     .name(format!("video-encode-{}", codec.token()))
@@ -314,12 +321,6 @@ impl Producer {
                 encoding
             }
         };
-        // An exact unit is full-colour pixels: beside a picture whose colour
-        // is subsampled it would change tone once a picture replaced it
-        // (contract section 1), so only a 4:4:4 stream carries them.
-        let exact = exact && codec.chroma() == codec::Chroma::Full;
-        let subscriber = Arc::new(Subscriber::new(rate(requested_rate), exact));
-        lock(&encoding.subscribers).push(subscriber.clone());
         drop(state);
         encoding.request_key();
         self.inner.nudge();
@@ -430,12 +431,55 @@ impl Encoding {
         lock(&self.mailbox).stop
     }
 
+    /// Adds `subscriber` unless this encoding has retired. A viewer joins,
+    /// and an encoding retires (`fail_after`, `leave_after`), only under its
+    /// mailbox lock, so no viewer ever joins an encoding that will serve it
+    /// nothing.
+    fn join(&self, subscriber: &Arc<Subscriber>) -> bool {
+        let mailbox = lock(&self.mailbox);
+        if mailbox.stop {
+            return false;
+        }
+        lock(&self.subscribers).push(subscriber.clone());
+        true
+    }
+
     fn fail(&self, reason: &str) {
-        let subscribers = std::mem::take(&mut *lock(&self.subscribers));
+        self.fail_after(reason, || {});
+    }
+
+    /// Retires this encoding and ends its viewers with `reason`. `decided`
+    /// runs once no viewer can join any more and before those it had learn
+    /// why: the moment a viewer subscribing meanwhile meets.
+    fn fail_after(&self, reason: &str, decided: impl FnOnce()) {
+        let subscribers = {
+            let mut mailbox = lock(&self.mailbox);
+            mailbox.stop = true;
+            std::mem::take(&mut *lock(&self.subscribers))
+        };
+        self.changed.notify_all();
+        decided();
         for subscriber in subscribers {
             subscriber.end(reason);
         }
-        self.stop();
+    }
+
+    /// Takes `subscriber` out; the last to leave retires the encoding, under
+    /// the mailbox lock as in `fail_after`, and `decided` runs after that
+    /// decision. True when it retired.
+    fn leave_after(&self, subscriber: &Arc<Subscriber>, decided: impl FnOnce()) -> bool {
+        let retired = {
+            let mut mailbox = lock(&self.mailbox);
+            let mut subscribers = lock(&self.subscribers);
+            subscribers.retain(|each| !Arc::ptr_eq(each, subscriber));
+            mailbox.stop |= subscribers.is_empty();
+            subscribers.is_empty()
+        };
+        if retired {
+            self.changed.notify_all();
+        }
+        decided();
+        retired
     }
 
     /// The fastest rate among the viewers whose path has room; none when no
@@ -1381,15 +1425,10 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let mut subscribers = lock(&self.encoding.subscribers);
-        subscribers.retain(|subscriber| !Arc::ptr_eq(subscriber, &self.subscriber));
-        let empty = subscribers.is_empty();
-        drop(subscribers);
-        if empty {
+        if self.encoding.leave_after(&self.subscriber, || {}) {
             lock(&self.producer.inner.state)
                 .encodings
                 .retain(|encoding| !Arc::ptr_eq(encoding, &self.encoding));
-            self.encoding.stop();
         }
         self.producer.inner.nudge();
     }

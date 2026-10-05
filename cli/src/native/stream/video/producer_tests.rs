@@ -1525,6 +1525,40 @@ async fn a_viewer_after_an_encoding_failed_gets_a_new_encoding() {
     assert!(unit(&second).await.key);
 }
 
+/// One join rule, for failure: a viewer that subscribes the moment an
+/// encoding's failure is decided, before its viewers learn of it, joins a
+/// new encoding and gets its key unit, never the retired one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_joining_as_an_encoding_fails_gets_a_new_encoding() {
+    let rig = rig();
+    let first = rig.subscribe();
+    assert!(unit(&first).await.key);
+    let mut joined = None;
+    first
+        .encoding
+        .fail_after("the encoder failed", || joined = Some(rig.subscribe()));
+    let second = joined.unwrap();
+    assert!(!Arc::ptr_eq(&second.encoding, &first.encoding));
+    assert!(unit(&second).await.key);
+}
+
+/// One join rule, for leaving: a viewer that subscribes the moment the last
+/// viewer's leaving retired its encoding joins a new one and gets its key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_joining_as_the_last_viewer_leaves_gets_a_new_encoding() {
+    let rig = rig();
+    let first = rig.subscribe();
+    assert!(unit(&first).await.key);
+    let mut joined = None;
+    assert!(first
+        .encoding
+        .leave_after(&first.subscriber, || joined = Some(rig.subscribe())));
+    let second = joined.unwrap();
+    assert!(!Arc::ptr_eq(&second.encoding, &first.encoding));
+    drop(first);
+    assert!(unit(&second).await.key);
+}
+
 /// A capture thread that unwinds ends the producer: every viewer learns why
 /// instead of watching a frozen picture, and a new producer can be started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
