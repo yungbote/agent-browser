@@ -8,7 +8,8 @@
 //!
 //! Only rows that changed are converted: a picture is kept between frames
 //! and updated in place. Many 4:4:4 rows at once (a resize repaints the
-//! whole window) are converted on several threads: each row is independent.
+//! whole window) are converted on several threads: each row is independent,
+//! and the caller's thread converts whatever no other thread could.
 
 use super::{Chroma, Picture};
 
@@ -53,20 +54,37 @@ fn full_rows(
         }
     };
     let convert = &convert;
-    std::thread::scope(|scope| {
-        let mut parts = luma
-            .chunks_mut(chunk)
+    // Each thread takes the next part until none is left. A thread that
+    // cannot be created leaves its parts to the others, the caller's among
+    // them: the rows are independent, so the picture is the same however
+    // many threads started.
+    let parts = std::sync::Mutex::new(
+        luma.chunks_mut(chunk)
             .zip(cb.chunks_mut(chunk))
             .zip(cr.chunks_mut(chunk))
             .enumerate()
-            .map(|(part, ((luma, cb), cr))| (rows.start + part * chunk / width, luma, cb, cr));
-        let own = parts.next();
-        for (first, luma, cb, cr) in parts {
-            scope.spawn(move || convert(first, luma, cb, cr));
+            .map(|(part, ((luma, cb), cr))| (rows.start + part * chunk / width, luma, cb, cr)),
+    );
+    let work = || loop {
+        let next = parts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next();
+        let Some((first, luma, cb, cr)) = next else {
+            break;
+        };
+        convert(first, luma, cb, cr);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, &work)
+                .is_err()
+            {
+                break;
+            }
         }
-        if let Some((first, luma, cb, cr)) = own {
-            convert(first, luma, cb, cr);
-        }
+        work();
     });
 }
 

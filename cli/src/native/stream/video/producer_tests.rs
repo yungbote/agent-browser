@@ -1328,6 +1328,33 @@ async fn a_viewer_a_second_behind_is_resynchronized_with_a_key_unit() {
     assert!(unit(&slow).await.key, "a new epoch begins with a key unit");
 }
 
+/// A capture thread that unwinds ends the producer: every viewer learns why
+/// instead of watching a frozen picture, and a new producer can be started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_thread_that_unwinds_ends_every_subscription() {
+    let rig = rig();
+    let viewer = rig.subscribe();
+    assert!(unit(&viewer).await.key);
+    let inner = Arc::downgrade(&rig.producer.inner);
+    let unwound = std::thread::spawn(move || {
+        let _ends = CaptureEnds(inner);
+        panic!("a capture that cannot continue");
+    })
+    .join();
+    assert!(unwound.is_err());
+    loop {
+        match delivery(&viewer).await {
+            Delivery::Unit(_) => continue,
+            Delivery::NewEpoch => panic!("a new epoch from a stopped capture"),
+            Delivery::Ended(reason) => {
+                assert!(reason.contains("capture stopped"), "{reason}");
+                break;
+            }
+        }
+    }
+    assert!(!rig.producer.serves(&rig.display));
+}
+
 /// A helper that answers incoherently ends the channel, and every viewer
 /// learns why instead of waiting forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -818,8 +818,23 @@ fn convert(
     }
 }
 
+/// Ends the producer of a capture thread that unwinds: its viewers learn
+/// why instead of watching a picture that never changes again.
+struct CaptureEnds(Weak<Inner>);
+
+impl Drop for CaptureEnds {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(inner) = self.0.upgrade() {
+                inner.fail("the picture producer's capture stopped unexpectedly".into());
+            }
+        }
+    }
+}
+
 /// Pictures until the producer stops or fails.
 fn capture_loop(inner: Weak<Inner>) {
+    let _ends = CaptureEnds(inner.clone());
     loop {
         let Some(inner) = inner.upgrade() else {
             return;
