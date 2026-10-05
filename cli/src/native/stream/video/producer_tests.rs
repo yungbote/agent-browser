@@ -572,6 +572,31 @@ fn a_capture_admitted_before_backpressure_is_marked_but_not_encoded_after_blocki
     );
 }
 
+/// A 640x480 capture at `ts` whose helper reported `rows` changed.
+fn capture_of(ts: u64, rows: [u32; 2]) -> (PictureReply, Capture) {
+    let reply: PictureReply = serde_json::from_value(serde_json::json!({
+        "width": 640, "height": 480, "stride": 2560, "rows": [rows], "cursorIncluded": false
+    }))
+    .unwrap();
+    let capture = Capture {
+        ts,
+        read: Instant::now(),
+        visible: reply.window(),
+        surface: Surface::new(640, 480),
+        input_seq: None,
+        pointer: None,
+        stages: None,
+    };
+    (reply, capture)
+}
+
+/// Marks and takes `pixels` as the capture at `ts` with `rows` changed.
+fn take_capture(encoding: &Encoding, ts: u64, rows: [u32; 2], pixels: &[u8]) {
+    let (reply, capture) = capture_of(ts, rows);
+    encoding.mark(&reply);
+    encoding.take(&capture, &reply, pixels);
+}
+
 /// While the encoder codes one picture and another waits for it, a newer
 /// capture still converts, and replaces the waiting one with its rows: the
 /// next picture coded is the newest the pace allowed, never an older one a
@@ -581,28 +606,11 @@ fn a_newer_capture_replaces_the_picture_waiting_for_a_busy_encoder() {
     let encoding = Arc::new(Encoding::new(VideoCodec::Av1Full));
     lock(&encoding.subscribers).push(Arc::new(Subscriber::new(rate(60), false)));
     let pixels = vec![128u8; 640 * 480 * 4];
-    let take = |ts: u64, rows: [u32; 2]| {
-        let reply: PictureReply = serde_json::from_value(serde_json::json!({
-            "width": 640, "height": 480, "stride": 2560, "rows": [rows], "cursorIncluded": false
-        }))
-        .unwrap();
-        let capture = Capture {
-            ts,
-            read: Instant::now(),
-            visible: reply.window(),
-            surface: Surface::new(640, 480),
-            input_seq: None,
-            pointer: None,
-            stages: None,
-        };
-        encoding.mark(&reply);
-        encoding.take(&capture, &reply, &pixels);
-    };
-    take(1, [0, 480]);
+    take_capture(&encoding, 1, [0, 480], &pixels);
     // The encoder takes the first picture and holds its buffer.
     let coding = lock(&encoding.mailbox).job.take().unwrap();
-    take(2, [0, 10]);
-    take(3, [100, 140]);
+    take_capture(&encoding, 2, [0, 10], &pixels);
+    take_capture(&encoding, 3, [100, 140], &pixels);
     let mailbox = lock(&encoding.mailbox);
     let waiting = mailbox.job.as_ref().unwrap();
     assert_eq!(
@@ -619,6 +627,48 @@ fn a_newer_capture_replaces_the_picture_waiting_for_a_busy_encoder() {
     );
     assert!(!mailbox.behind);
     assert_ne!(waiting.buffer.id, coding.buffer.id);
+}
+
+/// One exact unit holds its viewers' path only briefly: at rest, a changed
+/// glyph leaves exact, while a 128-row band of noise, whose PNG is past
+/// `exact_unit_ceiling`, leaves as a picture even with credit to spare.
+#[test]
+fn small_damage_whose_png_is_past_the_unit_ceiling_is_a_picture() {
+    let encoding = Arc::new(Encoding::new(VideoCodec::Av1Full));
+    lock(&encoding.subscribers).push(Arc::new(Subscriber::new(rate(60), true)));
+    let mut pixels = vec![128u8; 640 * 480 * 4];
+    take_capture(&encoding, 1, [0, 480], &pixels);
+    // The encoder coded and refined that picture.
+    let held = lock(&encoding.mailbox).job.take().unwrap();
+    lock(&encoding.mailbox).free.push(held.buffer);
+    encoding.settle((640, 480));
+    // A glyph: a 24 by 50 block of ink.
+    for row in 100..150 {
+        let at = row * 640 * 4 + 40 * 4;
+        pixels[at..at + 24 * 4].fill(20);
+    }
+    take_capture(&encoding, 2, [100, 150], &pixels);
+    {
+        let mut mailbox = lock(&encoding.mailbox);
+        assert!(mailbox.exact_since_held, "a glyph at rest is exact");
+        assert!(mailbox.job.is_none());
+        // With no encode thread here the viewer never had its key, so it
+        // asked for one; that request is not what this spec is about.
+        mailbox.key_requested = false;
+    }
+    // Noise across a 128-row band.
+    let mut seed = 0x2545_f491_u32;
+    for byte in &mut pixels[200 * 640 * 4..328 * 640 * 4] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    take_capture(&encoding, 3, [200, 328], &pixels);
+    let mailbox = lock(&encoding.mailbox);
+    let picture = mailbox.job.as_ref().expect("the band leaves as a picture");
+    assert_eq!(picture.capture.ts, 3);
+    assert!(picture.changed.top <= 200 && picture.changed.bottom >= 328);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

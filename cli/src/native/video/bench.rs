@@ -835,3 +835,47 @@ fn a_scroll_by_coded_size() {
         std::fs::write(out, serde_json::to_vec_pretty(&results).unwrap()).unwrap();
     }
 }
+
+/// What an exact unit of a real screenshot costs: `VIDEO_BENCH_SHOT` names a
+/// PNG (a page rendered at device pixel ratio 2) and `VIDEO_BENCH_RECTS` the
+/// rectangles `name:x,y,width,height;...`; each prints its raw RGB bytes and
+/// its exact unit's PNG bytes, as the producer would send them.
+#[test]
+#[ignore = "measurement harness: needs a screenshot (VIDEO_BENCH_SHOT)"]
+fn exact_unit_bytes_of_a_screenshot() {
+    let shot = image::open(std::env::var_os("VIDEO_BENCH_SHOT").unwrap())
+        .unwrap()
+        .to_rgba8();
+    let (width, height) = shot.dimensions();
+    let bgrx: Vec<u8> = shot
+        .pixels()
+        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 0])
+        .collect();
+    for rect in std::env::var("VIDEO_BENCH_RECTS").unwrap().split(';') {
+        let (name, area) = rect.split_once(':').unwrap();
+        let [x, y, w, h]: [usize; 4] = area
+            .split(',')
+            .map(|value| value.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(
+            x + w <= width as usize && y + h <= height as usize,
+            "{name}"
+        );
+        let mut times = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..10 {
+            let started = Instant::now();
+            bytes = super::exact::png(&bgrx, width as usize * 4, (x, y, w, h))
+                .unwrap()
+                .len();
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!(
+            "EXACT_UNIT {}",
+            json!({"name": name, "rect": [x, y, w, h], "rawBytes": w * h * 3, "pngBytes": bytes,
+                "encodeP50Ms": percentile(&times, 0.5)})
+        );
+    }
+}

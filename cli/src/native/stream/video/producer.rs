@@ -29,8 +29,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use super::policy::{
-    period, rate, Band, ByteCredit, CodedSize, LinkRate, Pace, Quality, Refinement,
-    RefinementSweep, EXACT_BITS_PER_SECOND, EXACT_ROWS,
+    exact_unit_ceiling, period, rate, Band, ByteCredit, CodedSize, LinkRate, Pace, Quality,
+    Refinement, RefinementSweep, EXACT_BITS_PER_SECOND, EXACT_ROWS,
 };
 use super::shown::Shown;
 use super::stages::{self, Stages};
@@ -559,19 +559,17 @@ impl Encoding {
         !subscribers.is_empty() && subscribers.iter().all(|subscriber| subscriber.exact())
     }
 
-    /// Publishes the capture's pixels in `rect` as an exact unit over the
-    /// held picture of size `coded`. Units leave in capture order: while an
-    /// exact unit is newer than the held picture, the encoder answers a key
-    /// request with a fresh capture (`next_work`), and a settled picture
-    /// owes no refinement.
-    fn publish_exact(
+    /// The capture's pixels in `rect` as an exact unit over the held picture
+    /// of size `coded`; none when its PNG is past what one unit may hold the
+    /// path for (`exact_unit_ceiling`), so the damage leaves as a picture.
+    fn exact_unit(
         &self,
         capture: &Capture,
         reply: &PictureReply,
         pixels: &[u8],
         rect: Rect,
         coded: (u32, u32),
-    ) {
+    ) -> Result<Option<Unit>, &'static str> {
         let started = crate::native::stream::monotonic_us();
         let area = (
             rect.x as usize,
@@ -579,11 +577,12 @@ impl Encoding {
             rect.width as usize,
             rect.height as usize,
         );
-        let Some(data) = crate::native::video::exact::png(pixels, reply.stride as usize, area)
-        else {
-            self.fail("an exact unit's rectangle is outside its picture");
-            return;
-        };
+        let data = crate::native::video::exact::png(pixels, reply.stride as usize, area)
+            .ok_or("an exact unit's rectangle is outside its picture")?;
+        let ceiling = exact_unit_ceiling(self.link_rate().map(|rate| rate.bits_per_second));
+        if data.len() > ceiling {
+            return Ok(None);
+        }
         let mut unit = Unit {
             data,
             wire_bytes: 0,
@@ -603,13 +602,17 @@ impl Encoding {
                 ..stages
             }),
         };
-        let Some(wire_bytes) = crate::native::stream::wire::video_budget_bytes(&unit, self.codec)
-        else {
-            self.fail("an exact unit is outside the video wire contract");
-            return;
-        };
-        unit.wire_bytes = wire_bytes;
-        lock(&self.exact_credit).spent(self.exact_rate(), wire_bytes, Instant::now());
+        unit.wire_bytes = crate::native::stream::wire::video_budget_bytes(&unit, self.codec)
+            .ok_or("an exact unit is outside the video wire contract")?;
+        Ok(Some(unit))
+    }
+
+    /// Publishes an exact unit and charges it to the exact credit. Units
+    /// leave in capture order: while an exact unit is newer than the held
+    /// picture, the encoder answers a key request with a fresh capture
+    /// (`next_work`), and a settled picture owes no refinement.
+    fn publish_exact(&self, unit: Unit) {
+        lock(&self.exact_credit).spent(self.exact_rate(), unit.wire_bytes, Instant::now());
         self.publish(Arc::new(unit));
     }
 
@@ -643,6 +646,8 @@ impl Encoding {
             // One critical section from the check to `exact_since_held`: the
             // encoder cannot begin a key unit of the held picture in between,
             // which would follow this newer unit and take its pixels back.
+            // The PNG is built inside it (about 3 ms for a whole 128-row
+            // band); the encoder is idle while the picture is settled.
             let stride = reply.stride as usize;
             let change = lock(&self.shown)
                 .as_mut()
@@ -655,15 +660,26 @@ impl Encoding {
                     return;
                 }
                 // Small damage that keeps coming past the byte credit is
-                // motion: it leaves as a picture.
+                // motion, and a unit past its own ceiling is better coded:
+                // either leaves as a picture.
                 Some(Some(rect)) if self.affords_exact() => {
-                    mailbox.behind = false;
-                    mailbox.unsent = None;
-                    mailbox.pace.took(capture.read, period);
-                    mailbox.exact_since_held = true;
-                    drop(mailbox);
-                    self.publish_exact(capture, reply, pixels, rect, coded);
-                    return;
+                    match self.exact_unit(capture, reply, pixels, rect, coded) {
+                        Ok(Some(unit)) => {
+                            mailbox.behind = false;
+                            mailbox.unsent = None;
+                            mailbox.pace.took(capture.read, period);
+                            mailbox.exact_since_held = true;
+                            drop(mailbox);
+                            self.publish_exact(unit);
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            drop(mailbox);
+                            self.fail(reason);
+                            return;
+                        }
+                    }
                 }
                 _ => {}
             }
