@@ -527,7 +527,7 @@ async fn lifecycle_for_commit(
                     let mut restored = false;
                     if let Some(watch) = commit.as_mut() {
                         restored = watch.observe(&event);
-                        if let Some(error) = &watch.failure {
+                        if let Some(error) = watch.settled_failure() {
                             return Err(format!("Navigation failed: {error}"));
                         }
                     }
@@ -549,7 +549,10 @@ async fn lifecycle_for_commit(
     .await;
     match reached {
         Ok(result) => result.map(|()| LifecycleWait::Reached),
-        Err(_) => Ok(LifecycleWait::conclude(false, commit)),
+        Err(_) => match commit.as_ref().and_then(|watch| watch.failure.as_ref()) {
+            Some(error) => Err(format!("Navigation failed: {error}")),
+            None => Ok(LifecycleWait::conclude(false, commit)),
+        },
     }
 }
 
@@ -637,7 +640,20 @@ impl<'a> CommitWatch<'a> {
     fn committed(&self) -> bool {
         self.committed_url.is_some()
     }
+
+    /// The navigation's failure once Chrome has done what it does with one:
+    /// committed its error page for the failed loader, or, for an aborted
+    /// navigation (a download), nothing, which leaves the previous document.
+    /// Until then the tab is between documents, and the next input would
+    /// race the error page.
+    fn settled_failure(&self) -> Option<&str> {
+        let failure = self.failure.as_deref()?;
+        (self.committed() || failure == NAVIGATION_ABORTED).then_some(failure)
+    }
 }
+
+/// The net error of a navigation Chrome stopped without an error page.
+const NAVIGATION_ABORTED: &str = "net::ERR_ABORTED";
 
 /// How far a page got before a lifecycle wait's deadline.
 #[derive(Debug, PartialEq, Eq)]
@@ -3348,7 +3364,7 @@ async fn poll_network_idle(
                 Ok(Ok(event)) if event.session_id.as_deref() == Some(session_id) => {
                     if let Some(watch) = commit.as_deref_mut() {
                         watch.observe(&event);
-                        if let Some(error) = &watch.failure {
+                        if let Some(error) = watch.settled_failure() {
                             return Err(format!("Navigation failed: {error}"));
                         }
                     }
@@ -3865,6 +3881,29 @@ pub(crate) mod tests {
         assert_eq!(
             watch.failure.as_deref(),
             Some("net::ERR_CONNECTION_REFUSED")
+        );
+        assert_eq!(
+            watch.settled_failure(),
+            None,
+            "the error page is still to commit"
+        );
+        watch.observe(&frame_navigated(
+            json!({"id":"main","loaderId":"requested","url":"chrome-error://chromewebdata/"}),
+        ));
+        assert_eq!(watch.settled_failure(), Some("net::ERR_CONNECTION_REFUSED"));
+        let mut aborted = CommitWatch::new("requested");
+        aborted.observe(&event(
+            "Network.requestWillBeSent",
+            json!({"loaderId":"requested","requestId":"main","type":"Document"}),
+        ));
+        aborted.observe(&event(
+            "Network.loadingFailed",
+            json!({"requestId":"main","errorText":"net::ERR_ABORTED"}),
+        ));
+        assert_eq!(
+            aborted.settled_failure(),
+            Some("net::ERR_ABORTED"),
+            "no error page follows"
         );
         let mut committed = CommitWatch::new("requested");
         committed.observe(&event(
