@@ -450,6 +450,45 @@ async fn snapshot_demand_without_video_uses_the_one_capture_thread_and_has_fresh
     assert!(!lock(&rig.producer.inner.state).snapshots.pending());
 }
 
+/// A screenshot rides the scheduled capture without forcing a whole picture:
+/// at rest after an exact unit it is served the screen as it is, and no unit
+/// follows, since nothing changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_at_rest_after_an_exact_unit_sends_no_unit() {
+    let rig = rig();
+    let mut viewer = Viewer::new(rig.subscribe_exact());
+    viewer.motion().await;
+    viewer.refined().await;
+    rig.paint(100, 140, RED);
+    assert!(viewer.unit().await.exact.is_some());
+    viewer.settle().await;
+    let before = viewer.units.len();
+    let receive = rig
+        .producer
+        .snapshot(crate::native::stream::monotonic_us())
+        .unwrap();
+    let picture = tokio::time::timeout(Duration::from_secs(5), receive)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        picture
+            .rgba(Rect {
+                x: 320,
+                y: 120,
+                width: 1,
+                height: 1
+            })
+            .unwrap()
+            .into_raw(),
+        [255, 0, 0, 255]
+    );
+    viewer.settle().await;
+    assert_eq!(viewer.units.len(), before, "a screenshot changed nothing");
+    viewer.assert_ordered();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_demand_does_not_encode_for_a_blocked_viewer() {
     let rig = rig();

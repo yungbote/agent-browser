@@ -689,19 +689,7 @@ impl Encoding {
         // the mailbox while the encoder keeps using it.
         let mut stale = std::mem::take(&mut mailbox.stale[buffer.id]);
         drop(mailbox);
-        let mut shown = lock(&self.shown);
-        if self.exact_viewers() {
-            Shown::picture(
-                &mut shown,
-                pixels,
-                reply.stride as usize,
-                capture.visible,
-                unsent,
-            );
-        } else {
-            *shown = None;
-        }
-        drop(shown);
+        let visible = capture.visible;
         let mut capture = capture.clone();
         #[cfg(test)]
         let converting = Instant::now();
@@ -732,6 +720,15 @@ impl Encoding {
         mailbox.job = Some(job);
         drop(mailbox);
         self.changed.notify_all();
+        // What exact-unit viewers will show, recorded once the encoder has
+        // the picture: off its path, and before this thread's next capture
+        // compares against it.
+        let mut shown = lock(&self.shown);
+        if self.exact_viewers() {
+            Shown::picture(&mut shown, pixels, reply.stride as usize, visible, unsent);
+        } else {
+            *shown = None;
+        }
     }
 
     /// The encode thread's next work, waiting for it; none once stopped. A
@@ -974,12 +971,13 @@ fn plan(inner: &Inner) -> Option<Plan> {
         }
         let now = Instant::now();
         let snapshot = state.snapshots.pending();
-        // Ready video receives the same picture at its ordinary cadence. With
-        // no scheduled capture, snapshot demand needs neither encoder nor a second reader.
+        // Snapshot demand rides a scheduled capture, taken at once: its
+        // damage is the video's own, so a screenshot of a screen at rest
+        // sends no unit. With no scheduled capture, it needs neither encoder
+        // nor a second reader, and is forced: the slot may hold no picture.
         state = match decide(&state.encodings, now) {
             Decision::Capture(mut plan) => {
                 if snapshot {
-                    plan.request.force = true;
                     plan.request.wait_ms = 0;
                 }
                 return Some(plan);

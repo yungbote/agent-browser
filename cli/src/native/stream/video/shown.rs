@@ -10,6 +10,12 @@ use crate::native::display::Rect;
 
 const BYTES_PER_PIXEL: usize = 4;
 
+/// Where framebuffer row `row` of a window at `visible` starts in a source
+/// whose rows are `stride` bytes apart.
+fn record_source_row(visible: Rect, row: usize, stride: usize) -> usize {
+    row * stride + visible.x as usize * BYTES_PER_PIXEL
+}
+
 /// The window's pixels (BGRX, its own rows) as the viewer shows them.
 pub(super) struct Shown {
     visible: Rect,
@@ -28,26 +34,26 @@ impl Shown {
         visible: Rect,
         rows: Option<Band>,
     ) {
-        let current = shown.as_ref().is_some_and(|shown| shown.visible == visible);
-        if !current {
-            let bytes = visible.width as usize * visible.height as usize * BYTES_PER_PIXEL;
-            *shown = Some(Self {
-                visible,
-                pixels: vec![0; bytes],
-            });
-        }
-        let Some(record) = shown.as_mut() else {
+        if let Some(record) = shown.as_mut().filter(|shown| shown.visible == visible) {
+            let rows = rows.unwrap_or(Band::whole(visible.y as u32 + visible.height));
+            if record.copy(source, stride, rows).is_none() {
+                *shown = None;
+            }
             return;
-        };
-        let whole = Band::whole(visible.y as u32 + visible.height);
-        let rows = if current {
-            rows.unwrap_or(whole)
-        } else {
-            whole
-        };
-        if record.copy(source, stride, rows).is_none() {
-            *shown = None;
         }
+        // A new window: every row, into the allocation the last one used,
+        // which a drag at its largest size never grows again.
+        let mut pixels = shown.take().map(|shown| shown.pixels).unwrap_or_default();
+        pixels.clear();
+        let width = visible.width as usize * BYTES_PER_PIXEL;
+        for row in visible.y as usize..visible.y as usize + visible.height as usize {
+            let from = record_source_row(visible, row, stride);
+            let Some(bytes) = source.get(from..from + width) else {
+                return;
+            };
+            pixels.extend_from_slice(bytes);
+        }
+        *shown = Some(Self { visible, pixels });
     }
 
     /// The smallest rectangle of `rows` whose pixels differ from what is
@@ -106,7 +112,7 @@ impl Shown {
 
     /// Where framebuffer row `row` of the window starts in the source.
     fn source_row(&self, row: usize, stride: usize) -> usize {
-        row * stride + self.visible.x as usize * BYTES_PER_PIXEL
+        record_source_row(self.visible, row, stride)
     }
 
     /// Records rows `rows` of the window from `source`; none when they are
