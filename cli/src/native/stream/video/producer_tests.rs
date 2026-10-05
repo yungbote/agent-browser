@@ -1455,6 +1455,26 @@ async fn a_viewer_a_second_behind_is_resynchronized_with_a_key_unit() {
     assert!(unit(&slow).await.key, "a new epoch begins with a key unit");
 }
 
+/// An encoding that failed is not joined: the next viewer of its codec gets
+/// a new encoding and its key unit instead of waiting forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_viewer_after_an_encoding_failed_gets_a_new_encoding() {
+    let rig = rig();
+    let first = rig.subscribe();
+    assert!(unit(&first).await.key);
+    first
+        .encoding
+        .fail("an exact unit is outside the video wire contract");
+    loop {
+        match delivery(&first).await {
+            Delivery::Ended(_) => break,
+            _ => continue,
+        }
+    }
+    let second = rig.subscribe();
+    assert!(unit(&second).await.key);
+}
+
 /// A capture thread that unwinds ends the producer: every viewer learns why
 /// instead of watching a frozen picture, and a new producer can be started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
