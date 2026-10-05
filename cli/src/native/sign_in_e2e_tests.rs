@@ -1653,3 +1653,301 @@ async fn e2e_hand_back_with_a_busy_restored_tab_keeps_the_browser_and_its_tabs()
     assert_success(&command(&json!({ "action": "snapshot" }), &mut state).await);
     assert_success(&command(&json!({ "action": "close" }), &mut state).await);
 }
+
+/// A site that remembers who visited: a lasting cookie on its page, a
+/// session-only HttpOnly cookie for a person's browser (a page that reports
+/// `navigator.webdriver` false), and what the page reads back from its
+/// localStorage and IndexedDB.
+struct CustodySite {
+    origin: String,
+    reports: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+const CUSTODY_PAGE: &str = r#"<!doctype html><title>Custody fixture</title><body>custody
+<script>
+const open = indexedDB.open('custody', 1);
+open.onupgradeneeded = () => open.result.createObjectStore('store');
+open.onsuccess = () => {
+  const read = open.result.transaction('store').objectStore('store').get('k');
+  read.onsuccess = () => fetch('/report?' + new URLSearchParams({kind: 'load',
+    webdriver: String(navigator.webdriver), ls: localStorage.getItem('token') || '',
+    idb: read.result || ''}));
+};
+</script>"#;
+
+const WRITE_STORAGE: &str = r#"(async () => {
+  localStorage.setItem('token', 'ls-1');
+  return await new Promise((resolve, reject) => {
+    const open = indexedDB.open('custody', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('store');
+    open.onsuccess = () => {
+      const write = open.result.transaction('store', 'readwrite');
+      write.objectStore('store').put('idb-1', 'k');
+      write.oncomplete = () => resolve(true);
+      write.onerror = () => reject(write.error);
+    };
+  });
+})()"#;
+
+impl CustodySite {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let reports: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+        let recorded = reports.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 8192];
+                    let size = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..size]).to_string();
+                    let target = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let cookie = request
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .starts_with("cookie:")
+                                .then(|| line[7..].trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let (headers, body) = if let Some(query) = target.strip_prefix("/report?") {
+                        let mut report: HashMap<String, String> =
+                            url::form_urlencoded::parse(query.as_bytes())
+                                .into_owned()
+                                .collect();
+                        report.insert("cookie".into(), cookie);
+                        let person = report.get("webdriver").map(String::as_str) == Some("false");
+                        recorded.lock().unwrap().push(report);
+                        let set = if person {
+                            "Set-Cookie: person=1; Path=/; HttpOnly; SameSite=Lax\r\n"
+                        } else {
+                            ""
+                        };
+                        (set, "")
+                    } else if target == "/" {
+                        (
+                            "Content-Type: text/html\r\nSet-Cookie: kept=1; Path=/; Max-Age=86400; SameSite=Lax\r\n",
+                            CUSTODY_PAGE,
+                        )
+                    } else {
+                        ("", "")
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\n{headers}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self {
+            origin,
+            reports,
+            server,
+        }
+    }
+
+    fn page(&self) -> String {
+        format!("{}/", self.origin)
+    }
+
+    /// The `index`-th page load the site saw, once it arrives.
+    async fn load(&self, index: usize) -> HashMap<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(report) = self
+                .reports
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|report| report.get("kind").map(String::as_str) == Some("load"))
+                .nth(index)
+            {
+                return report.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "load {index} never came: {:?}",
+                self.reports.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn loads(&self) -> usize {
+        self.reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|report| report.get("kind").map(String::as_str) == Some("load"))
+            .count()
+    }
+}
+
+impl Drop for CustodySite {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn tab_urls(tabs: &Value) -> Vec<String> {
+    assert_success(tabs)["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tab| tab["url"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Unit 4a (contract `browser-profile-custody.md`): on one browser host the
+/// agent stores state in a site and a person signs in (a session-only cookie
+/// set in the browser without automation); the hand-back's graceful stop
+/// packs the profile, which is exported with the host's stop. The host is
+/// wiped. A fresh host imports the unit and its first launch is still signed
+/// in (lasting and session cookies, localStorage, IndexedDB) with no tab of
+/// the old host, and the person's browser there reports no automation. The
+/// role is fixed per process, so the journey runs in its own process as a
+/// browser host, with a throwaway home per host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
+    const CHILD: &str = "AMBIT_PROFILE_JOURNEY_SCRATCH";
+    let Some(scratch) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let scratch = tempfile::Builder::new()
+            .prefix("ab-profile-journey-")
+            .tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native::sign_in_e2e_tests::e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, scratch.path())
+            .env(crate::native::workspace_role::VARIABLE, "browser_host")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the journey's process failed: {status}");
+        return;
+    };
+    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY", "HOME", "AGENT_BROWSER_NAMESPACE"]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    env.remove("AGENT_BROWSER_NAMESPACE");
+    let (first_home, second_home) = (scratch.join("first"), scratch.join("second"));
+    std::fs::create_dir_all(&first_home).unwrap();
+    std::fs::create_dir_all(&second_home).unwrap();
+    let site = CustodySite::start().await;
+    let unit = scratch.join("handed.tar");
+
+    // The first host: an empty managed profile, the agent's storage and a
+    // person's sign-in, packed by the hand-back's graceful stop.
+    env.set("HOME", first_home.to_str().unwrap());
+    let first_profile = first_home.join(".agent-browser/profile-host/profile");
+    let mut state = DaemonState::new();
+    let installed = command(&json!({"action":"profile_import","fresh":true}), &mut state).await;
+    assert_eq!(assert_success(&installed)["installed"], true, "{installed}");
+    assert_success(&command(&json!({"action":"navigate","url":site.page()}), &mut state).await);
+    let automation = ChromeMain::observe(&state).await;
+    assert_eq!(automation.user_data_dir(), first_profile.to_str().unwrap());
+    assert_eq!(evaluate(&mut state, WRITE_STORAGE).await, true);
+    let controller = acquire(&mut state).await;
+    let loads = site.loads();
+    let (entered, _) = sign_in(&mut state, &controller, 1, 600_000).await;
+    assert_eq!(assert_success(&entered)["status"], "applied");
+    let person = site.load(loads).await;
+    assert_eq!(person["webdriver"], "false", "{person:?}");
+    let started = Instant::now();
+    let released = command(&control("release", &controller), &mut state).await;
+    let hand_back = started.elapsed();
+    assert_eq!(assert_success(&released)["status"], "released");
+    assert!(first_home.join(".agent-browser/profile-host/unit.tar").is_file());
+    let exported = command(
+        &json!({"action":"profile_export","archive":unit.to_str().unwrap(),"stop":true}),
+        &mut state,
+    )
+    .await;
+    let exported = assert_success(&exported).clone();
+    assert!(state.browser.is_none(), "--stop leaves the browser stopped");
+    assert_eq!(exported["bytes"], std::fs::metadata(&unit).unwrap().len());
+    assert_eq!(exported["manifest"]["format"], "ambit.browser-profile.v1");
+    let origins: Vec<&str> = exported["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["origin"].as_str())
+        .collect();
+    assert!(origins.contains(&"http://127.0.0.1"), "cookies: {exported}");
+    assert!(origins.contains(&site.origin.as_str()), "IndexedDB: {exported}");
+    let unit_bytes = std::fs::read(&unit).unwrap();
+    assert!(
+        !exported["entries"].to_string().contains("person"),
+        "the index names no cookie: {exported}"
+    );
+    drop(state);
+    std::fs::remove_dir_all(&first_home).unwrap();
+
+    // A fresh host: the unit restores a signed-in profile and no tab.
+    env.set("HOME", second_home.to_str().unwrap());
+    let second_profile = second_home.join(".agent-browser/profile-host/profile");
+    let mut state = DaemonState::new();
+    let installed = command(
+        &json!({"action":"profile_import","archive":unit.to_str().unwrap()}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(assert_success(&installed)["installed"], true, "{installed}");
+    assert!(!unit.exists(), "the import consumed the unit");
+    let first_tabs = tab_urls(&command(&json!({"action":"tab_list"}), &mut state).await);
+    let restoring = ChromeMain::observe(&state).await;
+    assert_eq!(restoring.user_data_dir(), second_profile.to_str().unwrap());
+    assert!(restoring.has("--restore-last-session"), "session cookies restored");
+    assert!(
+        !first_tabs.iter().any(|url| url.starts_with(&site.origin)),
+        "no tab of the old host: {first_tabs:?}"
+    );
+    assert_eq!(first_tabs.len(), 1, "{first_tabs:?}");
+    let loads = site.loads();
+    assert_success(&command(&json!({"action":"navigate","url":site.page()}), &mut state).await);
+    let restored = site.load(loads).await;
+    assert!(restored["cookie"].contains("kept=1"), "lasting cookie: {restored:?}");
+    assert!(restored["cookie"].contains("person=1"), "session cookie: {restored:?}");
+    assert_eq!(restored["ls"], "ls-1", "{restored:?}");
+    assert_eq!(restored["idb"], "idb-1", "{restored:?}");
+
+    // The person's browser on the restored profile reports no automation.
+    let controller = acquire(&mut state).await;
+    let loads = site.loads();
+    let (entered, _) = sign_in(&mut state, &controller, 1, 600_000).await;
+    assert_eq!(assert_success(&entered)["status"], "applied");
+    ChromeMain::observe(&state).await.assert_without_automation();
+    let person = site.load(loads).await;
+    assert_eq!(person["webdriver"], "false", "{person:?}");
+    assert!(person["cookie"].contains("person=1"), "{person:?}");
+    let window = dump_window(&state, "restored-profile").await;
+    assert_eq!(
+        assert_success(&command(&control("release", &controller), &mut state).await)["status"],
+        "released"
+    );
+    println!(
+        "PROFILE_CUSTODY {}",
+        json!({
+            "handBackMs": hand_back.as_millis(),
+            "unitBytes": unit_bytes.len(),
+            "files": exported["manifest"]["files"],
+            "entries": exported["entries"].as_array().map(Vec::len),
+            "firstTabs": first_tabs,
+            "window": window,
+        })
+    );
+    assert_success(&command(&json!({ "action": "close" }), &mut state).await);
+}
