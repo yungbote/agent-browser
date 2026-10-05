@@ -898,6 +898,20 @@ async fn small_damage_is_a_picture_while_any_viewer_draws_no_exact_units() {
     plain.assert_ordered();
 }
 
+/// Exact units are full-colour pixels, so only a 4:4:4 stream carries them:
+/// a viewer of a subsampled stream that declared them gets pictures, whose
+/// colour a later picture keeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subsampled_stream_carries_no_exact_units() {
+    let rig = rig();
+    let mut viewer = Viewer::new(rig.producer.subscribe(VideoCodec::Av1, 60, true).unwrap());
+    viewer.motion().await;
+    viewer.refined().await;
+    rig.paint(100, 140, RED);
+    assert!(viewer.until_shows(120, RED).await.exact.is_none());
+    viewer.assert_ordered();
+}
+
 /// A unit of motion codes only the rows that changed since the unit before
 /// it, and the refinement that follows only those rows, so every other row a
 /// viewer paints stays exactly as it was. A key unit, and the refinement

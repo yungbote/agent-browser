@@ -305,6 +305,10 @@ impl Producer {
                 encoding
             }
         };
+        // An exact unit is full-colour pixels: beside a picture whose colour
+        // is subsampled it would change tone once a picture replaced it
+        // (contract section 1), so only a 4:4:4 stream carries them.
+        let exact = exact && codec.chroma() == codec::Chroma::Full;
         let subscriber = Arc::new(Subscriber::new(rate(requested_rate), exact));
         lock(&encoding.subscribers).push(subscriber.clone());
         drop(state);
