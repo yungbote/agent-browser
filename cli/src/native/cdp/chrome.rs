@@ -244,6 +244,18 @@ impl ChromeProcess {
             .map(|display| display.client.clone())
     }
 
+    /// The private X display this browser draws on and its authority file,
+    /// for a test that reads that display itself.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn x_display(&self) -> Option<(String, PathBuf)> {
+        self.xvfb.as_ref().map(|display| {
+            (
+                display.server.display.clone(),
+                display.server.auth_file.clone(),
+            )
+        })
+    }
+
     /// Output is available only for a locally owned, qualified native window.
     pub(crate) fn audio_source(&self) -> Option<crate::native::audio::AudioSource> {
         #[cfg(all(target_os = "linux", feature = "browser-audio"))]

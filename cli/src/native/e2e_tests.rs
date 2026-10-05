@@ -16087,21 +16087,15 @@ async fn e2e_native_cropping_viewer_resizes_during_an_agent_command_and_gets_cur
 /// display and cookie Chrome itself was given (`pid`'s environment): its
 /// width and height in device pixels.
 #[cfg(target_os = "linux")]
-fn displayed_cursor(pid: u32, env: &EnvGuard) -> (u16, u16) {
+fn displayed_cursor(
+    (display, authority): (String, std::path::PathBuf),
+    env: &EnvGuard,
+) -> (u16, u16) {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
-    let variable = |name: &str| {
-        environ
-            .split(|byte| *byte == 0)
-            .find_map(|entry| entry.strip_prefix(format!("{name}=").as_bytes()))
-            .map(|value| String::from_utf8_lossy(value).into_owned())
-    };
-    // A display that takes no authority file gives Chrome none.
-    match variable("XAUTHORITY") {
-        Some(authority) => env.set("XAUTHORITY", &authority),
-        None => env.remove("XAUTHORITY"),
-    }
-    let display = CString::new(variable("DISPLAY").expect("Chrome has no DISPLAY")).unwrap();
+    // The browser's own private display, as the driver started it, whatever
+    // environment a window's process shows.
+    env.set("XAUTHORITY", authority.to_str().unwrap());
+    let display = CString::new(display).unwrap();
     /// The leading fields of `XFixesCursorImage`.
     #[repr(C)]
     struct CursorImage {
@@ -16232,19 +16226,13 @@ async fn e2e_native_cursor_is_24_css_px_at_every_presentation_width() {
             &control_test_command(&json!({"action":"hover","selector":"#area"}), &mut state).await,
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        let pid = state
+        let x_display = state
             .browser
             .as_ref()
             .unwrap()
-            .display_client()
-            .unwrap()
-            .info()
-            .await
-            .unwrap()
-            .active_window()
-            .and_then(|window| window.pid)
-            .expect("the browser window names its process");
-        let size = displayed_cursor(pid, &env);
+            .x_display()
+            .expect("the browser draws on its own private display");
+        let size = displayed_cursor(x_display, &env);
         seen.push(json!({"width": width, "height": height, "cursor": [size.0, size.1]}));
         assert_eq!(
             size,

@@ -1935,6 +1935,15 @@ impl BrowserManager {
         None
     }
 
+    /// The private X display of a launched Chrome and its authority file.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn x_display(&self) -> Option<(String, std::path::PathBuf)> {
+        match self.browser_process.as_ref() {
+            Some(BrowserProcess::Chrome(process)) => process.x_display(),
+            _ => None,
+        }
+    }
+
     /// Returns the Chrome debug server address as "host:port".
     pub fn chrome_host_port(&self) -> &str {
         let stripped = self
