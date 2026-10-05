@@ -212,7 +212,7 @@ pub(super) fn enter<'a>(
         state.publish_browser_status().await;
         if let Some(mut browser) = retired {
             let stop = browser.close_within(STOP).await;
-            state.stopped(stop);
+            state.stopped(stop).await;
         }
         super::forget_browser_session(state);
         let ready_by = started + SIGN_IN_READY;
@@ -249,7 +249,7 @@ pub(super) fn enter<'a>(
             );
             if let Some(sign_in) = state.sign_in.take() {
                 let stop = sign_in.quit().await;
-                state.stopped(stop);
+                state.stopped(stop).await;
             }
             let restored = relaunch_automation(
                 state,
@@ -300,7 +300,7 @@ pub(super) fn hand_back(state: &mut DaemonState) -> BoxFuture<'_, ()> {
             state.browser_restarting = true;
             state.publish_browser_status().await;
             let stop = sign_in.quit().await;
-            state.stopped(stop);
+            state.stopped(stop).await;
             match after_stop(stop, relaunch) {
                 HandBack::Relaunch(relaunch) => {
                     relaunch_automation(state, relaunch, deadline).await;
