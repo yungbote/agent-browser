@@ -86,9 +86,9 @@ pub(crate) fn chrome_major(version: &str) -> Option<u32> {
     let major = parts.next()?;
     let well_formed = version.len() <= 32
         && parts.clone().count() == 3
-        && std::iter::once(major)
-            .chain(parts)
-            .all(|part| !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_digit()));
+        && std::iter::once(major).chain(parts).all(|part| {
+            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_digit())
+        });
     well_formed.then(|| major.parse().ok()).flatten()
 }
 
@@ -100,7 +100,10 @@ pub(crate) enum PackError {
 
 impl From<io::Error> for PackError {
     fn from(error: io::Error) -> Self {
-        Self::Failed(format!("the profile could not be packed ({:?})", error.kind()))
+        Self::Failed(format!(
+            "the profile could not be packed ({:?})",
+            error.kind()
+        ))
     }
 }
 
@@ -120,7 +123,10 @@ impl From<io::Error> for UnpackError {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             Self::Invalid("the archive is cut short")
         } else {
-            Self::Failed(format!("the profile could not be written ({:?})", error.kind()))
+            Self::Failed(format!(
+                "the profile could not be written ({:?})",
+                error.kind()
+            ))
         }
     }
 }
@@ -193,7 +199,9 @@ pub(crate) fn pack(profile: &Path, out: &mut File) -> Result<Manifest, PackError
     };
     let mut record = serde_json::to_vec(&manifest).unwrap_or_default();
     if record.is_empty() || record.len() > MANIFEST_BYTES {
-        return Err(PackError::Failed("the manifest does not fit its block".into()));
+        return Err(PackError::Failed(
+            "the manifest does not fit its block".into(),
+        ));
     }
     record.resize(MANIFEST_BYTES, b' ');
     out.seek(SeekFrom::Start(BLOCK as u64))?;
@@ -334,8 +342,8 @@ impl<W: Write> Write for Digesting<W> {
 pub(crate) fn read_manifest(archive: &mut File) -> Result<(Manifest, u64), UnpackError> {
     archive.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(&mut *archive);
-    let header = Header::read(&mut reader)?
-        .ok_or(UnpackError::Invalid("the archive has no manifest"))?;
+    let header =
+        Header::read(&mut reader)?.ok_or(UnpackError::Invalid("the archive has no manifest"))?;
     if header.path != MANIFEST || header.kind != Kind::File || header.size > MAX_RECORD {
         return Err(UnpackError::Invalid("the first entry is not the manifest"));
     }
@@ -348,7 +356,9 @@ pub(crate) fn read_manifest(archive: &mut File) -> Result<(Manifest, u64), Unpac
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     if manifest.format != FORMAT || !digest_ok || manifest.chrome_major().is_none() {
-        return Err(UnpackError::Invalid("the manifest is not the format's manifest"));
+        return Err(UnpackError::Invalid(
+            "the manifest is not the format's manifest",
+        ));
     }
     Ok((manifest, BLOCK as u64 + padded(header.size)))
 }
@@ -356,7 +366,11 @@ pub(crate) fn read_manifest(archive: &mut File) -> Result<(Manifest, u64), Unpac
 /// Restores the unit in `archive` into `into`, an empty private directory:
 /// first its digest over everything after the manifest (so damaged bytes
 /// write nothing), then every structure rule while it is written.
-pub(crate) fn unpack(archive: &mut File, into: &Path, host_major: u32) -> Result<Manifest, UnpackError> {
+pub(crate) fn unpack(
+    archive: &mut File,
+    into: &Path,
+    host_major: u32,
+) -> Result<Manifest, UnpackError> {
     if archive.metadata()?.len() > MAX_BYTES {
         return Err(UnpackError::TooLarge);
     }
@@ -370,7 +384,10 @@ pub(crate) fn unpack(archive: &mut File, into: &Path, host_major: u32) -> Result
     }
     archive.seek(SeekFrom::Start(start))?;
     let mut digest = Sha256::new();
-    io::copy(&mut BufReader::new(&mut *archive), &mut DigestSink(&mut digest))?;
+    io::copy(
+        &mut BufReader::new(&mut *archive),
+        &mut DigestSink(&mut digest),
+    )?;
     if hex::encode(digest.finalize()) != manifest.sha256 {
         return Err(UnpackError::DigestMismatch);
     }
@@ -378,7 +395,9 @@ pub(crate) fn unpack(archive: &mut File, into: &Path, host_major: u32) -> Result
     let mut reader = BufReader::new(&mut *archive);
     let (files, bytes) = restore(&mut reader, into)?;
     if (files, bytes) != (manifest.files, manifest.bytes) {
-        return Err(UnpackError::Invalid("the entries differ from the manifest's counts"));
+        return Err(UnpackError::Invalid(
+            "the entries differ from the manifest's counts",
+        ));
     }
     Ok(manifest)
 }
@@ -400,7 +419,10 @@ pub(crate) fn for_each(
         let mut content = (&mut reader).take(header.size);
         visit(&header.path, Some(&mut content))?;
         io::copy(&mut content, &mut io::sink())?;
-        io::copy(&mut (&mut reader).take(padded(header.size) - header.size), &mut io::sink())?;
+        io::copy(
+            &mut (&mut reader).take(padded(header.size) - header.size),
+            &mut io::sink(),
+        )?;
     }
     Ok(())
 }
@@ -424,14 +446,18 @@ fn restore(reader: &mut impl Read, into: &Path) -> Result<(u64, u64), UnpackErro
     while let Some(header) = Header::read(reader)? {
         let Header { path, kind, size } = header;
         if previous.is_none() && (path != ROOT || kind != Kind::Directory) {
-            return Err(UnpackError::Invalid("the first entry after the manifest is not profile/"));
+            return Err(UnpackError::Invalid(
+                "the first entry after the manifest is not profile/",
+            ));
         }
         let relative = relative(&path, kind)?;
         if previous
             .as_ref()
             .is_some_and(|previous| previous.as_bytes() >= path.as_bytes())
         {
-            return Err(UnpackError::Invalid("the entries are not sorted and unique"));
+            return Err(UnpackError::Invalid(
+                "the entries are not sorted and unique",
+            ));
         }
         let name = relative.trim_end_matches('/');
         let parent = name.rsplit_once('/').map_or("", |(parent, _)| parent);
@@ -465,10 +491,14 @@ fn restore(reader: &mut impl Read, into: &Path) -> Result<(u64, u64), UnpackErro
         previous = Some(path);
     }
     if previous.is_none() {
-        return Err(UnpackError::Invalid("the first entry after the manifest is not profile/"));
+        return Err(UnpackError::Invalid(
+            "the first entry after the manifest is not profile/",
+        ));
     }
     if reader.read(&mut [0])? != 0 {
-        return Err(UnpackError::Invalid("bytes follow the end-of-archive marker"));
+        return Err(UnpackError::Invalid(
+            "bytes follow the end-of-archive marker",
+        ));
     }
     Ok((files, bytes))
 }
@@ -480,7 +510,9 @@ fn relative(path: &str, kind: Kind) -> Result<&str, UnpackError> {
         .strip_prefix(ROOT)
         .ok_or(UnpackError::Invalid("an entry is outside profile/"))?;
     let name = match kind {
-        Kind::Directory => relative.strip_suffix('/').or(relative.is_empty().then_some("")),
+        Kind::Directory => relative
+            .strip_suffix('/')
+            .or(relative.is_empty().then_some("")),
         Kind::File => (!relative.ends_with('/')).then_some(relative),
     }
     .ok_or(UnpackError::Invalid("an entry's kind and path disagree"))?;
@@ -578,15 +610,25 @@ impl Header {
         if &block[257..263] != b"ustar\0" || &block[263..265] != b"00" {
             return Err(UnpackError::Invalid("a header is not a ustar header"));
         }
-        let size = octal(&block[124..136]).ok_or(UnpackError::Invalid("a header's size is not octal"))?;
+        let size =
+            octal(&block[124..136]).ok_or(UnpackError::Invalid("a header's size is not octal"))?;
         Ok((block[156], size))
     }
 
-    fn entry(block: &[u8; BLOCK], kind: u8, size: u64, pax: Option<String>) -> Result<Self, UnpackError> {
+    fn entry(
+        block: &[u8; BLOCK],
+        kind: u8,
+        size: u64,
+        pax: Option<String>,
+    ) -> Result<Self, UnpackError> {
         let kind = match kind {
             b'0' | 0 => Kind::File,
             b'5' => Kind::Directory,
-            _ => return Err(UnpackError::Invalid("an entry is neither a file nor a directory")),
+            _ => {
+                return Err(UnpackError::Invalid(
+                    "an entry is neither a file nor a directory",
+                ))
+            }
         };
         let path = match pax {
             Some(path) => path,
@@ -628,8 +670,12 @@ fn pax_path(data: &[u8]) -> Result<String, UnpackError> {
 
 /// A NUL-terminated header field as UTF-8.
 fn text(field: &[u8]) -> Result<&str, UnpackError> {
-    let end = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
-    std::str::from_utf8(&field[..end]).map_err(|_| UnpackError::Invalid("a header's path is not UTF-8"))
+    let end = field
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(field.len());
+    std::str::from_utf8(&field[..end])
+        .map_err(|_| UnpackError::Invalid("a header's path is not UTF-8"))
 }
 
 /// An octal header number: digits, then NUL or space padding.

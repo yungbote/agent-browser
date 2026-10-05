@@ -17,7 +17,11 @@ fn stopped_host(scratch: &Path, name: &str) -> ProfileHost {
     write(&profile, "Last Version", b"154.0.8037.57");
     write(&profile, "Local State", b"{}");
     write(&profile, "Default/Cookies", COOKIES);
-    write(&profile, "Default/IndexedDB/https_idb.test_0.indexeddb.leveldb/CURRENT", b"M\n");
+    write(
+        &profile,
+        "Default/IndexedDB/https_idb.test_0.indexeddb.leveldb/CURRENT",
+        b"M\n",
+    );
     write(&profile, "Default/Sessions/Session_1", b"tabs");
     host.pack().unwrap();
     host
@@ -55,11 +59,16 @@ fn a_unit_moves_from_one_host_to_another_and_exports_unchanged() {
     let scratch = tempfile::tempdir().unwrap();
     let first = stopped_host(scratch.path(), "first");
     let moved = scratch.path().join("moved.tar");
-    let answer = first.export(&moved).unwrap().expect("a graceful stop's unit");
+    let answer = first
+        .export(&moved)
+        .unwrap()
+        .expect("a graceful stop's unit");
     assert_eq!(answer["bytes"], std::fs::metadata(&moved).unwrap().len());
     assert_eq!(
         answer["sha256"],
-        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&moved).unwrap()))
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            std::fs::read(&moved).unwrap()
+        ))
     );
     assert_eq!(answer["manifest"]["chromeVersion"], "154.0.8037.57");
     assert_eq!(
@@ -87,8 +96,14 @@ fn a_unit_moves_from_one_host_to_another_and_exports_unchanged() {
         "no graceful stop since the install"
     );
     second.pack().unwrap();
-    let again = second.export(&scratch.path().join("again.tar")).unwrap().unwrap();
-    assert_eq!(again["sha256"], answer["sha256"], "an unchanged profile is the same unit");
+    let again = second
+        .export(&scratch.path().join("again.tar"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        again["sha256"], answer["sha256"],
+        "an unchanged profile is the same unit"
+    );
 }
 
 #[test]
@@ -96,7 +111,10 @@ fn a_refused_install_leaves_the_installed_profile_and_its_unit_unchanged() {
     let scratch = tempfile::tempdir().unwrap();
     let host = stopped_host(scratch.path(), "host");
     let good = scratch.path().join("good.tar");
-    stopped_host(scratch.path(), "source").export(&good).unwrap().unwrap();
+    stopped_host(scratch.path(), "source")
+        .export(&good)
+        .unwrap()
+        .unwrap();
     let bytes = std::fs::read(&good).unwrap();
     let before = snapshot(&host.root);
     let archive = |name: &str, bytes: &[u8]| {
@@ -119,7 +137,9 @@ fn a_refused_install_leaves_the_installed_profile_and_its_unit_unchanged() {
         })
     );
     assert_eq!(
-        host.install(Some(archive("unknown", &bytes)), || Err(Refusal::ChromeUnavailable)),
+        host.install(Some(archive("unknown", &bytes)), || Err(
+            Refusal::ChromeUnavailable
+        )),
         Err(Refusal::ChromeUnavailable)
     );
     symlink(
@@ -176,7 +196,10 @@ fn an_export_writes_only_a_new_private_file() {
 
     let fresh = scratch.path().join("fresh.tar");
     host.export(&fresh).unwrap().unwrap();
-    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]
@@ -194,7 +217,10 @@ fn a_profile_past_the_bound_offers_no_stale_unit() {
     );
     std::fs::remove_file(host.profile().join("Default/Big")).unwrap();
     host.pack().unwrap();
-    assert!(host.export(&scratch.path().join("small.tar")).unwrap().is_some());
+    assert!(host
+        .export(&scratch.path().join("small.tar"))
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -247,7 +273,11 @@ fn nothing_unsealed_is_written_outside_the_private_directory_or_the_callers_file
         } else if path.starts_with(&host.root) {
             assert_eq!(mode, if path.is_dir() { 0o700 } else { 0o600 }, "{path:?}");
         } else {
-            assert_eq!(path, scratch.path().join("host"), "only the private directory's parent");
+            assert_eq!(
+                path,
+                scratch.path().join("host"),
+                "only the private directory's parent"
+            );
         }
     }
     let mut names: Vec<String> = std::fs::read_dir(&host.root)
@@ -255,5 +285,9 @@ fn nothing_unsealed_is_written_outside_the_private_directory_or_the_callers_file
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["profile", "unit.tar"], "no copy, partial or index file is left");
+    assert_eq!(
+        names,
+        ["profile", "unit.tar"],
+        "no copy, partial or index file is left"
+    );
 }

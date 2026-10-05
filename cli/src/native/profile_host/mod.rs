@@ -147,12 +147,13 @@ impl ProfileHost {
         }
         match std::fs::symlink_metadata(&self.root) {
             Ok(metadata) if !metadata.is_dir() => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"))
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a directory",
+                ))
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                private_directory(&self.root)?
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => private_directory(&self.root)?,
             Err(error) => return Err(error),
         }
         #[cfg(unix)]
@@ -192,7 +193,9 @@ impl ProfileHost {
         if self.held_by_chrome() {
             return Err(Refusal::BrowserRunning);
         }
-        let incoming = self.root.join(format!("incoming-{}", uuid::Uuid::new_v4().simple()));
+        let incoming = self
+            .root
+            .join(format!("incoming-{}", uuid::Uuid::new_v4().simple()));
         private_directory(&incoming).map_err(failed)?;
         let materialized = match archive {
             Some(mut archive) => host_major().and_then(|host| {
@@ -215,7 +218,9 @@ impl ProfileHost {
                 }
             }
         }
-        let retired = self.root.join(format!("retired-{}", uuid::Uuid::new_v4().simple()));
+        let retired = self
+            .root
+            .join(format!("retired-{}", uuid::Uuid::new_v4().simple()));
         let replaced = self.installed();
         if replaced {
             if let Err(error) = std::fs::rename(self.profile(), &retired) {
@@ -244,7 +249,9 @@ impl ProfileHost {
         if self.held_by_chrome() {
             return Err("a browser still holds the profile".into());
         }
-        let partial = self.root.join(format!("unit-{}.partial", uuid::Uuid::new_v4().simple()));
+        let partial = self
+            .root
+            .join(format!("unit-{}.partial", uuid::Uuid::new_v4().simple()));
         let packed = unit::private_file(&partial)
             .map_err(unit::PackError::from)
             .and_then(|mut out| unit::pack(&self.profile(), &mut out));
@@ -323,7 +330,9 @@ pub(crate) fn take_archive(path: &Path) -> Result<File, Refusal> {
     let archive = unit::open_unfollowed(path).map_err(|_| Refusal::ArchiveUnavailable)?;
     let regular = archive.metadata().is_ok_and(|metadata| metadata.is_file());
     let _ = std::fs::remove_file(path);
-    regular.then_some(archive).ok_or(Refusal::ArchiveUnavailable)
+    regular
+        .then_some(archive)
+        .ok_or(Refusal::ArchiveUnavailable)
 }
 
 /// The major of the Chrome at `executable`, from `--version`.

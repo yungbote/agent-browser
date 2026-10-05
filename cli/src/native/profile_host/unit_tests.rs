@@ -17,14 +17,30 @@ fn profile(root: &Path) -> (String, String) {
     write(root, "Last Version", VERSION.as_bytes());
     write(root, "Local State", b"{\"profile\":{}}");
     write(root, "Default/Cookies", &[7; 3000]);
-    write(root, "Default/Local Storage/leveldb/000003.log", b"_https://a.test\0\x01k");
-    write(root, "Default/IndexedDB/https_a.test_0.indexeddb.leveldb/CURRENT", b"MANIFEST-000001\n");
+    write(
+        root,
+        "Default/Local Storage/leveldb/000003.log",
+        b"_https://a.test\0\x01k",
+    );
+    write(
+        root,
+        "Default/IndexedDB/https_a.test_0.indexeddb.leveldb/CURRENT",
+        b"MANIFEST-000001\n",
+    );
     write(root, "Default/Cache/Cache_Data/data_0", b"cache");
     write(root, "Default/Code Cache/js/index", b"code");
     write(root, "Default/Sessions/Session_1", b"tabs");
     write(root, "Default/Session Storage/000003.log", b"session");
-    write(root, "Default/Service Worker/CacheStorage/a/index", b"offline");
-    write(root, "Default/Service Worker/Database/CURRENT", b"MANIFEST-000001\n");
+    write(
+        root,
+        "Default/Service Worker/CacheStorage/a/index",
+        b"offline",
+    );
+    write(
+        root,
+        "Default/Service Worker/Database/CURRENT",
+        b"MANIFEST-000001\n",
+    );
     write(root, "BrowserMetrics/BrowserMetrics-1.pma", b"metrics");
     write(root, "BrowserMetrics-spare.pma", b"metrics");
     write(root, "Crashpad/settings.dat", b"crash");
@@ -49,7 +65,11 @@ fn tree(root: &Path) -> Vec<(String, Option<Vec<u8>>, u32)> {
         for entry in std::fs::read_dir(at).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
-            let relative = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             let metadata = std::fs::symlink_metadata(&path).unwrap();
             let mode = metadata.permissions().mode() & 0o777;
             if metadata.is_dir() {
@@ -76,7 +96,10 @@ fn a_packed_profile_restores_whole_without_what_chrome_regenerates_or_a_session(
     std::fs::create_dir(&restored).unwrap();
     assert_eq!(unpack(&mut archive, &restored, HOST), Ok(manifest.clone()));
 
-    let names: Vec<String> = tree(&restored).into_iter().map(|(name, _, _)| name).collect();
+    let names: Vec<String> = tree(&restored)
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
     for kept in [
         "Last Version",
         "Local State",
@@ -88,7 +111,10 @@ fn a_packed_profile_restores_whole_without_what_chrome_regenerates_or_a_session(
         prefixed.as_str(),
         long.as_str(),
     ] {
-        assert!(names.iter().any(|name| name == kept), "{kept} kept: {names:?}");
+        assert!(
+            names.iter().any(|name| name == kept),
+            "{kept} kept: {names:?}"
+        );
     }
     for left_out in [
         "Default/Cache",
@@ -102,7 +128,10 @@ fn a_packed_profile_restores_whole_without_what_chrome_regenerates_or_a_session(
         "SingletonLock",
         "Default/Link",
     ] {
-        assert!(!names.iter().any(|name| name == left_out), "{left_out} left out");
+        assert!(
+            !names.iter().any(|name| name == left_out),
+            "{left_out} left out"
+        );
     }
     for (name, bytes, mode) in tree(&restored) {
         match bytes {
@@ -207,8 +236,10 @@ impl Crafted {
     fn file(mut self, path: &str, data: &[u8]) -> Self {
         self.payload.extend(header(path, Some(data.len() as u64)));
         self.payload.extend(data);
-        self.payload
-            .resize(self.payload.len() + (padded(data.len() as u64) as usize - data.len()), 0);
+        self.payload.resize(
+            self.payload.len() + (padded(data.len() as u64) as usize - data.len()),
+            0,
+        );
         self.files += 1;
         self.bytes += data.len() as u64;
         self
@@ -256,27 +287,42 @@ fn every_structure_rule_refuses_the_whole_unit_with_its_reason() {
     let cases: Vec<(&str, Vec<u8>, Result<Manifest, UnpackError>)> = vec![
         (
             "a symbolic link",
-            base().raw(with_kind("profile/link", b'2')).end().archive(|_| {}),
+            base()
+                .raw(with_kind("profile/link", b'2'))
+                .end()
+                .archive(|_| {}),
             invalid("an entry is neither a file nor a directory"),
         ),
         (
             "a hard link",
-            base().raw(with_kind("profile/link", b'1')).end().archive(|_| {}),
+            base()
+                .raw(with_kind("profile/link", b'1'))
+                .end()
+                .archive(|_| {}),
             invalid("an entry is neither a file nor a directory"),
         ),
         (
             "a device",
-            base().raw(with_kind("profile/dev", b'3')).end().archive(|_| {}),
+            base()
+                .raw(with_kind("profile/dev", b'3'))
+                .end()
+                .archive(|_| {}),
             invalid("an entry is neither a file nor a directory"),
         ),
         (
             "a fifo",
-            base().raw(with_kind("profile/fifo", b'6')).end().archive(|_| {}),
+            base()
+                .raw(with_kind("profile/fifo", b'6'))
+                .end()
+                .archive(|_| {}),
             invalid("an entry is neither a file nor a directory"),
         ),
         (
             "a global header",
-            base().raw(with_kind("profile/g", b'g')).end().archive(|_| {}),
+            base()
+                .raw(with_kind("profile/g", b'g'))
+                .end()
+                .archive(|_| {}),
             invalid("an entry is neither a file nor a directory"),
         ),
         (
@@ -301,17 +347,29 @@ fn every_structure_rule_refuses_the_whole_unit_with_its_reason() {
         ),
         (
             "unsorted",
-            base().file("profile/b", b"x").file("profile/a", b"x").end().archive(|_| {}),
+            base()
+                .file("profile/b", b"x")
+                .file("profile/a", b"x")
+                .end()
+                .archive(|_| {}),
             invalid("the entries are not sorted and unique"),
         ),
         (
             "duplicate",
-            base().file("profile/a", b"x").file("profile/a", b"y").end().archive(|_| {}),
+            base()
+                .file("profile/a", b"x")
+                .file("profile/a", b"y")
+                .end()
+                .archive(|_| {}),
             invalid("the entries are not sorted and unique"),
         ),
         (
             "a file and a directory of one name",
-            base().file("profile/a", b"x").directory("profile/a/").end().archive(|_| {}),
+            base()
+                .file("profile/a", b"x")
+                .directory("profile/a/")
+                .end()
+                .archive(|_| {}),
             invalid("a path appears twice"),
         ),
         (
@@ -340,17 +398,24 @@ fn every_structure_rule_refuses_the_whole_unit_with_its_reason() {
         ),
         (
             "counts",
-            base().file("profile/a", b"x").end().archive(|m| m.bytes = 2),
+            base()
+                .file("profile/a", b"x")
+                .end()
+                .archive(|m| m.bytes = 2),
             invalid("the entries differ from the manifest's counts"),
         ),
         (
             "another format",
-            base().end().archive(|m| m.format = "ambit.browser-profile.v2".into()),
+            base()
+                .end()
+                .archive(|m| m.format = "ambit.browser-profile.v2".into()),
             invalid("the manifest is not the format's manifest"),
         ),
         (
             "a newer Chrome",
-            base().end().archive(|m| m.chrome_version = "155.0.1.2".into()),
+            base()
+                .end()
+                .archive(|m| m.chrome_version = "155.0.1.2".into()),
             Err(UnpackError::ChromeNewer {
                 unit: 155,
                 host: 154,
@@ -397,7 +462,15 @@ fn a_unit_past_the_bound_is_refused_before_it_is_read() {
 #[test]
 fn a_chrome_version_is_four_dotted_numbers() {
     assert_eq!(chrome_major("154.0.8037.57"), Some(154));
-    for bad in ["", "154", "154.0.8037", "154.0.8037.57.1", "v154.0.1.2", "154.0.1.x", "154..1.2"] {
+    for bad in [
+        "",
+        "154",
+        "154.0.8037",
+        "154.0.8037.57.1",
+        "v154.0.1.2",
+        "154.0.1.x",
+        "154..1.2",
+    ] {
         assert_eq!(chrome_major(bad), None, "{bad}");
     }
 }
