@@ -682,7 +682,11 @@ mod tests {
                 flow.sent(admitted, size, Instant::now());
             }
             assert!(admitted >= 1, "the first unit is always admitted");
-            assert!(flow.bytes <= window + size, "{window}: {} in flight", flow.bytes);
+            assert!(
+                flow.bytes <= window + size,
+                "{window}: {} in flight",
+                flow.bytes
+            );
             assert!(flow.bytes > window - size, "{window}: the window is used");
 
             let subscriber = Subscriber::new(60, false);

@@ -4966,10 +4966,12 @@ async fn auto_launch(
         restore_key.as_deref(),
     );
     state.prepare_private_profile(&mut options, &configuration, retain_profile);
-    if let Some(ca) = effective_ca_cert
-        .as_ref()
-        .filter(|_| !options.retained_profile.as_ref().is_some_and(|profile| profile.has_nss_home()))
-    {
+    if let Some(ca) = effective_ca_cert.as_ref().filter(|_| {
+        !options
+            .retained_profile
+            .as_ref()
+            .is_some_and(|profile| profile.has_nss_home())
+    }) {
         options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
     }
     state.session_setup = SessionSetup::from_launch_options(&options);
@@ -5766,15 +5768,12 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 
     if needs_relaunch {
         if local_launch {
-            if let Some(ca) = effective_ca_cert
-                .as_ref()
-                .filter(|_| {
-                    !launch_options
-                        .retained_profile
-                        .as_ref()
-                        .is_some_and(|profile| profile.has_nss_home())
-                })
-            {
+            if let Some(ca) = effective_ca_cert.as_ref().filter(|_| {
+                !launch_options
+                    .retained_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.has_nss_home())
+            }) {
                 launch_options.prepared_nss_home = Some(prepare_nss_home(&ca.bundle)?);
             }
         }

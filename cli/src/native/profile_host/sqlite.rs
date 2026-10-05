@@ -20,8 +20,13 @@ const SQLITE_OPEN_READONLY: c_int = 0x1;
 const SQLITE_OPEN_URI: c_int = 0x40;
 
 type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-type Prepare =
-    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type Prepare = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    c_int,
+    *mut *mut c_void,
+    *mut *const c_char,
+) -> c_int;
 type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ColumnCount = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ColumnType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
@@ -71,9 +76,15 @@ fn load() -> Option<Library> {
             column_count: std::mem::transmute::<*mut c_void, ColumnCount>(symbol(
                 c"sqlite3_column_count",
             )?),
-            column_type: std::mem::transmute::<*mut c_void, ColumnType>(symbol(c"sqlite3_column_type")?),
-            column_text: std::mem::transmute::<*mut c_void, ColumnText>(symbol(c"sqlite3_column_text")?),
-            column_int: std::mem::transmute::<*mut c_void, ColumnInt>(symbol(c"sqlite3_column_int64")?),
+            column_type: std::mem::transmute::<*mut c_void, ColumnType>(symbol(
+                c"sqlite3_column_type",
+            )?),
+            column_text: std::mem::transmute::<*mut c_void, ColumnText>(symbol(
+                c"sqlite3_column_text",
+            )?),
+            column_int: std::mem::transmute::<*mut c_void, ColumnInt>(symbol(
+                c"sqlite3_column_int64",
+            )?),
             finalize: std::mem::transmute::<*mut c_void, Finish>(symbol(c"sqlite3_finalize")?),
             close: std::mem::transmute::<*mut c_void, Finish>(symbol(c"sqlite3_close_v2")?),
         })
@@ -106,8 +117,13 @@ pub(crate) fn rows(path: &Path, query: &str) -> Result<Vec<Vec<Column>>, &'stati
             Err(FAILED)
         } else {
             let mut statement = std::ptr::null_mut();
-            if (library.prepare)(database, query.as_ptr(), -1, &mut statement, std::ptr::null_mut())
-                != SQLITE_OK
+            if (library.prepare)(
+                database,
+                query.as_ptr(),
+                -1,
+                &mut statement,
+                std::ptr::null_mut(),
+            ) != SQLITE_OK
             {
                 Err(FAILED)
             } else {
@@ -142,9 +158,7 @@ unsafe fn read_rows(library: &Library, statement: *mut c_void) -> Option<Vec<Vec
                         if text.is_null() {
                             Column::Null
                         } else {
-                            Column::Text(
-                                CStr::from_ptr(text.cast()).to_string_lossy().into_owned(),
-                            )
+                            Column::Text(CStr::from_ptr(text.cast()).to_string_lossy().into_owned())
                         }
                     }
                 })

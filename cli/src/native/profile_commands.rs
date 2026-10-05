@@ -31,7 +31,10 @@ async fn import(cmd: &Value, state: &mut DaemonState) -> Result<Value, Refusal> 
         None if cmd["fresh"] == true => None,
         None => return Err(Refusal::ArchiveUnavailable),
     };
-    if cmd["forgetSites"].as_array().is_some_and(|sites| !sites.is_empty()) {
+    if cmd["forgetSites"]
+        .as_array()
+        .is_some_and(|sites| !sites.is_empty())
+    {
         return Err(Refusal::ForgetUnavailable);
     }
     if state.browser.is_some() || state.sign_in.is_some() {
@@ -96,6 +99,9 @@ pub(super) async fn after_graceful_stop(session_id: &str) {
         .await
         .unwrap_or_else(|_| Err("the pack was interrupted".into()));
     if let Err(reason) = packed {
-        session_log(session_id, &format!("the browser profile was not packed: {reason}"));
+        session_log(
+            session_id,
+            &format!("the browser profile was not packed: {reason}"),
+        );
     }
 }
