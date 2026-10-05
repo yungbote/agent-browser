@@ -662,4 +662,36 @@ mod tests {
         flow.set_link_rate(None);
         assert_eq!(flow.budget(), INITIAL_BUDGET);
     }
+
+    /// Contract section 7: whatever window a path announces, what stands in
+    /// flight is at most that window plus the one unit admitted last, and
+    /// what waits unwritten is at most the window (or a single unit).
+    #[tokio::test]
+    async fn the_standing_queue_is_bounded_by_the_announced_window() {
+        let size = unit(1, false, 1000).wire_bytes;
+        for window in [size, 10 * size] {
+            let rate = LinkRate {
+                bits_per_second: 1_000_000,
+                burst_bytes: window as u32,
+            };
+            let mut flow = Flow::default();
+            flow.set_link_rate(Some(rate));
+            let mut admitted = 0;
+            while flow.has_room(0) && admitted < 1000 {
+                admitted += 1;
+                flow.sent(admitted, size, Instant::now());
+            }
+            assert!(admitted >= 1, "the first unit is always admitted");
+            assert!(flow.bytes <= window + size, "{window}: {} in flight", flow.bytes);
+            assert!(flow.bytes > window - size, "{window}: the window is used");
+
+            let subscriber = Subscriber::new(60, false);
+            subscriber.set_link_rate(rate);
+            subscriber.push(&unit(0, true, 1000));
+            for picture in 1..100 {
+                subscriber.push(&unit(picture, false, 1000));
+                assert!(subscriber.queued_bytes() <= window.max(size), "{window}");
+            }
+        }
+    }
 }
