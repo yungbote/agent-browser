@@ -533,6 +533,55 @@ fn a_capture_admitted_before_backpressure_is_marked_but_not_encoded_after_blocki
     );
 }
 
+/// While the encoder codes one picture and another waits for it, a newer
+/// capture still converts, and replaces the waiting one with its rows: the
+/// next picture coded is the newest the pace allowed, never an older one a
+/// key or a paint would then queue behind.
+#[test]
+fn a_newer_capture_replaces_the_picture_waiting_for_a_busy_encoder() {
+    let encoding = Arc::new(Encoding::new(VideoCodec::Av1Full));
+    lock(&encoding.subscribers).push(Arc::new(Subscriber::new(rate(60), false)));
+    let pixels = vec![128u8; 640 * 480 * 4];
+    let take = |ts: u64, rows: [u32; 2]| {
+        let reply: PictureReply = serde_json::from_value(serde_json::json!({
+            "width": 640, "height": 480, "stride": 2560, "rows": [rows], "cursorIncluded": false
+        }))
+        .unwrap();
+        let capture = Capture {
+            ts,
+            read: Instant::now(),
+            visible: reply.window(),
+            surface: Surface::new(640, 480),
+            input_seq: None,
+            pointer: None,
+            stages: None,
+        };
+        encoding.mark(&reply);
+        encoding.take(&capture, &reply, &pixels);
+    };
+    take(1, [0, 480]);
+    // The encoder takes the first picture and holds its buffer.
+    let coding = lock(&encoding.mailbox).job.take().unwrap();
+    take(2, [0, 10]);
+    take(3, [100, 140]);
+    let mailbox = lock(&encoding.mailbox);
+    let waiting = mailbox.job.as_ref().unwrap();
+    assert_eq!(
+        waiting.capture.ts, 3,
+        "the newest capture waits for the encoder"
+    );
+    assert_eq!(
+        waiting.changed,
+        Band {
+            top: 0,
+            bottom: 140
+        },
+        "with the rows it replaced"
+    );
+    assert!(!mailbox.behind);
+    assert_ne!(waiting.buffer.id, coding.buffer.id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_snapshot_demand_has_no_plan_and_stopped_or_failed_producers_retire_requests() {
     let stopped = rig();

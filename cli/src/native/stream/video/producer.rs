@@ -13,11 +13,13 @@
 //!   and refines it once the screen is still, then hands every unit to the
 //!   encoding's subscribers.
 //!
-//! Each encoding has two picture buffers. A buffer is owned by exactly one
-//! side at a time (moved through the mailbox), so capture and encode overlap
-//! without sharing memory; rows changed while a buffer was away are
-//! remembered and converted when it comes back. An encoder slower than the
-//! rate therefore lowers the rate: the capture waits for a buffer.
+//! Each encoding has three picture buffers: the one the encoder holds, the
+//! one queued for it, and one the capture converts into. A buffer is owned
+//! by exactly one side at a time (moved through the mailbox), so capture and
+//! encode overlap without sharing memory; rows changed while a buffer was
+//! away are remembered and converted when it comes back. An encoder slower
+//! than the rate never makes a capture wait behind an older one: the newest
+//! converted capture replaces the queued one, which takes its rows along.
 //!
 //! Lock order: the producer's state, then an encoding's mailbox, then its
 //! subscribers or the display's surface state; never the reverse.
@@ -109,7 +111,7 @@ struct Mailbox {
     /// A converted picture for the encoder, at most one.
     job: Option<Job>,
     /// Rows changed since each buffer was last converted into.
-    stale: [Vec<bool>; 2],
+    stale: [Vec<bool>; BUFFERS],
     coded: CodedSize,
     /// When this encoding may take its next picture; none before its first,
     /// which is then captured whole.
@@ -375,7 +377,7 @@ impl Inner {
 impl Encoding {
     fn new(codec: VideoCodec) -> Self {
         let chroma = codec.chroma();
-        let buffers = (0..2)
+        let buffers = (0..BUFFERS)
             .map(|id| Buffer {
                 id,
                 picture: Planar::new(chroma, 2, 2),
@@ -389,7 +391,7 @@ impl Encoding {
             mailbox: Mutex::new(Mailbox {
                 free: buffers,
                 job: None,
-                stale: [Vec::new(), Vec::new()],
+                stale: std::array::from_fn(|_| Vec::new()),
                 coded: CodedSize::new(),
                 pace: Pace::default(),
                 visible: None,
