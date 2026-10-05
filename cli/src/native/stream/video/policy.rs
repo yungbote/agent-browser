@@ -173,24 +173,25 @@ pub(super) const EXACT_BITS_PER_SECOND: u32 = 1_000_000;
 /// after it never waits long behind it. A picture codes larger small damage
 /// (a strip of photos, a gradient) for a fraction of the bytes.
 pub(super) const EXACT_UNIT_HOLD: Duration = Duration::from_millis(50);
-/// The most an exact unit's PNG may be: an announced path's share of
-/// `EXACT_UNIT_HOLD` is capped here, and a path that announced no rate gets
-/// it. Measured at device pixel ratio 2: a full-width line of text 45 KB,
-/// two lines 61 KB; a 128-row strip of photos 340 to 360 KB, of noise 665 KB.
+/// The most an exact unit's PNG may be, on the fastest path. Measured at
+/// device pixel ratio 2: a full-width line of text 45 KB, two lines 61 KB;
+/// a 128-row strip of photos 340 to 360 KB, of noise 665 KB.
 pub(super) const EXACT_UNIT_BYTES: usize = 64 * 1024;
 /// The least an exact unit's PNG may be on any path: a typed glyph with its
 /// caret (1.4 KB measured) and a word (1.6 KB) always fit.
 pub(super) const EXACT_UNIT_FLOOR: usize = 8 * 1024;
 
-/// The most one exact unit's PNG may be on a path of `bits_per_second`
-/// (`None` when no viewer announced a rate).
+/// The most one exact unit's PNG may be on a path of `bits_per_second`.
+/// With no rate announced (`None`) it assumes what the exact credit assumes,
+/// `EXACT_BITS_PER_SECOND`, which lands on the floor: typing stays exact, a
+/// reflowed line leaves as a picture until a viewer says what its path
+/// carries.
 pub(super) fn exact_unit_ceiling(bits_per_second: Option<u32>) -> usize {
-    bits_per_second.map_or(EXACT_UNIT_BYTES, |rate| {
-        let bytes = u128::from(rate) * EXACT_UNIT_HOLD.as_millis() / 8 / 1000;
-        usize::try_from(bytes)
-            .unwrap_or(usize::MAX)
-            .clamp(EXACT_UNIT_FLOOR, EXACT_UNIT_BYTES)
-    })
+    let rate = bits_per_second.unwrap_or(EXACT_BITS_PER_SECOND);
+    let bytes = u128::from(rate) * EXACT_UNIT_HOLD.as_millis() / 8 / 1000;
+    usize::try_from(bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(EXACT_UNIT_FLOOR, EXACT_UNIT_BYTES)
 }
 
 /// Byte credit at a path's rate, held to one quantum (a fortieth of a
@@ -423,10 +424,11 @@ mod tests {
     use super::*;
 
     /// One exact unit holds a path at most 50 ms, between a glyph's floor
-    /// and the cap, and a path that announced no rate gets the cap.
+    /// and the cap; a path that announced no rate is taken at the exact
+    /// credit's own rate, which lands on the floor.
     #[test]
     fn an_exact_unit_holds_its_path_briefly() {
-        assert_eq!(exact_unit_ceiling(None), 64 * 1024);
+        assert_eq!(exact_unit_ceiling(None), 8 * 1024);
         assert_eq!(exact_unit_ceiling(Some(4_000_000)), 25_000);
         assert_eq!(exact_unit_ceiling(Some(1_000_000)), 8 * 1024);
         assert_eq!(exact_unit_ceiling(Some(1_000)), 8 * 1024);
