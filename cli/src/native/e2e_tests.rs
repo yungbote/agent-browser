@@ -16095,10 +16095,13 @@ fn displayed_cursor(pid: u32, env: &EnvGuard) -> (u16, u16) {
             .split(|byte| *byte == 0)
             .find_map(|entry| entry.strip_prefix(format!("{name}=").as_bytes()))
             .map(|value| String::from_utf8_lossy(value).into_owned())
-            .unwrap_or_else(|| panic!("Chrome has no {name}"))
     };
-    env.set("XAUTHORITY", &variable("XAUTHORITY"));
-    let display = CString::new(variable("DISPLAY")).unwrap();
+    // A display that takes no authority file gives Chrome none.
+    match variable("XAUTHORITY") {
+        Some(authority) => env.set("XAUTHORITY", &authority),
+        None => env.remove("XAUTHORITY"),
+    }
+    let display = CString::new(variable("DISPLAY").expect("Chrome has no DISPLAY")).unwrap();
     /// The leading fields of `XFixesCursorImage`.
     #[repr(C)]
     struct CursorImage {
@@ -16170,6 +16173,12 @@ async fn e2e_native_cursor_is_24_css_px_at_every_presentation_width() {
     env.set("DISPLAY", "");
     env.remove("XCURSOR_SIZE");
     env.set("AGENT_BROWSER_SYSTEM_THEME", "xsettingsd");
+    // Without it the theme projects nothing and Chromium sizes the cursor
+    // from each screen, which is not what this witnesses.
+    assert!(
+        std::path::Path::new("/usr/bin/xsettingsd").exists(),
+        "the witness needs /usr/bin/xsettingsd, as the workspace image has"
+    );
     let mut state = DaemonState::new();
     let enabled =
         control_test_command(&json!({"action":"stream_enable","port":0}), &mut state).await;
