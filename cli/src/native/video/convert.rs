@@ -78,7 +78,7 @@ fn full_rows(
     std::thread::scope(|scope| {
         for _ in 1..threads {
             if std::thread::Builder::new()
-                .spawn_scoped(scope, &work)
+                .spawn_scoped(scope, work)
                 .is_err()
             {
                 break;
