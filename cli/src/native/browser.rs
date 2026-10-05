@@ -220,7 +220,8 @@ pub(crate) fn error_code(error: &str) -> Option<&str> {
             | TAB_CLOSE_HELD
             | super::error_pages::ERROR_PAGE
     ) || code.starts_with("webmcp_")
-        || code.starts_with("browser_operation_");
+        || code.starts_with("browser_operation_")
+        || code.starts_with("profile_");
     coded.then_some(code)
 }
 

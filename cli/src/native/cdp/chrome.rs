@@ -69,7 +69,7 @@ pub struct ChromeProcess {
     /// executable; a relaunch starts from exactly these.
     launch: Box<LaunchOptions>,
     executable: PathBuf,
-    temp_user_data_dir: Option<Arc<TemporaryBrowserDirectory>>,
+    temp_user_data_dir: Option<Arc<BrowserDirectory>>,
     temp_nss_home: Option<PreparedNssHome>,
     /// On Unix, the process group ID used to kill the entire Chrome process tree.
     #[cfg(unix)]
@@ -92,12 +92,27 @@ enum WindowTheme {
     System,
 }
 
-struct TemporaryBrowserDirectory {
+/// A directory a browser runs from: a temporary one is removed with its last
+/// owner, a kept one (a browser host's managed profile) stays.
+struct BrowserDirectory {
     path: PathBuf,
+    temporary: bool,
 }
 
-impl Drop for TemporaryBrowserDirectory {
+impl BrowserDirectory {
+    fn temporary(path: PathBuf) -> Self {
+        Self {
+            path,
+            temporary: true,
+        }
+    }
+}
+
+impl Drop for BrowserDirectory {
     fn drop(&mut self) {
+        if !self.temporary {
+            return;
+        }
         for attempt in 0..3 {
             match std::fs::remove_dir_all(&self.path) {
                 Ok(()) => break,
@@ -117,7 +132,7 @@ impl Drop for TemporaryBrowserDirectory {
 
 #[derive(Clone)]
 pub(crate) struct PreparedNssHome {
-    inner: Arc<TemporaryBrowserDirectory>,
+    inner: Arc<BrowserDirectory>,
 }
 
 impl PreparedNssHome {
@@ -131,12 +146,30 @@ impl PreparedNssHome {
 #[derive(Clone)]
 pub(crate) struct RetainedChromeProfile {
     disposition: Arc<SiteProfileDisposition>,
-    directory: Arc<TemporaryBrowserDirectory>,
+    directory: Arc<BrowserDirectory>,
     nss_home: Option<PreparedNssHome>,
 }
 
-#[cfg(test)]
 impl RetainedChromeProfile {
+    /// A browser host's managed profile, kept when its last owner drops it,
+    /// with a site custody of its own.
+    pub(crate) fn kept(path: PathBuf) -> Self {
+        Self {
+            disposition: Arc::default(),
+            directory: Arc::new(BrowserDirectory {
+                path,
+                temporary: false,
+            }),
+            nss_home: None,
+        }
+    }
+
+    /// Whether this profile already carries its NSS trust home.
+    pub(crate) fn has_nss_home(&self) -> bool {
+        self.nss_home.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.directory.path
     }
@@ -1380,7 +1413,7 @@ pub(crate) fn prepare_nss_home(ca_cert: &CaBundle) -> Result<PreparedNssHome, St
     }
 
     Ok(PreparedNssHome {
-        inner: Arc::new(TemporaryBrowserDirectory { path: home }),
+        inner: Arc::new(BrowserDirectory::temporary(home)),
     })
 }
 
@@ -1390,8 +1423,14 @@ pub(crate) fn prepare_nss_home(_ca_cert: &CaBundle) -> Result<PreparedNssHome, S
 }
 
 fn resolve_prepared_nss_home(options: &LaunchOptions) -> Result<Option<PreparedNssHome>, String> {
-    if let Some(profile) = options.retained_profile.as_ref() {
-        return Ok(profile.nss_home.clone());
+    // A retained profile keeps the trust home it was first launched with; a
+    // managed profile that has none yet takes this launch's.
+    if let Some(home) = options
+        .retained_profile
+        .as_ref()
+        .and_then(|profile| profile.nss_home.clone())
+    {
+        return Ok(Some(home));
     }
     if let Some(home) = options.prepared_nss_home.clone() {
         return Ok(Some(home));
@@ -1539,7 +1578,7 @@ fn launch_chrome_blocking(
                 // to the temp path (treated as a user-supplied path, no second temp dir).
                 if let Some(ref dir) = profile_temp_dir {
                     process.temp_user_data_dir =
-                        Some(Arc::new(TemporaryBrowserDirectory { path: dir.clone() }));
+                        Some(Arc::new(BrowserDirectory::temporary(dir.clone())));
                 }
                 return Ok(process);
             }
@@ -1633,7 +1672,7 @@ fn try_launch_chrome(
         .retained_profile
         .as_ref()
         .map(|profile| profile.directory.clone())
-        .or_else(|| temp_user_data_dir.map(|path| Arc::new(TemporaryBrowserDirectory { path })));
+        .or_else(|| temp_user_data_dir.map(|path| Arc::new(BrowserDirectory::temporary(path))));
     if new_host_profile {
         super::profiles::prepare_new_host_profile(&user_data_dir)?;
     }
@@ -2733,7 +2772,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         PreparedNssHome {
-            inner: Arc::new(TemporaryBrowserDirectory { path }),
+            inner: Arc::new(BrowserDirectory::temporary(path)),
         }
     }
 
@@ -2833,7 +2872,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         RetainedChromeProfile {
             disposition: Arc::default(),
-            directory: Arc::new(TemporaryBrowserDirectory { path }),
+            directory: Arc::new(BrowserDirectory::temporary(path)),
             nss_home: None,
         }
     }
@@ -3019,7 +3058,7 @@ mod tests {
         );
         process.endpoint = Some("ws://127.0.0.1:1/devtools/browser/test".into());
         process.temp_user_data_dir =
-            Some(Arc::new(TemporaryBrowserDirectory { path: dir.clone() }));
+            Some(Arc::new(BrowserDirectory::temporary(dir.clone())));
         process.temp_nss_home = Some(nss.clone());
         process.xvfb = Some(display.clone());
 
@@ -4365,7 +4404,7 @@ mod tests {
                 endpoint: None,
                 launch: Box::default(),
                 executable: PathBuf::new(),
-                temp_user_data_dir: Some(Arc::new(TemporaryBrowserDirectory { path: dir.clone() })),
+                temp_user_data_dir: Some(Arc::new(BrowserDirectory::temporary(dir.clone()))),
                 temp_nss_home: None,
                 #[cfg(unix)]
                 pgid: None,
@@ -4394,7 +4433,7 @@ mod tests {
             endpoint: None,
             launch: Box::default(),
             executable: PathBuf::new(),
-            temp_user_data_dir: Some(Arc::new(TemporaryBrowserDirectory { path: dir.clone() })),
+            temp_user_data_dir: Some(Arc::new(BrowserDirectory::temporary(dir.clone()))),
             temp_nss_home: None,
             #[cfg(unix)]
             pgid: None,
