@@ -1061,6 +1061,42 @@ async fn small_damage_past_the_exact_byte_credit_is_a_picture() {
     viewer.assert_ordered();
 }
 
+/// A picture sent while exact units are in debt carries the rows the exact
+/// unit changed, and once the debt is repaid and the screen has rested, small
+/// damage leaves exact again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pictures_in_exact_debt_carry_its_rows_and_exact_units_return() {
+    let rig = rig();
+    let mut viewer = Viewer::new(rig.subscribe_exact());
+    viewer.motion().await;
+    viewer.refined().await;
+    // 2 KB a second: one small exact unit (about 400 bytes with its header)
+    // leaves about 200 ms of debt, and the refinement after the picture
+    // fits well inside the rest that follows.
+    viewer.subscription.set_link_rate(LinkRate {
+        bits_per_second: 16_000,
+        burst_bytes: 64 * 1024,
+    });
+    rig.paint(100, 140, RED);
+    assert!(viewer.unit().await.exact.is_some());
+    rig.paint(300, 310, BLUE);
+    let picture = viewer.until_shows(305, BLUE).await;
+    assert!(picture.exact.is_none(), "in debt, a picture");
+    assert!(
+        near(viewer.painted(120), RED),
+        "it carries the exact unit's rows"
+    );
+    // Rest for 1.5 s, taking what arrives as a viewer does.
+    let rested = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < rested {
+        viewer.settle().await;
+    }
+    rig.paint(100, 140, GREEN);
+    let exact = viewer.until_shows(120, GREEN).await;
+    assert!(exact.exact.is_some(), "the debt repaid, exact again");
+    viewer.assert_ordered();
+}
+
 /// Exact units are full-colour pixels, so only a 4:4:4 stream carries them:
 /// a viewer of a subsampled stream that declared them gets pictures, whose
 /// colour a later picture keeps.
@@ -1337,7 +1373,7 @@ fn a_wait_for_damage_ends_when_another_encoding_owes_a_picture() {
     );
 }
 
-/// An encoding whose encoder holds both buffers takes no picture; it owes
+/// An encoding with no free buffer takes no picture; it owes
 /// one once a buffer comes back, which the capture thread cannot hear while
 /// the helper waits: a wait for damage ends when it is due, and after that
 /// within its period.
@@ -1423,7 +1459,7 @@ fn a_change_after_a_still_moment_is_captured_as_it_paints() {
 /// An encoding of `rate` whose last picture was `ago` before `now` (none:
 /// it has none yet) in a stream of steady damage, so its next picture is due
 /// a period after that one; that has seen the screen or not, and whose
-/// encoder holds both buffers or not.
+/// buffers are all taken or not.
 fn encoding(
     rate: u32,
     ago: Option<Duration>,
@@ -1566,13 +1602,12 @@ async fn a_capture_thread_that_unwinds_ends_every_subscription() {
     let rig = rig();
     let viewer = rig.subscribe();
     assert!(unit(&viewer).await.key);
-    let inner = Arc::downgrade(&rig.producer.inner);
-    let unwound = std::thread::spawn(move || {
-        let _ends = CaptureEnds(inner);
-        panic!("a capture that cannot continue");
-    })
-    .join();
-    assert!(unwound.is_err());
+    // The capture thread itself panics in its next round.
+    rig.producer
+        .inner
+        .capture_fault
+        .store(true, std::sync::atomic::Ordering::Release);
+    rig.paint(100, 140, RED);
     loop {
         match delivery(&viewer).await {
             Delivery::Unit(_) => continue,

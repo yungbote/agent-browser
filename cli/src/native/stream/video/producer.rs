@@ -74,6 +74,9 @@ struct Inner {
     /// with room again, or stopping.
     wake: Condvar,
     stopping: AtomicBool,
+    /// A test's fault: the capture thread panics in its next round.
+    #[cfg(test)]
+    capture_fault: AtomicBool,
 }
 
 #[derive(Default)]
@@ -183,8 +186,9 @@ struct Due {
     whole: bool,
     /// It has not seen the screen: the helper need not wait for damage.
     behind: bool,
-    /// Its encoder holds both buffers: it takes a picture once one comes
-    /// back, which wakes the capture thread.
+    /// No buffer is free (the encoder's and the queued one took the rest):
+    /// it takes a picture once one comes back, which wakes the capture
+    /// thread.
     busy: bool,
 }
 
@@ -261,6 +265,8 @@ impl Producer {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             stopping: AtomicBool::new(false),
+            #[cfg(test)]
+            capture_fault: AtomicBool::new(false),
         });
         let capture = Arc::downgrade(&inner);
         std::thread::Builder::new()
@@ -523,7 +529,7 @@ impl Encoding {
         })
     }
 
-    /// Remembers the rows a picture wrote, for both buffers and for the
+    /// Remembers the rows a picture wrote, for every buffer and for the
     /// encoder: a window that moved changed every row.
     fn mark(&self, reply: &PictureReply) {
         let mut mailbox = lock(&self.mailbox);
@@ -943,6 +949,10 @@ fn capture_loop(inner: Weak<Inner>) {
         let Some(plan) = plan(&inner) else {
             return;
         };
+        #[cfg(test)]
+        if inner.capture_fault.swap(false, Ordering::AcqRel) {
+            panic!("a capture that cannot continue");
+        }
         let Some(pictures) = inner.source.display.pictures() else {
             inner.fail("the display helper serves no pictures".into());
             return;
