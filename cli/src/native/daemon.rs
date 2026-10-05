@@ -359,7 +359,7 @@ async fn run_socket_server(
         }
         Ok(Ok(_)) => {}
     }
-    let _ = close_all_browser_backends(&mut state).await;
+    close_all_browser_backends(&mut state).await;
     // The process can remain alive while its browser finishes closing. End
     // the visual stream explicitly before runtime teardown drops its tasks.
     if let Some(server) = state.stream_server.take() {
@@ -387,7 +387,7 @@ async fn maintain_browser(state: Arc<tokio::sync::Mutex<DaemonState>>, autosave_
             .map(|manager| manager.has_process_exited())
             .unwrap_or(false);
         if process_exited {
-            let _ = close_current_browser(&mut state, ClosedReason::Exited).await;
+            close_current_browser(&mut state, ClosedReason::Exited).await;
         } else if state.browser.is_some() {
             if let Err(error) = state.drain_cdp_events_background().await {
                 let _ = writeln!(
@@ -1057,9 +1057,7 @@ mod tests {
         assert_eq!(reply(&mut release).await["success"], true);
         drop(release);
         task.await.unwrap();
-        close_current_browser(&mut *state.lock().await, ClosedReason::Closed)
-            .await
-            .unwrap();
+        close_current_browser(&mut *state.lock().await, ClosedReason::Closed).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1251,9 +1249,7 @@ mod tests {
                 .unwrap(),
             target
         );
-        close_current_browser(&mut *state.lock().await, ClosedReason::Closed)
-            .await
-            .unwrap();
+        close_current_browser(&mut *state.lock().await, ClosedReason::Closed).await;
     }
 
     /// A display helper that acknowledges every control operation and

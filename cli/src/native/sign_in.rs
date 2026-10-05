@@ -307,7 +307,7 @@ pub(super) fn hand_back(state: &mut DaemonState) -> BoxFuture<'_, ()> {
                 }
                 HandBack::Fail(repeatable) => {
                     state.restart_from = repeatable;
-                    let _ = close_current_browser(state, ClosedReason::RestartFailed).await;
+                    close_current_browser(state, ClosedReason::RestartFailed).await;
                 }
             }
             state.browser_restarting = false;
@@ -344,7 +344,7 @@ pub(super) async fn maintain(state: &mut DaemonState) {
         return;
     };
     if sign_in.has_exited() {
-        let _ = close_current_browser(state, ClosedReason::Exited)
+        close_current_browser(state, ClosedReason::Exited)
             .boxed()
             .await;
     } else if state
@@ -460,7 +460,7 @@ async fn relaunch_automation(
             &format!("automation relaunch failed: {error}"),
         );
         state.restart_from = Some(relaunch);
-        let _ = close_current_browser(state, ClosedReason::RestartFailed).await;
+        close_current_browser(state, ClosedReason::RestartFailed).await;
     }
     relaunched.is_ok()
 }
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(again["reason"], "restart_failed", "{again}");
         assert_eq!(again["restartable"], true, "{again}");
 
-        let _ = close_current_browser(&mut state, ClosedReason::Closed).await;
+        close_current_browser(&mut state, ClosedReason::Closed).await;
         assert!(!state.restartable());
         let refused = restart(&mut state, &request)
             .await
@@ -762,7 +762,7 @@ mod tests {
         let answer = restart(&mut state, &request).await.ok().expect("restarted");
         assert_eq!(answer["status"], "restarted");
         assert!(state.sign_in.is_some(), "nothing was relaunched");
-        let _ = close_current_browser(&mut state, ClosedReason::Closed).await;
+        close_current_browser(&mut state, ClosedReason::Closed).await;
         let _ = std::fs::remove_dir_all(directory);
     }
 

@@ -2588,7 +2588,7 @@ async fn apply_restore_config_after_confirmation(
 
     if restore_key_changed && had_browser {
         let _ = auto_save_restore_state(state).await;
-        let _ = close_current_browser(state, ClosedReason::Closed).await;
+        close_current_browser(state, ClosedReason::Closed).await;
     }
 
     apply_restore_config_from_command(cmd, state)?;
@@ -2618,10 +2618,7 @@ async fn close_active_provider_session(state: &mut DaemonState) {
 /// and tells every viewer why (`reason`). A browser that closed without
 /// being asked to keeps its launch, which a person's `restart` or the
 /// agent's next action repeats, and its reason goes to the session log.
-pub(crate) async fn close_current_browser(
-    state: &mut DaemonState,
-    reason: ClosedReason,
-) -> Result<(), String> {
+pub(crate) async fn close_current_browser(state: &mut DaemonState, reason: ClosedReason) {
     state.browser_closed = reason;
     state.browser_restarting = false;
     if reason == ClosedReason::Closed {
@@ -2651,7 +2648,6 @@ pub(crate) async fn close_current_browser(
     state.webmcp_enabled = false;
     forget_browser_session(state);
     state.update_stream_client().await;
-    Ok(())
 }
 
 /// Forget what belonged to one browser process: its network attachment,
@@ -2672,8 +2668,8 @@ fn forget_browser_session(state: &mut DaemonState) {
 ///
 /// Lifecycle shutdown paths use this instead of `close_current_browser`
 /// because Safari and iOS sessions live outside `state.browser`.
-pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Result<(), String> {
-    let close_result = close_current_browser(state, ClosedReason::Closed).await;
+pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) {
+    close_current_browser(state, ClosedReason::Closed).await;
     state.retained_profile = None;
 
     if let Some(ref mut webdriver) = state.webdriver_backend {
@@ -2689,24 +2685,17 @@ pub(crate) async fn close_all_browser_backends(state: &mut DaemonState) -> Resul
     }
     state.safari_driver = None;
     state.backend_type = BackendType::Cdp;
-
-    close_result
 }
 
 async fn close_after_network_control_failure(
     state: &mut DaemonState,
     error: String,
 ) -> Result<(), String> {
-    let close_error = close_current_browser(state, ClosedReason::Closed)
-        .await
-        .err();
-    Err(match close_error {
-        Some(close_error) => format!(
-            "Failed to install browser network controls: {} (also failed to close browser: {})",
-            error, close_error
-        ),
-        None => format!("Failed to install browser network controls: {}", error),
-    })
+    close_current_browser(state, ClosedReason::Closed).await;
+    Err(format!(
+        "Failed to install browser network controls: {}",
+        error
+    ))
 }
 
 fn provider_plugin_launch_options_from_command(cmd: &Value) -> Value {
@@ -3651,7 +3640,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 || state.active_provider_session.is_some();
             if state.browser.is_some() || state.active_provider_session.is_some() {
                 let _ = auto_save_restore_state(state).await;
-                let _ = close_current_browser(state, ClosedReason::Closed).await;
+                close_current_browser(state, ClosedReason::Closed).await;
             }
             if let Err(e) = auto_launch(state, plugins_from_command_or_env(cmd)).await {
                 let context = auto_launch_error_context(env::var("AGENT_BROWSER_CDP").is_ok());
@@ -4002,7 +3991,7 @@ async fn apply_tab_binding_on_attach_or_rollback(state: &mut DaemonState) -> Res
     match apply_tab_binding_on_attach(state).await {
         Ok(v) => Ok(v),
         Err(e) => {
-            let _ = rollback_failed_launch(state).await;
+            rollback_failed_launch(state).await;
             Err(e)
         }
     }
@@ -4731,7 +4720,7 @@ async fn auto_launch(
         state.browser = Some(BrowserManager::connect_auto().await?);
         if !apply_tab_binding_on_attach_or_rollback(state).await? {
             if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
-                let _ = rollback_failed_launch(state).await;
+                rollback_failed_launch(state).await;
                 return Err(e);
             }
         }
@@ -5395,10 +5384,9 @@ async fn load_storage_state(state: &mut DaemonState, path: &Option<String>) -> R
     Ok(())
 }
 
-async fn rollback_failed_launch(state: &mut DaemonState) -> Result<(), String> {
-    let close_result = close_current_browser(state, ClosedReason::Closed).await;
+async fn rollback_failed_launch(state: &mut DaemonState) {
+    close_current_browser(state, ClosedReason::Closed).await;
     state.ref_map.clear();
-    close_result
 }
 
 async fn load_storage_state_or_rollback(
@@ -5406,12 +5394,7 @@ async fn load_storage_state_or_rollback(
     path: &Option<String>,
 ) -> Result<(), String> {
     if let Err(err) = load_storage_state(state, path).await {
-        if let Err(close_err) = rollback_failed_launch(state).await {
-            return Err(format!(
-                "{} (also failed to roll back browser after launch: {})",
-                err, close_err
-            ));
-        }
+        rollback_failed_launch(state).await;
         return Err(err);
     }
 
@@ -5681,7 +5664,7 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         }
         if had_browser_before_launch {
             let _ = auto_save_restore_state(state).await;
-            close_current_browser(state, ClosedReason::Closed).await?;
+            close_current_browser(state, ClosedReason::Closed).await;
         }
     } else {
         load_storage_state(state, &storage_state_owned).await?;
@@ -5754,7 +5737,7 @@ async fn handle_launch(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
         state.browser = Some(BrowserManager::connect_auto().await?);
         if !apply_tab_binding_on_attach_or_rollback(state).await? {
             if let Err(e) = open_fresh_tab_for_auto_connect(state).await {
-                let _ = rollback_failed_launch(state).await;
+                rollback_failed_launch(state).await;
                 return Err(e);
             }
         }
@@ -6302,7 +6285,7 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
 
 async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     let save_result = auto_save_restore_state(state).await;
-    close_all_browser_backends(state).await?;
+    close_all_browser_backends(state).await;
 
     // Stop background Fetch handler
     if let Some(task) = state.fetch_handler_task.take() {
@@ -15499,7 +15482,7 @@ mod tests {
             .expect_err("invalid session should fail attachment");
         let contents_after_failure = fs::read(&output_path);
 
-        let _ = close_current_browser(&mut state, ClosedReason::Closed).await;
+        close_current_browser(&mut state, ClosedReason::Closed).await;
 
         assert!(error.to_ascii_lowercase().contains("session"), "{error}");
         assert_eq!(
@@ -15583,7 +15566,7 @@ mod tests {
             .expect("preserved recording should still stop normally");
         let _ = ws.close(None).await;
         let _ = handle_stream_disable(&mut state).await;
-        let _ = close_current_browser(&mut state, ClosedReason::Closed).await;
+        close_current_browser(&mut state, ClosedReason::Closed).await;
         let _ = fs::remove_file(previous_path);
 
         assert!(error.contains("ffmpeg"), "{error}");
@@ -15835,9 +15818,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             }],
         });
 
-        close_current_browser(&mut state, ClosedReason::Closed)
-            .await
-            .unwrap();
+        close_current_browser(&mut state, ClosedReason::Closed).await;
 
         assert!(state.active_provider_session.is_none());
         assert!(!state.active_provider_connection);
@@ -15874,9 +15855,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             .insert("frame-1".to_string(), "session-1".to_string());
         state.active_iframe_sessions.insert("session-1".to_string());
 
-        close_current_browser(&mut state, ClosedReason::Closed)
-            .await
-            .unwrap();
+        close_current_browser(&mut state, ClosedReason::Closed).await;
 
         assert!(state.iframe_sessions.is_empty());
         assert!(state.active_iframe_sessions.is_empty());
