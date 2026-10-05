@@ -1839,7 +1839,12 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
         assert!(status.success(), "the journey's process failed: {status}");
         return;
     };
-    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY", "HOME", "AGENT_BROWSER_NAMESPACE"]);
+    let env = EnvGuard::new(&[
+        "AGENT_BROWSER_WINDOW_STREAM",
+        "DISPLAY",
+        "HOME",
+        "AGENT_BROWSER_NAMESPACE",
+    ]);
     env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
     env.set("DISPLAY", "");
     env.remove("AGENT_BROWSER_NAMESPACE");
@@ -1870,7 +1875,9 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
     let released = command(&control("release", &controller), &mut state).await;
     let hand_back = started.elapsed();
     assert_eq!(assert_success(&released)["status"], "released");
-    assert!(first_home.join(".agent-browser/profile-host/unit.tar").is_file());
+    assert!(first_home
+        .join(".agent-browser/profile-host/unit.tar")
+        .is_file());
     let exported = command(
         &json!({"action":"profile_export","archive":unit.to_str().unwrap(),"stop":true}),
         &mut state,
@@ -1887,7 +1894,10 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
         .filter_map(|entry| entry["origin"].as_str())
         .collect();
     assert!(origins.contains(&"http://127.0.0.1"), "cookies: {exported}");
-    assert!(origins.contains(&site.origin.as_str()), "IndexedDB: {exported}");
+    assert!(
+        origins.contains(&site.origin.as_str()),
+        "IndexedDB: {exported}"
+    );
     let unit_bytes = std::fs::read(&unit).unwrap();
     assert!(
         !exported["entries"].to_string().contains("person"),
@@ -1910,7 +1920,10 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
     let first_tabs = tab_urls(&command(&json!({"action":"tab_list"}), &mut state).await);
     let restoring = ChromeMain::observe(&state).await;
     assert_eq!(restoring.user_data_dir(), second_profile.to_str().unwrap());
-    assert!(restoring.has("--restore-last-session"), "session cookies restored");
+    assert!(
+        restoring.has("--restore-last-session"),
+        "session cookies restored"
+    );
     assert!(
         !first_tabs.iter().any(|url| url.starts_with(&site.origin)),
         "no tab of the old host: {first_tabs:?}"
@@ -1919,8 +1932,14 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
     let loads = site.loads();
     assert_success(&command(&json!({"action":"navigate","url":site.page()}), &mut state).await);
     let restored = site.load(loads).await;
-    assert!(restored["cookie"].contains("kept=1"), "lasting cookie: {restored:?}");
-    assert!(restored["cookie"].contains("person=1"), "session cookie: {restored:?}");
+    assert!(
+        restored["cookie"].contains("kept=1"),
+        "lasting cookie: {restored:?}"
+    );
+    assert!(
+        restored["cookie"].contains("person=1"),
+        "session cookie: {restored:?}"
+    );
     assert_eq!(restored["ls"], "ls-1", "{restored:?}");
     assert_eq!(restored["idb"], "idb-1", "{restored:?}");
 
@@ -1929,7 +1948,9 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
     let loads = site.loads();
     let (entered, _) = sign_in(&mut state, &controller, 1, 600_000).await;
     assert_eq!(assert_success(&entered)["status"], "applied");
-    ChromeMain::observe(&state).await.assert_without_automation();
+    ChromeMain::observe(&state)
+        .await
+        .assert_without_automation();
     let person = site.load(loads).await;
     assert_eq!(person["webdriver"], "false", "{person:?}");
     assert!(person["cookie"].contains("person=1"), "{person:?}");

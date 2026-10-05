@@ -3057,8 +3057,7 @@ mod tests {
             },
         );
         process.endpoint = Some("ws://127.0.0.1:1/devtools/browser/test".into());
-        process.temp_user_data_dir =
-            Some(Arc::new(BrowserDirectory::temporary(dir.clone())));
+        process.temp_user_data_dir = Some(Arc::new(BrowserDirectory::temporary(dir.clone())));
         process.temp_nss_home = Some(nss.clone());
         process.xvfb = Some(display.clone());
 

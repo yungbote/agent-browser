@@ -162,7 +162,10 @@ mod tests {
         };
         let (origin, times) = cookie(&row(".A.test", 1, 0, 1)).unwrap();
         assert_eq!(origin, "https://a.test");
-        assert_eq!(iso(times.last_access).as_deref(), Some("2025-08-18T14:13:20.000Z"));
+        assert_eq!(
+            iso(times.last_access).as_deref(),
+            Some("2025-08-18T14:13:20.000Z")
+        );
         assert!(times.expires.is_some());
         assert_eq!(cookie(&row("b.test", 0, 2, 0)).unwrap().0, "https://b.test");
         let (origin, session) = cookie(&row("c.test", 0, 1, 0)).unwrap();
