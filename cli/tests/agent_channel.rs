@@ -210,11 +210,6 @@ impl Host {
 
     /// The host-bound MCP client as the host spawns it: the binding's
     /// environment and none of the test's own.
-    fn client(&self) -> Command {
-        self.client_of(CONFIG)
-    }
-
-    /// The client of the host-bound config `config`.
     fn client_of(&self, config: &str) -> Command {
         let mut command = Command::new(BIN);
         for (key, _) in std::env::vars_os() {

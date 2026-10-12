@@ -61,15 +61,14 @@ async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     // Claim ownership before changing metadata, sockets, or log files. The guard
     // cleans up only this daemon's files and releases its lock after shutdown.
     let owner = DaemonSession::acquire(session, mode == DaemonMode::Foreground)?;
-    let socket_dir = get_daemon_socket_dir();
-    let socket_path = socket_dir.join(format!("{}.sock", session));
-    let stream_path = socket_dir.join(format!("{}.stream", session));
+    let home = owner.files();
+    let stream_path = home.path("stream");
 
     #[cfg(unix)]
     if mode == DaemonMode::Detached {
         use std::os::unix::io::AsRawFd;
         let log_path = if env::var("AGENT_BROWSER_DEBUG").is_ok() {
-            socket_dir.join(format!("{}.log", session))
+            home.path("log")
         } else {
             PathBuf::from("/dev/null")
         };
@@ -136,9 +135,7 @@ async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     let autosave_interval_ms = autosave_interval_ms_from_env();
 
     run_socket_server(
-        &socket_path,
-        session,
-        owner.files(),
+        home,
         stream_client,
         stream_server_instance,
         idle_activity,
@@ -201,8 +198,6 @@ fn autosave_interval_ms_from_env() -> u64 {
 }
 
 async fn run_socket_server(
-    socket_path: &PathBuf,
-    session: &str,
     home: &crate::connection::SessionFiles,
     stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>>,
     stream_server: Option<Arc<StreamServer>>,
@@ -210,12 +205,13 @@ async fn run_socket_server(
     idle_timeout: Option<IdleTimeout>,
     autosave_interval_ms: u64,
 ) -> Result<(), String> {
+    let session = home.session();
     let shutdown = shutdown_signal()?;
     tokio::pin!(shutdown);
     let idle_timeout_ms = idle_timeout.map(|t| t.ms);
 
     #[cfg(unix)]
-    let listener = tokio::net::UnixListener::bind(socket_path)
+    let listener = tokio::net::UnixListener::bind(home.path("sock"))
         .map_err(|e| format!("Failed to bind socket: {}", e))?;
     #[cfg(windows)]
     let listener = {
@@ -231,18 +227,13 @@ async fn run_socket_server(
             .local_addr()
             .map_err(|e| format!("Failed to get local address: {}", e))?
             .port();
-        let socket_dir = socket_path.parent().unwrap_or(std::path::Path::new("."));
-        fs::write(
-            socket_dir.join(format!("{}.port", session)),
-            actual_port.to_string(),
-        )
-        .map_err(|e| format!("Failed to write daemon port: {}", e))?;
+        fs::write(home.path("port"), actual_port.to_string())
+            .map_err(|e| format!("Failed to write daemon port: {}", e))?;
         listener
     };
 
     let stream_file: Option<PathBuf> = if stream_server.is_some() {
-        let dir = socket_path.parent().unwrap_or(std::path::Path::new("."));
-        Some(dir.join(format!("{}.stream", session)))
+        Some(home.path("stream"))
     } else {
         None
     };
@@ -753,10 +744,6 @@ fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String> {
             }
         })
     }
-}
-
-fn get_daemon_socket_dir() -> PathBuf {
-    crate::connection::get_socket_dir()
 }
 
 #[cfg(windows)]
@@ -1537,7 +1524,9 @@ mod tests {
         guard.remove("XDG_RUNTIME_DIR");
         guard.set("AGENT_BROWSER_NAMESPACE", "Worktree: One");
 
-        let socket_dir = get_daemon_socket_dir();
+        let owner = crate::connection::DaemonSession::acquire("browser", false).unwrap();
+        let socket = owner.files().path("sock");
+        let socket_dir = socket.parent().unwrap();
 
         assert_eq!(socket_dir, crate::connection::get_socket_dir());
         assert!(socket_dir.ends_with(

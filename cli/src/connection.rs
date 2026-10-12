@@ -205,7 +205,12 @@ pub struct SessionFiles {
 }
 
 impl SessionFiles {
-    fn path(&self, extension: &str) -> PathBuf {
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// The session's file with `extension` in this directory.
+    pub fn path(&self, extension: &str) -> PathBuf {
         self.dir.join(format!("{}.{}", self.session, extension))
     }
 
