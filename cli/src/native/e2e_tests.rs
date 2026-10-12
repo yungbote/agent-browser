@@ -231,7 +231,7 @@ async fn e2e_w11_viewport_screenshot_uses_shared_picture_without_a_video_viewer(
         assert!(actual.abs_diff(expected) <= 3)
     }
     let feedback_request = super::feedback::FeedbackRequest {
-        namespace: std::env::var("AGENT_BROWSER_NAMESPACE").ok(),
+        namespace: state.namespace.get().map(str::to_owned),
         session: state.session_id.clone(),
         capture_directory: std::path::PathBuf::from(&directory),
         timeout_ms: 10_000,
@@ -730,7 +730,7 @@ async fn e2e_native_mouse_host_timeout_preserves_unknown_and_releases_the_press(
     assert_success(&control_test_command(&json!({"action":"navigate","url":format!("data:text/html,{}",urlencoding::encode(html))}), &mut state).await);
     let timed_out = control_test_command(
         &json!({"action":"click","selector":"#busy","ambitFeedback":{
-            "namespace":std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default(),
+            "namespace":state.namespace.get(),
             "session":state.session_id,"captureDirectory":captures.path(),"timeoutMs":200,
         }}),
         &mut state,
@@ -15851,7 +15851,7 @@ async fn e2e_native_the_file_protocol_names_a_page_between_documents() {
     let captures = tempfile::tempdir().unwrap();
     let mut state = DaemonState::new();
     let feedback = |state: &DaemonState, expected: Value| {
-        json!({ "namespace": std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default(),
+        json!({ "namespace": state.namespace.get(),
             "session": state.session_id, "captureDirectory": captures.path(),
             "timeoutMs": 30_000, "expectedObservation": expected })
     };
@@ -15930,7 +15930,8 @@ async fn e2e_native_the_file_protocol_names_a_page_between_documents() {
 /// which page is active (a launch that cannot tell leaves it unchosen), and
 /// whether a point it carries was chosen for this window. A point sent
 /// before the window existed is refused, nothing sent; a command that names
-/// its target runs.
+/// its target runs. The same gate applies when the request supplies a launch
+/// and when the command launches its browser implicitly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn e2e_native_a_command_that_launches_the_browser_meets_the_window_gate() {
@@ -15938,48 +15939,50 @@ async fn e2e_native_a_command_that_launches_the_browser_meets_the_window_gate() 
     env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
     env.set("DISPLAY", "");
     let captures = tempfile::tempdir().unwrap();
-    let with_launch = |mut command: Value, state: &DaemonState| {
-        command["ambitFeedback"] = json!({
-            "namespace": std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default(),
-            "session": state.session_id, "captureDirectory": captures.path(),
-            "timeoutMs": 60_000, "launch": { "action": "launch" },
-        });
-        command
-    };
+    for launch in [Some(json!({ "action": "launch" })), None] {
+        let with_feedback = |mut command: Value, state: &DaemonState| {
+            command["ambitFeedback"] = json!({
+                "namespace": state.namespace.get(),
+                "session": state.session_id, "captureDirectory": captures.path(),
+                "timeoutMs": 60_000, "launch": launch,
+            });
+            command
+        };
 
-    let mut state = DaemonState::new();
-    let moved = control_test_command(
-        &with_launch(json!({"action":"mousemove","x":40,"y":40}), &state),
-        &mut state,
-    )
-    .await;
-    assert_error_code(&moved, "browser_observation_stale");
-    assert!(state.browser.is_some(), "the launch step ran");
-    assert!(moved["error"]
-        .as_str()
-        .unwrap()
-        .contains("Nothing was sent"));
-    // The browser is reused now, and the next point is admitted as usual.
-    assert_success(
-        &control_test_command(
-            &with_launch(json!({"action":"mousemove","x":40,"y":40}), &state),
+        let mut state = DaemonState::new();
+        let moved = control_test_command(
+            &with_feedback(json!({"action":"mousemove","x":40,"y":40}), &state),
             &mut state,
         )
-        .await,
-    );
-    assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
+        .await;
+        assert_error_code(&moved, "browser_observation_stale");
+        assert!(state.browser.is_some(), "the launch step ran");
+        assert!(moved["error"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was sent"));
+        // The browser is reused now, and the next point is admitted as usual.
+        assert_success(
+            &control_test_command(
+                &with_feedback(json!({"action":"mousemove","x":40,"y":40}), &state),
+                &mut state,
+            )
+            .await,
+        );
+        assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
 
-    let mut state = DaemonState::new();
-    let url = "data:text/html,<title>Launched</title><p>Launched</p>";
-    let opened = control_test_command(
-        &with_launch(json!({"action":"navigate","url":url}), &state),
-        &mut state,
-    )
-    .await;
-    assert_success(&opened);
-    let title = control_test_command(&json!({"action":"title"}), &mut state).await;
-    assert_eq!(get_data(&title)["title"], "Launched");
-    assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
+        let mut state = DaemonState::new();
+        let url = "data:text/html,<title>Launched</title><p>Launched</p>";
+        let opened = control_test_command(
+            &with_feedback(json!({"action":"navigate","url":url}), &state),
+            &mut state,
+        )
+        .await;
+        assert_success(&opened);
+        let title = control_test_command(&json!({"action":"title"}), &mut state).await;
+        assert_eq!(get_data(&title)["title"], "Launched");
+        assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
+    }
 }
 
 /// A viewer that crops and draws the pointer (the r6 viewer): its dock

@@ -3006,6 +3006,7 @@ pub(crate) async fn run_host_command(
         refusal
     } else {
         let operation = async {
+            let mut request_launched = false;
             if let Some(launch) = request.launch.as_ref().filter(|_| {
                 !skip_launch_action(&command, command["action"].as_str().unwrap_or_default())
             }) {
@@ -3015,22 +3016,20 @@ pub(crate) async fn run_host_command(
                 if response["success"] != true {
                     return response;
                 }
-                // The window preparation above ran before this browser
-                // existed. The command meets it now, against the browser it
-                // will act on: which of its pages is active, and whether a
-                // point it carries was chosen for this window.
-                if response["data"]["reused"] != true {
-                    if let Err((code, message)) =
-                        state.prepare_window_command(cmd, received_at).await
-                    {
-                        return state.window_refusal(&command["id"], code, message);
-                    }
-                }
+                request_launched = response["data"]["reused"] != true;
             }
             let prepared = match Box::pin(prepare_operation(&command, state)).await {
                 ControlFlow::Continue(prepared) => prepared,
                 ControlFlow::Break(answered) => return answered,
             };
+            // Either launch can replace the window the command was prepared
+            // against. Meet the final browser before its operation: choose its
+            // active page and refuse a point sent before this window existed.
+            if request_launched || prepared.lifecycle_launched {
+                if let Err((code, message)) = state.prepare_window_command(cmd, received_at).await {
+                    return state.window_refusal(&command["id"], code, message);
+                }
+            }
             if let Err(refusal) = fence.browser_ready(state).await {
                 return refusal;
             }
