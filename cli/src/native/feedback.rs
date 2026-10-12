@@ -31,7 +31,8 @@ pub(crate) struct ObservationId {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct FeedbackRequest {
-    pub namespace: String,
+    /// None from the client that started a daemon serving no namespace yet.
+    pub namespace: Option<String>,
     pub session: String,
     pub capture_directory: PathBuf,
     pub timeout_ms: u64,
@@ -46,7 +47,7 @@ impl FeedbackRequest {
         if !request.capture_directory.is_absolute()
             || !(1..=MAX_CALL_MS).contains(&request.timeout_ms)
             || request.session != state.session_id
-            || request.namespace != std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default()
+            || !state.namespace.serves(request.namespace.as_deref())
         {
             return Err("Browser feedback does not match the host session or limits.".to_string());
         }
@@ -398,5 +399,34 @@ pub(crate) async fn attach(
     let capture = &response["browser"]["capture"];
     if capture.get("path").is_some() || capture["code"] == "no_active_page" {
         state.browser_control.lock().await.observed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D127 (the warm browser pool): host feedback follows the namespace the
+    /// daemon serves. A warm daemon serves only the client that started it
+    /// (naming none) until an owned hello binds it, then only that namespace.
+    #[test]
+    fn feedback_follows_the_namespace_the_daemon_serves() {
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_NAMESPACE"]);
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let state = DaemonState::new();
+        let admits = |namespace: Value| {
+            FeedbackRequest::parse(
+                &json!({ "namespace": namespace, "session": state.session_id,
+                    "captureDirectory": "/", "timeoutMs": 1000 }),
+                &state,
+            )
+            .is_ok()
+        };
+        assert!(admits(Value::Null));
+        assert!(!admits(json!("thread")));
+        assert!(state.namespace.bind("thread"));
+        assert!(admits(json!("thread")));
+        assert!(!admits(Value::Null));
+        assert!(!admits(json!("other")));
     }
 }

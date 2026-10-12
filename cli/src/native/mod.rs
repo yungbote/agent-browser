@@ -17,6 +17,7 @@ pub mod cdp;
 pub mod cookies;
 #[allow(dead_code)]
 pub mod daemon;
+pub(crate) mod daemon_namespace;
 #[allow(dead_code)]
 pub mod diff;
 pub(crate) mod display;

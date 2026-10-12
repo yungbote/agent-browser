@@ -1222,7 +1222,9 @@ async fn e2e_site_state_transfer_backend_native_consumer() {
     let port = wire.local_addr().unwrap().port();
     let endpoint = Endpoint::with_digest(
         Identity {
-            namespace: "3f2a0000000040008000000000000000".into(),
+            namespace: crate::native::daemon_namespace::DaemonNamespace::started_in(
+                "3f2a0000000040008000000000000000",
+            ),
             session: "browser".into(),
             require_sandbox: false,
             browser_host: true,

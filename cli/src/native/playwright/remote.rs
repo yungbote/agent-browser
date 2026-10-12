@@ -419,7 +419,7 @@ mod tests {
         let rejected = Box::pin(execute_command(&command, &mut *state.lock().await)).await;
         assert_eq!(rejected["code"], "browser_operation_rejected", "{rejected}");
         let request = crate::native::feedback::FeedbackRequest {
-            namespace: "fixture".into(),
+            namespace: Some("fixture".into()),
             session: "default".into(),
             capture_directory: std::path::PathBuf::from("/unused-fixture"),
             timeout_ms: 1000,

@@ -30,6 +30,7 @@ use super::cdp::types::{
     TargetDestroyedEvent, TargetInfo, TargetInfoChangedEvent,
 };
 use super::cookies;
+use super::daemon_namespace::DaemonNamespace;
 use super::diff;
 use super::element::RefMap;
 use super::input::{mouse_button_mask, primary_button_from_mask};
@@ -634,6 +635,9 @@ pub struct DaemonState {
     /// used to enforce the minimum interval between periodic saves.
     pub last_autosave_attempt: Option<std::time::Instant>,
     pub session_id: String,
+    /// The namespace this daemon serves (`daemon_namespace`), shared with
+    /// its agent channels, which may bind it.
+    pub(crate) namespace: DaemonNamespace,
     pub tracing_state: TracingState,
     pub recording_state: RecordingState,
     event_rx: Option<broadcast::Receiver<CdpEvent>>,
@@ -876,6 +880,7 @@ impl DaemonState {
             last_command_finished: None,
             last_autosave_attempt: None,
             session_id,
+            namespace: DaemonNamespace::of_daemon(),
             tracing_state: TracingState::new(),
             recording_state: RecordingState::new(),
             event_rx: None,
@@ -7709,7 +7714,7 @@ async fn handle_errors(state: &DaemonState) -> Result<Value, String> {
 async fn handle_session_info(state: &DaemonState) -> Result<Value, String> {
     Ok(json!({
         "session": state.session_id,
-        "namespace": env::var("AGENT_BROWSER_NAMESPACE").ok(),
+        "namespace": state.namespace.get(),
         "socketDir": get_socket_dir().to_string_lossy(),
         "backgroundPid": std::process::id(),
         "browserLaunched": state.browser.is_some(),
@@ -18545,7 +18550,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     async fn browser_ready_runs_after_admission_and_launch_before_the_operation() {
         let mut state = DaemonState::new();
         let mut request = super::super::feedback::FeedbackRequest {
-            namespace: String::new(),
+            namespace: None,
             session: state.session_id.clone(),
             capture_directory: "/".into(),
             timeout_ms: 1000,
@@ -18599,7 +18604,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     async fn browser_ready_obeys_the_existing_command_deadline() {
         let mut state = DaemonState::new();
         let request = super::super::feedback::FeedbackRequest {
-            namespace: String::new(),
+            namespace: None,
             session: state.session_id.clone(),
             capture_directory: "/".into(),
             timeout_ms: 1,
@@ -18631,7 +18636,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     async fn the_host_path_asks_its_fence_after_custody_and_observation() {
         let mut state = DaemonState::new();
         let request = super::super::feedback::FeedbackRequest {
-            namespace: String::new(),
+            namespace: None,
             session: state.session_id.clone(),
             capture_directory: "/".into(),
             timeout_ms: 1_000,
@@ -18713,7 +18718,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             })
             .unwrap();
         let request = super::super::feedback::FeedbackRequest {
-            namespace: String::new(),
+            namespace: None,
             session: state.session_id.clone(),
             capture_directory: "/".into(),
             timeout_ms: 1_000,
@@ -18776,7 +18781,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
                 .unwrap();
         };
         let request = super::super::feedback::FeedbackRequest {
-            namespace: String::new(),
+            namespace: None,
             session: state.session_id.clone(),
             capture_directory: "/".into(),
             timeout_ms: 1_000,

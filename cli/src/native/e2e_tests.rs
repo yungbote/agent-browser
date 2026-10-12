@@ -231,7 +231,7 @@ async fn e2e_w11_viewport_screenshot_uses_shared_picture_without_a_video_viewer(
         assert!(actual.abs_diff(expected) <= 3)
     }
     let feedback_request = super::feedback::FeedbackRequest {
-        namespace: std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default(),
+        namespace: std::env::var("AGENT_BROWSER_NAMESPACE").ok(),
         session: state.session_id.clone(),
         capture_directory: std::path::PathBuf::from(&directory),
         timeout_ms: 10_000,

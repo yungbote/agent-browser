@@ -43,6 +43,7 @@ use reply::{Retained, Slot, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, RETAINED_ABOVE};
 use step::{PreparedStep, EXCLUDED_OPS};
 
 use crate::mcp::host_bound::{catalog_identity, HostFlags};
+use crate::native::daemon_namespace::DaemonNamespace;
 use crate::native::site_sessions::protocol::{self as site_protocol, Request as SiteRequest};
 use crate::native::stream::IdleActivity;
 
@@ -65,20 +66,20 @@ const REJECTED: &str = "browser_operation_rejected";
 const FENCED_MESSAGE: &str = "A newer owner of this Action reached the browser, so this frame did not start and this channel starts nothing more.";
 
 /// What this daemon is, as a `hello`'s binding must state it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Identity {
-    pub(crate) namespace: String,
+    pub(crate) namespace: DaemonNamespace,
     pub(crate) session: String,
     pub(crate) require_sandbox: bool,
     pub(crate) browser_host: bool,
 }
 
 impl Identity {
-    /// This daemon's: the namespace of the environment it inherited from the
-    /// client that started it, its session and its launch policy.
-    pub(crate) fn of_daemon(session: &str) -> Self {
+    /// This daemon's: the namespace it serves, its session and its launch
+    /// policy.
+    pub(crate) fn of_daemon(session: &str, namespace: DaemonNamespace) -> Self {
         Self {
-            namespace: std::env::var("AGENT_BROWSER_NAMESPACE").unwrap_or_default(),
+            namespace,
             session: session.to_string(),
             require_sandbox: crate::native::actions::require_sandbox_from_env(),
             browser_host: crate::native::workspace_role::current()
@@ -223,14 +224,15 @@ pub(crate) struct AgentChannels {
 }
 
 impl AgentChannels {
-    /// The channels of the daemon for `session`, whose command custody is
-    /// `state`.
+    /// The channels of the daemon for `session`, serving `namespace`, whose
+    /// command custody is `state`.
     pub(crate) fn new(
         session: &str,
+        namespace: DaemonNamespace,
         state: Arc<tokio::sync::Mutex<crate::native::actions::DaemonState>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            endpoint: Endpoint::new(Identity::of_daemon(session)),
+            endpoint: Endpoint::new(Identity::of_daemon(session, namespace)),
             browser: dispatch::DaemonBrowser::new(state),
         })
     }
@@ -595,14 +597,21 @@ impl Endpoint {
 
     /// The handshake: the binding is compared with this daemon, never loaded
     /// into its environment; then the channel's ledger key is opened and the
-    /// Action's owner, if any, registered.
+    /// Action's owner, if any, registered. A daemon that serves no namespace
+    /// yet is bound to the namespace of the first hello an Action owns.
     async fn hello(&self, id: FrameId, hello: Hello) -> (Value, Option<Session>) {
         let binding = &hello.binding;
-        if binding.namespace != self.identity.namespace
-            || binding.session != self.identity.session
-            || binding.require_sandbox != self.identity.require_sandbox
-            || binding.browser_host != self.identity.browser_host
-        {
+        let namespace = &self.identity.namespace;
+        // Only a hello this browser otherwise takes may bind its namespace.
+        let ours = binding.session == self.identity.session
+            && binding.require_sandbox == self.identity.require_sandbox
+            && binding.browser_host == self.identity.browser_host
+            && if hello.owner.is_some() {
+                namespace.bind(&binding.namespace)
+            } else {
+                namespace.serves(Some(&binding.namespace))
+            };
+        if !ours {
             return (
                 refusal(
                     id,
@@ -613,7 +622,8 @@ impl Endpoint {
                 None,
             );
         }
-        let flags = match HostFlags::new(&binding.namespace, &binding.session, binding.theme) {
+        let flags = match HostFlags::new(Some(&binding.namespace), &binding.session, binding.theme)
+        {
             Ok(flags) => flags,
             Err(error) => return (refusal(id, BINDING_REFUSED, error, false), None),
         };

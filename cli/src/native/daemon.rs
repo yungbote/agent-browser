@@ -226,14 +226,15 @@ async fn run_socket_server(
             stream_server,
             idle_activity.clone(),
         )));
-    let (playwright_operations, browser_control) = {
+    let (playwright_operations, browser_control, namespace) = {
         let state = state.lock().await;
         (
             state.playwright_operations.clone(),
             state.browser_control.clone(),
+            state.namespace.clone(),
         )
     };
-    let agents = AgentChannels::new(session, state.clone());
+    let agents = AgentChannels::new(session, namespace, state.clone());
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -901,7 +902,7 @@ mod tests {
             None,
             Arc::new(Notify::new()),
             operations,
-            AgentChannels::new("default", state.clone()),
+            AgentChannels::new("default", held.namespace.clone(), state.clone()),
         ));
         client
             .write_all(
@@ -929,7 +930,13 @@ mod tests {
     ) {
         let (mut client, server) = tokio::io::duplex(64 << 10);
         let activity = Arc::new(IdleActivity::new());
-        let agents = AgentChannels::new("default", state.clone());
+        // A caller may hold command custody, and these connections never say
+        // hello on the agent channel: no namespace is read from the state.
+        let agents = AgentChannels::new(
+            "default",
+            crate::native::daemon_namespace::DaemonNamespace::default(),
+            state.clone(),
+        );
         let task = tokio::spawn(handle_connection(
             server,
             state,

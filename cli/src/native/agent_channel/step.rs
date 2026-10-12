@@ -176,7 +176,7 @@ mod tests {
     use serde_json::json;
 
     fn flags() -> HostFlags {
-        HostFlags::new("host", "browser", None).unwrap()
+        HostFlags::new(Some("host"), "browser", None).unwrap()
     }
 
     fn step(op: &str, arguments: Value, preconditions: Value) -> Step {

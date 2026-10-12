@@ -183,7 +183,7 @@ fn endpoint() -> Arc<Endpoint> {
 fn endpoint_role(browser_host: bool) -> Arc<Endpoint> {
     Arc::new(Endpoint::with_digest(
         Identity {
-            namespace: "thread".into(),
+            namespace: DaemonNamespace::started_in("thread"),
             session: "browser".into(),
             require_sandbox: true,
             browser_host,
@@ -759,6 +759,110 @@ async fn a_hello_is_refused_for_another_binding_protocol_channel_or_owner() {
         .unwrap()
         .unwrap();
     assert!(browser.ended().is_empty(), "{:?}", browser.ended());
+}
+
+/// D127 (the warm browser pool): a daemon started without a namespace (a
+/// warm browser no thread owns yet) serves the namespace of the first hello
+/// an Action owns, and only that one from then on. Nothing without an owner
+/// binds it, and a name no namespace may have never does.
+#[tokio::test]
+async fn a_daemon_started_without_a_namespace_serves_the_first_owned_hellos() {
+    let env = crate::test_utils::EnvGuard::new(&[
+        "AGENT_BROWSER_NAMESPACE",
+        "AGENT_BROWSER_REQUIRE_SANDBOX",
+    ]);
+    env.remove("AGENT_BROWSER_NAMESPACE");
+    env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+    let warm = Arc::new(Endpoint::with_digest(
+        Identity::of_daemon("browser", DaemonNamespace::of_daemon()),
+        DIGEST,
+    ));
+    let browser = Arc::new(Scripted::default());
+    let owned = |channel: &str, namespace: &str, generation: &str| {
+        hello(
+            channel,
+            json!({ "actionId": ACTION, "ownerGeneration": generation,
+                "binding": { "version": 1, "namespace": namespace, "session": "browser",
+                    "requireSandbox": true } }),
+        )
+    };
+    let mut answers = Vec::new();
+    for frame in [
+        // No owner: the theme push, which binds nothing.
+        hello(CHANNEL_A, json!({})),
+        // No namespace may be empty or carry a path.
+        owned(CHANNEL_A, "", "1"),
+        owned(CHANNEL_A, "../thread", "1"),
+        // A hello refused for its session binds nothing either.
+        hello(
+            CHANNEL_A,
+            json!({ "actionId": ACTION, "ownerGeneration": "1",
+                "binding": { "version": 1, "namespace": "intruder", "session": "other",
+                    "requireSandbox": true } }),
+        ),
+        // The first owned hello binds.
+        owned(CHANNEL_A, "thread", "1"),
+        // Then another namespace is refused, owned or not.
+        owned(CHANNEL_B, "other", "2"),
+        hello(
+            CHANNEL_B,
+            json!({ "binding": { "version": 1, "namespace": "other", "session": "browser",
+                "requireSandbox": true } }),
+        ),
+        // And its own is served, owned or not.
+        hello(CHANNEL_B, json!({})),
+    ] {
+        let mut host = Host::open(&warm, &browser, frame).await;
+        let reply = host.reply().await;
+        answers.push((reply["success"] == true, reply["code"].clone()));
+    }
+    let refused = (false, json!("agent_channel_binding"));
+    assert_eq!(
+        answers,
+        [
+            refused.clone(),
+            refused.clone(),
+            refused.clone(),
+            refused.clone(),
+            (true, Value::Null),
+            refused.clone(),
+            refused,
+            (true, Value::Null),
+        ]
+    );
+}
+
+/// A daemon started in a namespace serves only its own, whatever an owned
+/// hello names first.
+#[tokio::test]
+async fn a_daemon_started_in_a_namespace_is_never_rebound() {
+    let env = crate::test_utils::EnvGuard::new(&[
+        "AGENT_BROWSER_NAMESPACE",
+        "AGENT_BROWSER_REQUIRE_SANDBOX",
+    ]);
+    env.set("AGENT_BROWSER_NAMESPACE", "thread");
+    env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+    let started = Arc::new(Endpoint::with_digest(
+        Identity::of_daemon("browser", DaemonNamespace::of_daemon()),
+        DIGEST,
+    ));
+    let browser = Arc::new(Scripted::default());
+    let (_other, reply) = Host::hello(
+        &started,
+        &browser,
+        json!({ "actionId": ACTION, "ownerGeneration": "1",
+            "binding": { "version": 1, "namespace": "other", "session": "browser",
+                "requireSandbox": true } }),
+    )
+    .await;
+    assert_eq!(reply["code"], "agent_channel_binding");
+    let (_own, reply) = Host::hello(
+        &started,
+        &browser,
+        json!({ "actionId": ACTION, "ownerGeneration": "1" }),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
 }
 
 #[tokio::test]

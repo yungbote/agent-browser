@@ -200,7 +200,10 @@ pub(crate) fn catalog_identity() -> Value {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostConfig {
     version: u32,
-    namespace: String,
+    /// The thread the browser serves; none for a warm browser, whose daemon
+    /// serves the namespace of the first agent channel hello an Action owns
+    /// (`daemon_namespace`).
+    namespace: Option<String>,
     session: String,
     require_sandbox: bool,
     #[serde(default)]
@@ -255,12 +258,12 @@ pub(crate) struct HostCall {
 
 impl HostFlags {
     pub(crate) fn new(
-        namespace: &str,
+        namespace: Option<&str>,
         session: &str,
         theme: Option<Theme>,
     ) -> Result<Self, String> {
         let mut flags = parse_flags_from_config(&[], Config::default());
-        flags.namespace = Some(namespace.to_string());
+        flags.namespace = namespace.map(str::to_string);
         flags.session = session.to_string();
         flags.require_sandbox = true;
         flags.json = true;
@@ -341,7 +344,10 @@ impl HostBinding {
         if config.version != 1
             || !config.require_sandbox
             || !crate::validation::is_valid_session_name(&config.session)
-            || !crate::validation::is_valid_session_name(&config.namespace)
+            || !config
+                .namespace
+                .as_deref()
+                .is_none_or(crate::validation::is_valid_session_name)
             || !config.capture_directory.is_absolute()
         {
             return Err(
@@ -365,9 +371,14 @@ impl HostBinding {
             return Err("Host capture directory is unavailable.".into());
         }
         // Set once before any daemon or runtime starts. Per-call tool data
-        // cannot change socket resolution or the host's launch snapshot.
-        env::set_var("AGENT_BROWSER_NAMESPACE", &config.namespace);
-        let flags = HostFlags::new(&config.namespace, &config.session, config.theme)?;
+        // cannot change socket resolution or the host's launch snapshot. A
+        // configuration without a namespace starts a daemon that serves none
+        // yet, whatever namespace this process inherited.
+        match config.namespace.as_deref() {
+            Some(namespace) => env::set_var("AGENT_BROWSER_NAMESPACE", namespace),
+            None => env::remove_var("AGENT_BROWSER_NAMESPACE"),
+        }
+        let flags = HostFlags::new(config.namespace.as_deref(), &config.session, config.theme)?;
         Ok(Self { config, flags })
     }
 
@@ -491,7 +502,7 @@ mod tests {
             .iter()
             .any(|tool| tool["name"] == TOOL_PUSHSTATE));
         assert!(tool(TOOL_PUSHSTATE).is_none());
-        let flags = HostFlags::new("host", "browser", None).unwrap();
+        let flags = HostFlags::new(Some("host"), "browser", None).unwrap();
         assert_eq!(
             flags
                 .prepare(TOOL_PUSHSTATE, &json!({"url": "https://example.com/next"}))
@@ -536,7 +547,7 @@ mod tests {
             TOOL_PROFILER_STOP,
         ];
         let canonical = super::super::tools();
-        let flags = HostFlags::new("host", "browser", None).unwrap();
+        let flags = HostFlags::new(Some("host"), "browser", None).unwrap();
         for name in withheld {
             assert!(canonical.iter().any(|tool| tool["name"] == name), "{name}");
             assert!(tool(name).is_none(), "{name}");
@@ -719,12 +730,46 @@ mod tests {
         );
     }
 
+    /// D127 (the warm browser pool): a warm browser's configuration names no
+    /// namespace. It starts a daemon that serves none yet, whatever namespace
+    /// the runner inherited; a configuration that names one keeps it, and a
+    /// name no namespace may have is refused.
+    #[test]
+    fn a_configuration_without_a_namespace_starts_a_daemon_that_serves_none() {
+        let env = crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_NAMESPACE"]);
+        let directory = tempfile::tempdir().unwrap();
+        let load = |namespace: Option<&str>| {
+            let mut config = json!({ "version": 1, "session": "browser",
+                "requireSandbox": true, "captureDirectory": directory.path() });
+            if let Some(namespace) = namespace {
+                config["namespace"] = json!(namespace);
+            }
+            let path = directory.path().join("config.json");
+            std::fs::write(&path, config.to_string()).unwrap();
+            HostBinding::load(path.to_str().unwrap())
+        };
+        env.set("AGENT_BROWSER_NAMESPACE", "inherited");
+        let warm = load(None).unwrap();
+        assert_eq!(warm.config.namespace, None);
+        assert_eq!(warm.flags.flags.namespace, None);
+        assert!(std::env::var("AGENT_BROWSER_NAMESPACE").is_err());
+        let thread = load(Some("thread")).unwrap();
+        assert_eq!(thread.flags.flags.namespace.as_deref(), Some("thread"));
+        assert_eq!(
+            std::env::var("AGENT_BROWSER_NAMESPACE").as_deref(),
+            Ok("thread")
+        );
+        for invalid in ["", "../thread"] {
+            assert!(load(Some(invalid)).is_err(), "{invalid:?}");
+        }
+    }
+
     fn binding(theme: Option<Theme>) -> HostBinding {
         HostBinding {
             config: serde_json::from_value(json!({ "version": 1, "namespace": "host",
                 "session": "browser", "requireSandbox": true, "captureDirectory": "/" }))
             .unwrap(),
-            flags: HostFlags::new("host", "browser", theme).unwrap(),
+            flags: HostFlags::new(Some("host"), "browser", theme).unwrap(),
         }
     }
 

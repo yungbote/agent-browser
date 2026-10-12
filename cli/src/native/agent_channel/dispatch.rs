@@ -68,7 +68,7 @@ impl DaemonBrowser {
     /// the Action's `captures` directory and the deadline.
     fn request(frame: &FrameContext<'_>, timeout_ms: u64) -> FeedbackRequest {
         FeedbackRequest {
-            namespace: frame.binding.namespace.clone(),
+            namespace: Some(frame.binding.namespace.clone()),
             session: frame.binding.session.clone(),
             capture_directory: frame.directory.join("captures"),
             timeout_ms,
@@ -701,8 +701,12 @@ mod tests {
             .await
             .unwrap();
         let steps = step::prepare(
-            &crate::mcp::host_bound::HostFlags::new(&binding.namespace, &binding.session, None)
-                .unwrap(),
+            &crate::mcp::host_bound::HostFlags::new(
+                Some(&binding.namespace),
+                &binding.session,
+                None,
+            )
+            .unwrap(),
             &[Step {
                 op: "agent_browser_upload".into(),
                 arguments: json!({"selector":"#files","files":[receipt.path]}),
