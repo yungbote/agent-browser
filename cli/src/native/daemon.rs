@@ -480,16 +480,19 @@ async fn handle_connection<S>(
                 // operation is accepted on it, nor an agent frame on the
                 // control action.
                 if action == agent_channel::ACTION {
-                    agents
-                        .serve(
-                            &idle_activity,
-                            std::mem::take(&mut line),
-                            &mut buf_reader,
-                            &mut writer,
-                            &mut queued,
-                            &mut partial,
-                        )
-                        .await;
+                    // The channel's future holds every operation it
+                    // dispatches; boxed, the connection's own future does not
+                    // embed it. Inline, its layout passed rustc 1.98's query
+                    // depth limit (the workspace image's compiler).
+                    Box::pin(agents.serve(
+                        &idle_activity,
+                        std::mem::take(&mut line),
+                        &mut buf_reader,
+                        &mut writer,
+                        &mut queued,
+                        &mut partial,
+                    ))
+                    .await;
                     return;
                 }
 
