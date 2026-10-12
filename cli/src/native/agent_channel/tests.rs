@@ -321,6 +321,34 @@ fn semantic_landing(texts: Value) -> Value {
         "changedText":{"texts":texts,"omitted":0,"pageGeneration":"G","backendNodeId":42}})
 }
 
+/// Where `needle` survives in `value`: the JSON pointer of every key and
+/// string carrying it, so a leak names its path.
+fn leaks(value: &Value, needle: &str) -> Vec<String> {
+    fn walk(value: &Value, needle: &str, at: String, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) if text.contains(needle) => found.push(at),
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    walk(value, needle, format!("{at}/{index}"), found);
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    let at = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                    if key.contains(needle) {
+                        found.push(at.clone());
+                    }
+                    walk(value, needle, at, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, needle, String::new(), &mut found);
+    found
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore]
@@ -394,6 +422,10 @@ async fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_b
     {
         let state = state.lock().await;
         let client = &state.browser.as_ref().unwrap().client;
+        // The open step launched the browser: the channel's custody met it
+        // before the step navigated, so the page's registry is the one every
+        // reply is redacted with.
+        assert!(client.site_preparation_required());
         let values = client.site_context().values;
         values.register(canary);
         values.register(&generation);
@@ -423,7 +455,7 @@ async fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_b
     .await;
     let acted = host.reply().await;
     assert_eq!(acted["success"], true, "{acted}");
-    assert!(!acted.to_string().contains(canary));
+    assert_eq!(leaks(&acted, canary), Vec::<String>::new());
     assert_eq!(acted["browser"]["page"]["pageGeneration"], generation);
     let landed = &acted["steps"][0]["landed"];
     assert_eq!(landed["changedText"]["pageGeneration"], generation);
@@ -440,7 +472,7 @@ async fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_b
     );
     host.send(op_status(6, "41", Some((CHANNEL_A, 5)), 0)).await;
     let status = host.reply().await;
-    assert!(!status.to_string().contains(canary));
+    assert_eq!(leaks(&status, canary), Vec::<String>::new());
     assert_eq!(status["data"]["result"]["steps"][0]["landed"], *landed);
     let saved = std::fs::read_to_string(
         status["data"]["result"]["steps"][1]["result"]["path"]
@@ -571,7 +603,7 @@ async fn semantic_registry_scrubs_before_reply_ledger_and_retained_result_withou
     let (mut host, _) = Host::hello(&endpoint, &browser, json!({})).await;
     host.send(sequence(2, "41", json!([title()]), &path)).await;
     let reply = host.reply().await;
-    assert!(!reply.to_string().contains(canary));
+    assert_eq!(leaks(&reply, canary), Vec::<String>::new());
     assert_eq!(reply["browser"]["page"]["pageGeneration"], "G");
     let landing = &reply["steps"][0]["landed"];
     assert_eq!(landing["changedText"]["pageGeneration"], "G");
@@ -585,7 +617,7 @@ async fn semantic_registry_scrubs_before_reply_ledger_and_retained_result_withou
     );
     host.send(op_status(3, "41", Some((CHANNEL_A, 2)), 0)).await;
     let status = host.reply().await;
-    assert!(!status.to_string().contains(canary));
+    assert_eq!(leaks(&status, canary), Vec::<String>::new());
     let kept = &status["data"]["result"]["steps"][0];
     assert_eq!(kept["landed"], *landing);
     let saved = std::fs::read_to_string(kept["result"]["path"].as_str().unwrap()).unwrap();
@@ -603,7 +635,7 @@ async fn semantic_registry_scrubs_before_reply_ledger_and_retained_result_withou
         .send(op_status(2, "41", Some((CHANNEL_A, 2)), 0))
         .await;
     let recovered = reopened.reply().await;
-    assert!(!recovered.to_string().contains(canary));
+    assert_eq!(leaks(&recovered, canary), Vec::<String>::new());
     assert_eq!(recovered["data"]["result"]["steps"][0]["landed"], *landing);
 }
 
@@ -661,11 +693,11 @@ async fn semantic_registry_remains_scrubbed_when_a_new_owner_fences_the_running_
     browser.go.notify_one();
     let stopped = old.reply().await;
     assert_eq!(stopped["steps"].as_array().unwrap().len(), 1);
-    assert!(!stopped.to_string().contains(canary));
+    assert_eq!(leaks(&stopped, canary), Vec::<String>::new());
     new.send(op_status(3, "42", Some((CHANNEL_A, 2)), 0)).await;
     let status = new.reply().await;
     assert_eq!(status["data"]["state"], "settled");
-    assert!(!status.to_string().contains(canary));
+    assert_eq!(leaks(&status, canary), Vec::<String>::new());
     assert_eq!(browser.ran(), ["agent_browser_wait_ms"]);
 }
 

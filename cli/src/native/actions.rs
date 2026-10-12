@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -2930,9 +2931,12 @@ pub(crate) trait HostFence {
     /// Admits the command, or refuses it with a native response.
     async fn admit(&mut self, command: &Value, state: &mut DaemonState) -> Result<(), Value>;
 
-    /// A command passed admission and its canonical launch succeeded. A
-    /// host-owned connection may prepare the current browser here before
-    /// the first operation uses it. Legacy fences keep their behavior.
+    /// The command passed admission and the browser its operation acts on
+    /// is up: launched by the request's launch or by the command's own (a
+    /// first launch, a relaunch of a browser that died or of one whose
+    /// restore key changed), or reused. A host-owned connection prepares
+    /// that browser here, before the operation's first use of it. Legacy
+    /// fences keep their behavior.
     async fn browser_ready(&mut self, _state: &mut DaemonState) -> Result<(), Value> {
         Ok(())
     }
@@ -2948,8 +2952,9 @@ async fn navigation_pending(state: &mut DaemonState) -> bool {
 /// A host-bound command once the window admitted it, as both transports run
 /// it: the custody gate, the observation gate, the caller's fence and the
 /// secret field the command may name (`secret_fields`), then the operation,
-/// after the launch the request carries, under the host deadline. `cmd`
-/// still carries the host's request.
+/// under the host deadline, after the launch the request carries and the
+/// command's own admission and launch, on the browser the fence then met
+/// (`HostFence::browser_ready`). `cmd` still carries the host's request.
 pub(crate) async fn run_host_command(
     cmd: &Value,
     request: &super::feedback::FeedbackRequest,
@@ -3022,10 +3027,14 @@ pub(crate) async fn run_host_command(
                     }
                 }
             }
+            let prepared = match Box::pin(prepare_operation(&command, state)).await {
+                ControlFlow::Continue(prepared) => prepared,
+                ControlFlow::Break(answered) => return answered,
+            };
             if let Err(refusal) = fence.browser_ready(state).await {
                 return refusal;
             }
-            Box::pin(execute_command_inner(&command, state)).await
+            Box::pin(run_operation(&command, state, prepared)).await
         };
         // Playwright owns a deadline followed by process/input settlement.
         // Dropping that future at the generic deadline would release command
@@ -3289,7 +3298,32 @@ fn dispatch_command<'a>(
     }
 }
 
+/// A command runs in two phases. The first admits it and brings up the
+/// browser its operation acts on: launched (a first launch, a relaunch of a
+/// browser that died, or of one whose restore key changed) or reused. The
+/// second runs the operation on that browser. A host command's fence meets
+/// the browser between them (`HostFence::browser_ready`).
 async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
+    match Box::pin(prepare_operation(cmd, state)).await {
+        ControlFlow::Continue(prepared) => Box::pin(run_operation(cmd, state, prepared)).await,
+        ControlFlow::Break(answered) => answered,
+    }
+}
+
+/// What a command's operation keeps from its admission and launch.
+struct Prepared {
+    id: String,
+    started: std::time::Instant,
+    skip_launch: bool,
+    lifecycle_reused: bool,
+    lifecycle_launched: bool,
+    lifecycle_relaunched_browser: bool,
+}
+
+/// A command's admission and launch: its answer when it ends here (refused,
+/// awaiting confirmation, or a browser-control request, which has no
+/// operation), else what its operation needs.
+async fn prepare_operation(cmd: &Value, state: &mut DaemonState) -> ControlFlow<Value, Prepared> {
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
         .get("id")
@@ -3305,7 +3339,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         let request = match ControlRequest::parse(cmd) {
             Ok(request) => request,
             Err(error) => {
-                return json!({ "id": id, "success": false, "code": error.code, "error": error.message })
+                return ControlFlow::Break(
+                    json!({ "id": id, "success": false, "code": error.code, "error": error.message }),
+                )
             }
         };
         // The sign-in watchdog runs before any controller operation too.
@@ -3320,11 +3356,11 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     .update_surface(&display.surface(), display.window());
             }
             state.last_command_finished = Some(std::time::Instant::now());
-            return match result {
+            return ControlFlow::Break(match result {
                 Ok(data) => success_response(&id, data),
                 Err(refused) => json!({ "id": id, "success": false, "code": refused.error.code,
                     "error": refused.error.message, "reason": refused.reason.token() }),
-            };
+            });
         }
         if let Some(event) = request.sign_in() {
             let result = sign_in::enter(state, &request, event).await;
@@ -3336,12 +3372,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     .update_surface(&display.surface(), display.window());
             }
             state.last_command_finished = Some(std::time::Instant::now());
-            return match result {
+            return ControlFlow::Break(match result {
                 Ok(data) => success_response(&id, data),
                 Err(error) => {
                     json!({ "id": id, "success": false, "code": error.code, "error": error.message })
                 }
-            };
+            });
         }
         // The owner's release of a sign-in hands the browser back first; the
         // ordinary release then answers for the ended lease.
@@ -3359,12 +3395,12 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             let result =
                 browser_control::observe_files(&control, request, Some(ControlPage(state))).await;
             state.last_command_finished = Some(std::time::Instant::now());
-            return match result {
+            return ControlFlow::Break(match result {
                 Ok(data) => success_response(&id, data),
                 Err(error) => {
                     json!({ "id": id, "success": false, "code": error.code, "error": error.message })
                 }
-            };
+            });
         }
         let browser = state.browser.as_ref().and_then(|manager| {
             manager
@@ -3419,31 +3455,35 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 .update_surface(&display.surface(), display.window());
         }
         state.last_command_finished = Some(std::time::Instant::now());
-        return match result {
+        return ControlFlow::Break(match result {
             Ok(data) => success_response(&id, data),
             Err(error) => {
                 json!({ "id": id, "success": false, "code": error.code, "error": error.message })
             }
-        };
+        });
     }
     if action != INTERNAL_DAEMON_SHUTDOWN_ACTION {
         if let Err(error) = state.expire_browser_control().await {
-            return json!({ "id": id, "success": false, "code": error.code, "error": error.message });
+            return ControlFlow::Break(
+                json!({ "id": id, "success": false, "code": error.code, "error": error.message }),
+            );
         }
         if let Some(error) = state.browser_control.lock().await.agent_error() {
-            return json!({ "id": id, "success": false, "code": error.code, "error": error.message });
+            return ControlFlow::Break(
+                json!({ "id": id, "success": false, "code": error.code, "error": error.message }),
+            );
         }
     }
 
     if let Err(err) = validate_restore_config_from_command(cmd) {
-        return error_response(&id, &err);
+        return ControlFlow::Break(error_response(&id, &err));
     }
 
     // Invalid inputs are rejected before expensive setup: an unsupported
     // `find` action must fail here, not after a browser launch and a locator
     // resolution that can mask it with "element not found".
     if let Err(err) = validate_find_subaction(action, cmd) {
-        return error_response(&id, &err);
+        return ControlFlow::Break(error_response(&id, &err));
     }
 
     if action == INTERNAL_DAEMON_SHUTDOWN_ACTION {
@@ -3452,7 +3492,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             Err(e) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
         };
         inject_lifecycle(&mut resp, state, false, false, false);
-        return resp;
+        return ControlFlow::Break(resp);
     }
 
     if let Some(ref server) = state.stream_server {
@@ -3486,7 +3526,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // Drain and apply pending CDP events (console, errors, screencast frames, target lifecycle)
     if let Err(e) = state.drain_cdp_events_background().await {
-        return error_response(&id, &super::browser::to_ai_friendly_error(&e));
+        return ControlFlow::Break(error_response(
+            &id,
+            &super::browser::to_ai_friendly_error(&e),
+        ));
     }
 
     // Keep element resolution in sync with the `frame` selection (see
@@ -3508,27 +3551,27 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     if binding.pinned != pin {
                         binding.pinned = pin;
                         if let Err(e) = tab_binding::save(&state.session_id, &binding) {
-                            return error_response(
+                            return ControlFlow::Break(error_response(
                                 &id,
                                 &format!(
                                     "cannot persist the pin-tab setting: {} — the change was \
                                      not applied",
                                     e
                                 ),
-                            );
+                            ));
                         }
                     }
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    return error_response(
+                    return ControlFlow::Break(error_response(
                         &id,
                         &format!(
                             "cannot read the session tab binding to update the pin state: {} \
                              — delete the binding file to reset the session",
                             e
                         ),
-                    );
+                    ));
                 }
             }
             // Persistence succeeded (or there was nothing to write): commit the
@@ -3573,10 +3616,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             match policy.check(policy_action) {
                 PolicyResult::Allow => {}
                 PolicyResult::Deny(reason) => {
-                    return error_response(
+                    return ControlFlow::Break(error_response(
                         &id,
                         &format!("Action '{}' denied by policy: {}", policy_action, reason),
-                    );
+                    ));
                 }
                 PolicyResult::RequiresConfirmation => {
                     if !state.confirmed_policy_actions.contains(policy_action)
@@ -3593,7 +3636,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                 cmd: cmd.clone(),
                 approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
             });
-            return json!({
+            return ControlFlow::Break(json!({
                 "id": id,
                 "success": true,
                 "data": {
@@ -3601,7 +3644,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                     "confirmation_id": id,
                     "action": policy_action
                 },
-            });
+            }));
         }
     }
 
@@ -3618,7 +3661,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                         cmd: cmd.clone(),
                         approved_actions: state.confirmed_policy_actions.iter().cloned().collect(),
                     });
-                    return json!({
+                    return ControlFlow::Break(json!({
                         "id": id,
                         "success": true,
                         "data": {
@@ -3626,7 +3669,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
                             "confirmation_id": id,
                             "action": policy_action,
                         },
-                    });
+                    }));
                 }
             }
         }
@@ -3635,7 +3678,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     let restore_transition_closed_browser =
         match apply_restore_config_after_confirmation(cmd, state).await {
             Ok(closed_browser) => closed_browser,
-            Err(err) => return error_response(&id, &err),
+            Err(err) => return ControlFlow::Break(error_response(&id, &err)),
         };
 
     if !skip_launch {
@@ -3649,7 +3692,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             }
             if let Err(e) = auto_launch(state, plugins_from_command_or_env(cmd)).await {
                 let context = auto_launch_error_context(env::var("AGENT_BROWSER_CDP").is_ok());
-                return error_response(&id, &format!("{}: {}", context, e));
+                return ControlFlow::Break(error_response(&id, &format!("{}: {}", context, e)));
             }
             state.webmcp_enabled = launch_options_from_env().webmcp;
             lifecycle_launched = true;
@@ -3675,6 +3718,28 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             }
         }
     }
+
+    ControlFlow::Continue(Prepared {
+        id,
+        started: cmd_start,
+        skip_launch,
+        lifecycle_reused,
+        lifecycle_launched,
+        lifecycle_relaunched_browser,
+    })
+}
+
+/// A command's operation, on the browser its admission and launch left up.
+async fn run_operation(cmd: &Value, state: &mut DaemonState, prepared: Prepared) -> Value {
+    let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let Prepared {
+        id,
+        started: cmd_start,
+        skip_launch,
+        lifecycle_reused,
+        lifecycle_launched,
+        lifecycle_relaunched_browser,
+    } = prepared;
 
     // WebDriver backend: reject unsupported CDP-only actions
     if matches!(state.backend_type, BackendType::WebDriver)
@@ -18546,8 +18611,20 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         }
     }
 
+    /// The fence meets the browser the operation acts on: after admission,
+    /// after the request's launch and after the command's own, never before
+    /// either of them succeeded.
     #[tokio::test]
     async fn browser_ready_runs_after_admission_and_launch_before_the_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            directory.path().to_str().unwrap(),
+        );
         let mut state = DaemonState::new();
         let mut request = super::super::feedback::FeedbackRequest {
             namespace: None,
@@ -18587,9 +18664,27 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         .await;
         assert_eq!(refused["success"], false);
         assert_eq!(fence.ready, 0);
+        // Without a request launch, the command launches its browser itself:
+        // the fence meets that browser, so a failed launch never reaches it.
         request.launch = None;
+        env.set(
+            "AGENT_BROWSER_EXECUTABLE_PATH",
+            "/nonexistent/ambit-browser-ready-fixture",
+        );
         let refused = run_host_command(
             &command,
+            &request,
+            &mut state,
+            std::time::Instant::now(),
+            &mut fence,
+        )
+        .await;
+        assert_eq!(refused["success"], false);
+        assert!(state.browser.is_none());
+        assert_eq!(fence.ready, 0, "{refused}");
+        // A command that launches nothing meets the fence before it runs.
+        let refused = run_host_command(
+            &json!({"id":"ready","action":"session_info"}),
             &request,
             &mut state,
             std::time::Instant::now(),
@@ -18617,7 +18712,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             wait: true,
         };
         let refused = run_host_command(
-            &json!({"id":"ready","action":"test_operation_must_not_execute"}),
+            &json!({"id":"ready","action":"session_info"}),
             &request,
             &mut state,
             std::time::Instant::now(),
