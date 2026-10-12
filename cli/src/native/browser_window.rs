@@ -136,8 +136,24 @@ impl BrowserManager {
         if info.active_window().is_none() {
             return Err(ACTIVE_PAGE_AMBIGUOUS);
         }
+        self.shown_page().await.ok_or(ACTIVE_PAGE_AMBIGUOUS)
+    }
+
+    /// The page the window shows, from the pages' own observations. The page
+    /// commands act on is waited for like every page read: the bound leaves
+    /// it unobserved only when it is between documents (it is not asked) or
+    /// once another page answered that it has the window's focus (a person
+    /// chose that tab).
+    async fn shown_page(&mut self) -> Option<usize> {
+        let active = self.active_page_index;
+        let leaving = self.active_page_between_documents().then_some(active);
         let observations: Vec<_> = self
-            .observe_pages(&visibility_expression(), None)
+            .observe_pages(&visibility_expression(), None, |observed| {
+                leaving.is_some()
+                    || observed.iter().any(|(index, page)| {
+                        *index == active || page.as_ref().is_ok_and(|page| page["focused"] == true)
+                    })
+            })
             .await
             .into_iter()
             .map(|(index, page)| (index, page.and_then(visibility)))
@@ -145,10 +161,7 @@ impl BrowserManager {
         // The observation reads each page's title too, so the roster of an
         // ambiguous-page refusal lists the current ones.
         self.record_titles(&observations);
-        let leaving = self
-            .active_page_between_documents()
-            .then_some(self.active_page_index);
-        visible_page(&observations, self.pages.len(), leaving).ok_or(ACTIVE_PAGE_AMBIGUOUS)
+        visible_page(&observations, self.pages.len(), leaving)
     }
 
     /// Lays the window out at `width` × `height` CSS pixels, exactly, and
@@ -332,6 +345,7 @@ impl BrowserManager {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tabs::OBSERVATION_BOUND;
     use super::*;
 
     fn page(visible: bool, focused: bool) -> Result<Value, String> {
@@ -363,6 +377,116 @@ mod tests {
             None
         );
         assert_eq!(visible_page(&[], 0, None), None);
+    }
+
+    /// Observes three tabs through a fake browser: `session-1`, the page
+    /// commands act on, answers `active` after `delay`, or never when
+    /// `active` is `None`; `session-2`, a background renderer, never answers;
+    /// `session-3` answers `other` at once. Returns the page the window
+    /// shows and how long deciding it took.
+    async fn observe_three(
+        active: Option<Value>,
+        delay: Duration,
+        other: Value,
+    ) -> (Option<usize>, Duration) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut sink, mut source) = tokio_tungstenite::accept_async(stream)
+                .await
+                .unwrap()
+                .split();
+            let (reply_to, mut replies) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            tokio::spawn(async move {
+                while let Some(reply) = replies.recv().await {
+                    if sink.send(Message::Text(reply.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            while let Some(Ok(Message::Text(text))) = source.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let (answer, after) = match command["method"].as_str().unwrap() {
+                    "Page.getFrameTree" => (
+                        Some(json!({"frameTree": {"frame": {"id": "F"}}})),
+                        Duration::ZERO,
+                    ),
+                    "Page.createIsolatedWorld" => {
+                        (Some(json!({"executionContextId": 7})), Duration::ZERO)
+                    }
+                    _ => match command["sessionId"].as_str().unwrap() {
+                        "session-1" => (active.clone(), delay),
+                        "session-3" => (Some(other.clone()), Duration::ZERO),
+                        _ => (None, Duration::ZERO),
+                    },
+                };
+                let Some(answer) = answer else { continue };
+                let answer = if command["method"] == "Runtime.evaluate" {
+                    json!({"result": {"type": "object", "value": answer}})
+                } else {
+                    answer
+                };
+                let reply_to = reply_to.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    let _ = reply_to.send(json!({"id": command["id"], "result": answer}));
+                });
+            }
+        });
+        let tab = |id: u32| super::super::PageInfo {
+            tab_id: id,
+            label: None,
+            target_id: format!("TARGET{id}"),
+            session_id: format!("session-{id}"),
+            url: format!("https://site-{id}.example/"),
+            title: format!("Tab {id}"),
+            target_type: "page".into(),
+        };
+        let mut manager = super::super::tests::test_manager(vec![tab(1), tab(2), tab(3)]).await;
+        manager.client = std::sync::Arc::new(
+            CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap(),
+        );
+        let started = std::time::Instant::now();
+        let shown = manager.shown_page().await;
+        (shown, started.elapsed())
+    }
+
+    fn shows(visible: bool, focused: bool) -> Value {
+        json!({"visible": visible, "focused": focused, "title": ""})
+    }
+
+    /// Production 2026-10-12: a page whose renderer took seconds to answer
+    /// was refused as `browser_active_page_ambiguous` because it answered
+    /// after the observation's bound. The page commands act on is waited for
+    /// like every page read; the bound leaves only a background renderer
+    /// that cannot answer unobserved.
+    #[tokio::test]
+    async fn the_page_commands_act_on_is_waited_for_past_the_bound() {
+        let late = OBSERVATION_BOUND + Duration::from_millis(700);
+        let (shown, took) = observe_three(Some(shows(true, true)), late, shows(false, false)).await;
+        assert_eq!(shown, Some(0), "after {took:?}");
+        // Decided by the active page's answer, not the silent page's limit.
+        assert!(
+            took >= late && took < late + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    /// A person who chose another tab (it answered with the window's focus)
+    /// decides at the bound: the page commands acted on is not waited for.
+    #[tokio::test]
+    async fn a_focused_page_decides_without_waiting_for_a_silent_active_page() {
+        let (shown, took) = observe_three(None, Duration::ZERO, shows(true, true)).await;
+        assert_eq!(shown, Some(2));
+        assert!(
+            took < OBSERVATION_BOUND + Duration::from_secs(1),
+            "{took:?}"
+        );
     }
 
     /// The active page between documents is not asked. It stays active while

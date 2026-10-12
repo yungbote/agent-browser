@@ -28,8 +28,9 @@ const ROSTER_TEXT_CHARS: usize = 100;
 const OBSERVED_AT_ONCE: usize = 16;
 /// The bound on observing every page: a page whose renderer cannot answer
 /// (busy, suspended, discarded) is left unobserved rather than holding the
-/// command until the CDP timeout.
-const OBSERVATION_BOUND: Duration = Duration::from_secs(2);
+/// command until the CDP timeout, unless the observation needs its answer
+/// (`observe_pages`).
+pub(super) const OBSERVATION_BOUND: Duration = Duration::from_secs(2);
 
 /// A page sets `document.title` to any string: read a bounded one.
 pub(super) const TITLE_EXPRESSION: &str = "document.title.slice(0,4096)";
@@ -129,17 +130,20 @@ impl BrowserManager {
     /// the one a JavaScript dialog pauses (`dialog_session`), whose renderer
     /// answers nothing until the dialog is resolved, and those between
     /// documents (`documents`), which answer nothing until their navigation
-    /// commits. Pages are observed
-    /// `OBSERVED_AT_ONCE` at a time within `OBSERVATION_BOUND`; the result
-    /// holds the pages that answered, by index.
+    /// commits. Pages are observed `OBSERVED_AT_ONCE` at a time, the active
+    /// page first. `OBSERVATION_BOUND` leaves the pages that have not
+    /// answered unobserved once `decided` holds for those that did: until
+    /// then the observation waits for the page it needs like every page
+    /// read. The result holds the pages that answered, by index.
     pub(super) async fn observe_pages(
         &self,
         expression: &str,
         dialog_session: Option<&str>,
+        decided: impl Fn(&[(usize, Result<Value, String>)]) -> bool,
     ) -> Vec<(usize, Result<Value, String>)> {
         // Each observation owns its session and client handle: a future that
         // borrowed the page list would not be `Send` for every lifetime.
-        let sessions: Vec<_> = self
+        let mut sessions: Vec<_> = self
             .pages
             .iter()
             .enumerate()
@@ -149,16 +153,28 @@ impl BrowserManager {
             })
             .map(|(index, page)| (index, page.session_id.clone()))
             .collect();
+        sessions.sort_by_key(|(index, _)| *index != self.active_page_index);
         let client = &self.client;
-        stream::iter(sessions)
+        let mut answers = stream::iter(sessions)
             .map(|(index, session)| {
                 let client = client.clone();
                 async move { (index, observe_page(&client, &session, expression).await) }
             })
-            .buffer_unordered(OBSERVED_AT_ONCE)
-            .take_until(tokio::time::sleep(OBSERVATION_BOUND))
-            .collect()
-            .await
+            .buffer_unordered(OBSERVED_AT_ONCE);
+        let bound = tokio::time::sleep(OBSERVATION_BOUND);
+        tokio::pin!(bound);
+        let mut bounded = false;
+        let mut observed = Vec::new();
+        while !(bounded && decided(&observed)) {
+            tokio::select! {
+                answer = answers.next() => match answer {
+                    Some(answer) => observed.push(answer),
+                    None => break,
+                },
+                () = &mut bound, if !bounded => bounded = true,
+            }
+        }
+        observed
     }
 
     /// Reads every open page's current title. Chrome reports a title when a
@@ -169,7 +185,11 @@ impl BrowserManager {
     /// its title until the dialog is resolved.
     pub(crate) async fn observe_titles(&mut self, dialog_session: Option<&str>) {
         let observations = self
-            .observe_pages(&format!("({{title:{TITLE_EXPRESSION}}})"), dialog_session)
+            .observe_pages(
+                &format!("({{title:{TITLE_EXPRESSION}}})"),
+                dialog_session,
+                |_| true,
+            )
             .await;
         self.record_titles(&observations);
     }
