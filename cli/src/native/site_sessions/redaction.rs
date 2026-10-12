@@ -91,14 +91,21 @@ impl Redaction {
         }
     }
 
-    /// Native response metadata belongs to the protocol. Only model data
-    /// and error text are values copied from the page or a program.
+    /// A native response's envelope is protocol: its id, its outcome and its
+    /// failure code. Everything else in it may carry what the page or a
+    /// program supplied: its data, by the tool's rule; and by the protocol
+    /// rule, which keeps typed identities, its error and warning text (a
+    /// dialog's message) and its page feedback (`browser`).
     pub(crate) fn scrub_response(&self, op: &str, response: &mut Value) {
-        if let Some(data) = response.get_mut("data") {
-            self.scrub_tool_data(op, data);
-        }
-        if let Some(error) = response.get_mut("error") {
-            self.scrub(error);
+        let Some(fields) = response.as_object_mut() else {
+            return self.scrub(response);
+        };
+        for (key, value) in fields {
+            match key.as_str() {
+                "id" | "success" | "code" => {}
+                "data" => self.scrub_tool_data(op, value),
+                _ => self.scrub_protocol(value),
+            }
         }
     }
 
@@ -358,6 +365,47 @@ mod tests {
             registry.scrub_response(op, &mut native);
             assert_eq!(native, result["structuredContent"]["response"]);
         }
+    }
+
+    #[test]
+    fn a_response_keeps_its_envelope_and_redacts_everything_the_page_supplied() {
+        let registry = Redaction::default();
+        let canary = "dialog-registered-canary";
+        registry.register(canary);
+        // Even a stored value equal to the envelope or an identity leaves
+        // them intact.
+        for protocol in ["r1", "browser_operation_failed", "G"] {
+            registry.register(protocol);
+        }
+        let response = json!({"id":"r1","success":false,"code":"browser_operation_failed",
+            "error":format!("Failed near {canary}"),
+            "warning":format!("A JavaScript alert dialog is blocking the page: \"{canary}\""),
+            "browser":{"namespace":"thread","session":"browser","page":{"targetId":"T",
+                "pageGeneration":"G","title":canary,"url":format!("https://example.test/?q={canary}")}},
+            "data":{"text":format!("Report ready {canary}")}});
+        let mut scrubbed = response.clone();
+        registry.scrub_response("agent_browser_click", &mut scrubbed);
+        assert!(!scrubbed.to_string().contains(canary), "{scrubbed}");
+        for (pointer, kept) in [
+            ("/id", "r1"),
+            ("/code", "browser_operation_failed"),
+            ("/browser/page/pageGeneration", "G"),
+        ] {
+            assert_eq!(scrubbed.pointer(pointer).unwrap(), kept, "{pointer}");
+        }
+        assert_eq!(scrubbed["success"], false);
+        assert_eq!(
+            scrubbed["warning"],
+            format!("A JavaScript alert dialog is blocking the page: \"{MARKER}\"")
+        );
+        assert_eq!(scrubbed["browser"]["page"]["title"], MARKER);
+        assert_eq!(scrubbed["data"]["text"], format!("Report ready {MARKER}"));
+        // The host-bound result carries the same response in both places.
+        let mut result = json!({"content":[{"type":"text","text":response.to_string()}],
+            "structuredContent":{"response":response}});
+        registry.scrub_tool(&mut result, "agent_browser_click");
+        assert!(!result.to_string().contains(canary), "{result}");
+        assert_eq!(result["structuredContent"]["response"], scrubbed);
     }
 
     #[test]
