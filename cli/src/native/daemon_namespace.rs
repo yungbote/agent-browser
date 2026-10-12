@@ -6,12 +6,26 @@
 //! `hello` that an Action owns binds it to that hello's namespace, and it
 //! serves only that one from then on. Every check of a request's namespace
 //! on the daemon (the hello, host feedback) asks this one authority.
-//! Where the daemon keeps its socket and state does not move when it binds.
+//! Where the daemon keeps its socket and state does not move when it binds:
+//! it becomes reachable where the namespace's clients look for its session
+//! too, as a view of its own session files, so a runner of the thread finds
+//! this browser rather than launching another.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use crate::connection::{DaemonSession, SessionFiles};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DaemonNamespace(Arc<OnceLock<String>>);
+pub(crate) struct DaemonNamespace(Arc<Served>);
+
+#[derive(Debug, Default)]
+struct Served {
+    namespace: OnceLock<String>,
+    /// The session files of the daemon this is, where it was started.
+    home: OnceLock<SessionFiles>,
+    /// Where the clients of the namespace it was bound to reach it.
+    view: Mutex<Option<DaemonSession>>,
+}
 
 impl DaemonNamespace {
     /// The namespace of the environment this daemon inherited, if it names
@@ -25,12 +39,31 @@ impl DaemonNamespace {
 
     /// A daemon's that was started in `namespace`.
     pub(crate) fn started_in(namespace: impl Into<String>) -> Self {
-        Self(Arc::new(OnceLock::from(namespace.into())))
+        Self(Arc::new(Served {
+            namespace: OnceLock::from(namespace.into()),
+            ..Served::default()
+        }))
     }
 
     /// The namespace this daemon serves, once it has one.
     pub(crate) fn get(&self) -> Option<&str> {
-        self.0.get().map(String::as_str)
+        self.0.namespace.get().map(String::as_str)
+    }
+
+    /// The daemon this is keeps its session's files in `home`: bound to a
+    /// namespace, it is reachable there too.
+    pub(crate) fn lives_in(&self, home: SessionFiles) {
+        let _ = self.0.home.set(home);
+    }
+
+    /// Withdraws where the namespace's clients reach this daemon, before the
+    /// session it links to ends.
+    pub(crate) fn withdraw(&self) {
+        self.view().take();
+    }
+
+    fn view(&self) -> std::sync::MutexGuard<'_, Option<DaemonSession>> {
+        self.0.view.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether a request naming `namespace` is this daemon's: one naming
@@ -41,10 +74,28 @@ impl DaemonNamespace {
 
     /// Whether this daemon serves `namespace` for an Action that owns the
     /// request: a daemon that serves none yet is bound to it first, when it
-    /// is a name a namespace may have. The first binding wins a race.
+    /// is a name a namespace may have. The first binding wins a race. A
+    /// daemon with a home claims the namespace's view of it before it serves
+    /// the namespace, so one another daemon already answers for is not its.
     pub(crate) fn bind(&self, namespace: &str) -> bool {
         if self.get().is_none() && crate::validation::is_valid_session_name(namespace) {
-            let _ = self.0.set(namespace.to_owned());
+            let mut view = self.view();
+            if self.get().is_none() {
+                let reachable = match self.0.home.get().map(|home| home.view_for(namespace)) {
+                    Some(Ok(claimed)) => {
+                        *view = Some(claimed);
+                        true
+                    }
+                    Some(Err(error)) => {
+                        eprintln!("[daemon] Not bound to namespace {namespace}: {error}");
+                        false
+                    }
+                    None => true,
+                };
+                if reachable {
+                    let _ = self.0.namespace.set(namespace.to_owned());
+                }
+            }
         }
         self.serves(Some(namespace))
     }
@@ -70,6 +121,61 @@ mod tests {
             "a bound daemon no longer serves its starter"
         );
         assert_eq!(warm.get(), Some("thread"));
+    }
+
+    /// A daemon with a home is bound only where it can be reached: the first
+    /// owned binding makes it its namespace's, a repeated one changes
+    /// nothing, another namespace gets nothing, a namespace another daemon
+    /// answers for leaves it unbound, and one started in a namespace never
+    /// claims another place.
+    #[cfg(unix)]
+    #[test]
+    fn a_binding_makes_the_daemon_reachable_in_its_namespace_or_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "XDG_RUNTIME_DIR",
+        ]);
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            directory.path().to_str().unwrap(),
+        );
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let reached = |namespace: &str| {
+            directory
+                .path()
+                .join(format!("namespaces/{namespace}/run/browser.pid"))
+                .exists()
+        };
+        let home = DaemonSession::acquire("browser", false).unwrap();
+
+        let pooled = DaemonNamespace::default();
+        pooled.lives_in(home.files().clone());
+        assert!(!reached("thread"), "unbound, no namespace's");
+        assert!(pooled.bind("thread") && reached("thread"));
+        assert!(pooled.bind("thread"), "a repeated binding changes nothing");
+        assert!(!pooled.bind("other") && !reached("other"));
+        pooled.withdraw();
+        assert!(!reached("thread") && pooled.serves(Some("thread")));
+
+        env.set("AGENT_BROWSER_NAMESPACE", "taken");
+        let _other = DaemonSession::acquire("browser", false).unwrap();
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let refused = DaemonNamespace::default();
+        refused.lives_in(home.files().clone());
+        assert!(!refused.bind("taken"), "another daemon answers there");
+        assert_eq!(refused.get(), None, "it stays unbound");
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("namespaces/taken/run/browser.pid"))
+                .unwrap(),
+            std::process::id().to_string(),
+            "the other daemon's files are untouched"
+        );
+
+        let launched = DaemonNamespace::started_in("thread");
+        launched.lives_in(home.files().clone());
+        assert!(launched.bind("thread") && !reached("thread"));
     }
 
     #[test]

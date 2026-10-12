@@ -6,7 +6,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,8 +102,26 @@ impl Connection {
 /// Get the base directory for socket/pid files.
 /// Priority: AGENT_BROWSER_SOCKET_DIR > XDG_RUNTIME_DIR > ~/.agent-browser > tmpdir
 pub fn get_socket_dir() -> PathBuf {
+    let base = socket_base_dir();
+    if let Ok(namespace) = env::var("AGENT_BROWSER_NAMESPACE") {
+        if !sanitize_session_component(&namespace).is_empty() {
+            return namespace_socket_dir(&base, &namespace);
+        }
+    }
+    base
+}
+
+/// Where the daemons of `namespace` keep their sockets under `base`.
+fn namespace_socket_dir(base: &Path, namespace: &str) -> PathBuf {
+    base.join("namespaces")
+        .join(sanitize_session_component(namespace))
+        .join("run")
+}
+
+/// The socket directory of the daemons no namespace names.
+fn socket_base_dir() -> PathBuf {
     // 1. Explicit override (ignore empty string)
-    let base = if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
+    if let Ok(dir) = env::var("AGENT_BROWSER_SOCKET_DIR") {
         if !dir.is_empty() {
             PathBuf::from(dir)
         } else if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
@@ -131,16 +149,7 @@ pub fn get_socket_dir() -> PathBuf {
         home.join(".agent-browser")
     } else {
         env::temp_dir().join("agent-browser")
-    };
-
-    if let Ok(namespace) = env::var("AGENT_BROWSER_NAMESPACE") {
-        let namespace = sanitize_session_component(&namespace);
-        if !namespace.is_empty() {
-            return base.join("namespaces").join(namespace).join("run");
-        }
     }
-
-    base
 }
 
 #[cfg(unix)]
@@ -166,45 +175,92 @@ fn daemon_is_supervised(session: &str) -> bool {
         .exists()
 }
 
+/// The file a daemon listens through: its socket, or where it listens on TCP,
+/// the file naming its port.
+#[cfg(unix)]
+const LISTENER_FILE: &str = "sock";
+#[cfg(windows)]
+const LISTENER_FILE: &str = "port";
+
+/// Every file a daemon keeps for its session besides its lock: the one it
+/// listens through, the metadata a client reads before it reuses the daemon,
+/// and what the daemon writes while it runs.
+const SESSION_FILES: [&str; 9] = [
+    LISTENER_FILE,
+    "pid",
+    "version",
+    "config",
+    "supervised",
+    "stream",
+    "engine",
+    "provider",
+    "extensions",
+];
+
+/// A session's files in one directory.
+#[derive(Clone, Debug)]
+pub struct SessionFiles {
+    dir: PathBuf,
+    session: String,
+}
+
+impl SessionFiles {
+    fn path(&self, extension: &str) -> PathBuf {
+        self.dir.join(format!("{}.{}", self.session, extension))
+    }
+
+    fn remove(&self) {
+        for extension in SESSION_FILES {
+            let _ = fs::remove_file(self.path(extension));
+        }
+    }
+
+    /// Makes this session's daemon reachable where the clients of
+    /// `namespace` look for theirs (a pooled browser once a thread owns it).
+    /// The session is claimed there as its daemon claimed it here, and each
+    /// of its files there is a link to this one: what the daemon publishes,
+    /// rewrites or removes here is what those clients find. Dropping the
+    /// view removes it.
+    #[cfg(unix)]
+    pub fn view_for(&self, namespace: &str) -> Result<DaemonSession, String> {
+        let view = DaemonSession::claim(SessionFiles {
+            dir: namespace_socket_dir(&socket_base_dir(), namespace),
+            session: self.session.clone(),
+        })?;
+        let home = std::path::absolute(&self.dir)
+            .map_err(|e| format!("Failed to resolve the daemon's socket directory: {}", e))?;
+        let home = SessionFiles {
+            dir: home,
+            session: self.session.clone(),
+        };
+        for extension in SESSION_FILES {
+            std::os::unix::fs::symlink(home.path(extension), view.files.path(extension))
+                .map_err(|e| format!("Failed to link daemon {}: {}", extension, e))?;
+        }
+        Ok(view)
+    }
+
+    #[cfg(not(unix))]
+    pub fn view_for(&self, _namespace: &str) -> Result<DaemonSession, String> {
+        Err("A daemon is reachable under a namespace it was not started in only on Unix.".into())
+    }
+}
+
 /// Holds exclusive ownership of a session's socket and metadata until shutdown.
 /// The lock file stays in place so concurrent openers always lock the same inode;
 /// the operating system releases the lock even after an ungraceful process exit.
+#[derive(Debug)]
 pub struct DaemonSession {
-    session: String,
+    files: SessionFiles,
     _lock: fs::File,
 }
 
 impl DaemonSession {
     pub fn acquire(session: &str, supervised: bool) -> Result<Self, String> {
-        let socket_dir = get_socket_dir();
-        fs::create_dir_all(&socket_dir)
-            .map_err(|e| format!("Failed to create socket directory: {}", e))?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(socket_dir.join(format!("{}.lock", session)))
-            .map_err(|e| format!("Failed to open daemon session lock: {}", e))?;
-        lock.try_lock().map_err(|e| {
-            format!("Cannot own session '{}': {}. Another daemon may be starting or running; use another session or stop it through its owner.", session, e)
-        })?;
-
-        // Older daemons have no session lock, but a reachable socket still
-        // proves ownership. PID files cannot: a stale PID may be reused or
-        // identify an unrelated process in the caller's PID namespace.
-        if daemon_ready(session) {
-            return Err(format!(
-                "A daemon already owns session '{}'. Use another session or stop it through its owner.",
-                session
-            ));
-        }
-
-        let owner = Self {
+        let owner = Self::claim(SessionFiles {
+            dir: get_socket_dir(),
             session: session.to_string(),
-            _lock: lock,
-        };
-        owner.cleanup();
+        })?;
         // Publish all startup metadata before opening the command listener.
         for (extension, value) in [
             ("pid", Some(std::process::id().to_string())),
@@ -213,50 +269,67 @@ impl DaemonSession {
             ("supervised", supervised.then(|| "1".to_string())),
         ] {
             if let Some(value) = value {
-                fs::write(socket_dir.join(format!("{}.{}", session, extension)), value)
+                fs::write(owner.files.path(extension), value)
                     .map_err(|e| format!("Failed to write daemon {}: {}", extension, e))?;
             }
         }
         Ok(owner)
     }
 
-    fn cleanup(&self) {
-        cleanup_stale_files(&self.session);
-        for extension in ["engine", "provider", "extensions", "supervised"] {
-            let _ =
-                fs::remove_file(get_socket_dir().join(format!("{}.{}", self.session, extension)));
+    /// Takes the session's lock in its directory, which no other daemon may
+    /// answer from, and clears what an earlier owner left there.
+    fn claim(files: SessionFiles) -> Result<Self, String> {
+        let session = &files.session;
+        fs::create_dir_all(&files.dir)
+            .map_err(|e| format!("Failed to create socket directory: {}", e))?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(files.path("lock"))
+            .map_err(|e| format!("Failed to open daemon session lock: {}", e))?;
+        lock.try_lock().map_err(|e| {
+            format!("Cannot own session '{}': {}. Another daemon may be starting or running; use another session or stop it through its owner.", session, e)
+        })?;
+
+        // Older daemons have no session lock, but a reachable socket still
+        // proves ownership. PID files cannot: a stale PID may be reused or
+        // identify an unrelated process in the caller's PID namespace.
+        #[cfg(unix)]
+        let answers = UnixStream::connect(files.path(LISTENER_FILE)).is_ok();
+        #[cfg(windows)]
+        let answers = daemon_ready(session);
+        if answers {
+            return Err(format!(
+                "A daemon already owns session '{}'. Use another session or stop it through its owner.",
+                session
+            ));
         }
+
+        files.remove();
+        Ok(Self { files, _lock: lock })
+    }
+
+    /// The session's files where this daemon owns it.
+    pub fn files(&self) -> &SessionFiles {
+        &self.files
     }
 }
 
 impl Drop for DaemonSession {
     fn drop(&mut self) {
-        self.cleanup();
+        self.files.remove();
     }
 }
 
-/// Clean up stale socket and PID files for a session
+/// Removes the files a daemon that is gone left for `session`.
 pub fn cleanup_stale_files(session: &str) {
-    let pid_path = get_pid_path(session);
-    let _ = fs::remove_file(&pid_path);
-    let version_path = get_version_path(session);
-    let _ = fs::remove_file(&version_path);
-    let config_path = get_config_path(session);
-    let _ = fs::remove_file(&config_path);
-    let stream_path = get_socket_dir().join(format!("{}.stream", session));
-    let _ = fs::remove_file(&stream_path);
-
-    #[cfg(unix)]
-    {
-        let socket_path = get_socket_path(session);
-        let _ = fs::remove_file(&socket_path);
+    SessionFiles {
+        dir: get_socket_dir(),
+        session: session.to_string(),
     }
-
-    #[cfg(windows)]
-    {
-        let port_path = get_port_path(session);
-        let _ = fs::remove_file(&port_path);
-    }
+    .remove();
 }
 
 /// Returns whether a process with the given PID is currently alive.
@@ -1336,6 +1409,64 @@ fn send_command_once(
 mod tests {
     use super::*;
     use crate::test_utils::EnvGuard;
+
+    /// A daemon started in no namespace and bound to one is that namespace's
+    /// session daemon to its clients, by the files they read before reusing
+    /// one: they reuse it and start none. Before the view, and after it,
+    /// they find nothing; one daemon's view at a time.
+    #[cfg(unix)]
+    #[test]
+    fn a_namespace_view_is_its_clients_daemon_and_one_at_a_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_DAEMON_CONFIG",
+            "XDG_RUNTIME_DIR",
+        ]);
+        let options = DaemonOptions::default();
+        env.set(
+            "AGENT_BROWSER_SOCKET_DIR",
+            directory.path().to_str().unwrap(),
+        );
+        env.set(
+            "AGENT_BROWSER_DAEMON_CONFIG",
+            &daemon_config_fingerprint(&options),
+        );
+        env.remove("AGENT_BROWSER_NAMESPACE");
+        let home = DaemonSession::acquire("browser", false).unwrap();
+        let _listening =
+            std::os::unix::net::UnixListener::bind(home.files().path(LISTENER_FILE)).unwrap();
+        let thread = || env.set("AGENT_BROWSER_NAMESPACE", "thread");
+        let started = || env.remove("AGENT_BROWSER_NAMESPACE");
+
+        thread();
+        assert!(
+            !daemon_ready("browser"),
+            "no namespace's before it is bound"
+        );
+        started();
+        let view = home.files().view_for("thread").unwrap();
+        assert!(
+            home.files().view_for("thread").is_err(),
+            "a namespace's view is one daemon's"
+        );
+        thread();
+        let reused = ensure_daemon("browser", &options).unwrap();
+        assert!(reused.already_running && !reused.restarted);
+        assert_eq!(
+            fs::read_to_string(get_pid_path("browser")).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(view);
+        assert!(!daemon_ready("browser"), "a withdrawn view leaves nothing");
+        assert!(fs::read_dir(get_socket_dir())
+            .unwrap()
+            .flatten()
+            .all(|entry| entry.file_name() == "browser.lock"));
+        started();
+        assert!(daemon_ready("browser"), "the daemon itself never moved");
+    }
 
     #[test]
     fn test_get_socket_dir_explicit_override() {

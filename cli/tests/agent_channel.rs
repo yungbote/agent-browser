@@ -16,7 +16,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,10 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const NAMESPACE: &str = "3f2a9c1e5b7d4e6f8a0b1c2d3e4f5a6b";
+/// The host's config, and a pooled browser's thread's: the one its runners
+/// take once the browser is bound to it.
+const CONFIG: &str = "config.json";
+const THREAD_CONFIG: &str = "thread.json";
 const ACTION: &str = "8c1f0e2a-3b4c-4d5e-8f60-718293a4b5c6";
 const REQUIRES: &str =
     "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER";
@@ -157,6 +161,25 @@ impl Host {
     /// A host whose first step, over the file protocol, starts the daemon
     /// and opens the site's home page.
     fn new() -> Self {
+        let host = Self::empty();
+        host.write_config(CONFIG, Some(NAMESPACE));
+        let opened = host.mcp("agent_browser_open", json!({ "url": host.site.url("/") }));
+        assert_eq!(opened["isError"], false, "{opened}");
+        host
+    }
+
+    /// A pooled browser's host (D127): the pool worker's config names no
+    /// namespace, and its one cheap read starts the daemon unbound.
+    fn pooled() -> Self {
+        let host = Self::empty();
+        host.write_config(CONFIG, None);
+        host.write_config(THREAD_CONFIG, Some(NAMESPACE));
+        let read = host.mcp("agent_browser_get_url", json!({}));
+        assert_eq!(read["isError"], false, "{read}");
+        host
+    }
+
+    fn empty() -> Self {
         let host = Self {
             directory: tempfile::tempdir().unwrap(),
             site: Site::start(),
@@ -164,12 +187,16 @@ impl Host {
         fs::create_dir(host.path("captures")).unwrap();
         fs::create_dir(host.path("sockets")).unwrap();
         fs::create_dir_all(host.path("actions/one")).unwrap();
-        let config = json!({ "version": 1, "namespace": NAMESPACE, "session": "browser",
-            "requireSandbox": true, "captureDirectory": host.path("captures") });
-        fs::write(host.path("config.json"), config.to_string()).unwrap();
-        let opened = host.mcp("agent_browser_open", json!({ "url": host.site.url("/") }));
-        assert_eq!(opened["isError"], false, "{opened}");
         host
+    }
+
+    fn write_config(&self, name: &str, namespace: Option<&str>) {
+        let mut config = json!({ "version": 1, "session": "browser",
+            "requireSandbox": true, "captureDirectory": self.path("captures") });
+        if let Some(namespace) = namespace {
+            config["namespace"] = json!(namespace);
+        }
+        fs::write(self.path(name), config.to_string()).unwrap();
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -184,6 +211,11 @@ impl Host {
     /// The host-bound MCP client as the host spawns it: the binding's
     /// environment and none of the test's own.
     fn client(&self) -> Command {
+        self.client_of(CONFIG)
+    }
+
+    /// The client of the host-bound config `config`.
+    fn client_of(&self, config: &str) -> Command {
         let mut command = Command::new(BIN);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AGENT_BROWSER_") {
@@ -192,7 +224,7 @@ impl Host {
         }
         command
             .args(["mcp", "--host-bound-config"])
-            .arg(self.path("config.json"))
+            .arg(self.path(config))
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
             .env("AGENT_BROWSER_IDLE_TIMEOUT", "120s")
@@ -214,7 +246,12 @@ impl Host {
     /// A host-bound MCP call over the file protocol: a fresh client per
     /// call, which starts the daemon when none runs.
     fn mcp(&self, name: &str, arguments: Value) -> Value {
-        let mut child = self.client().spawn().unwrap();
+        self.mcp_of(CONFIG, name, arguments)
+    }
+
+    /// A call by the client of the host-bound config `config`.
+    fn mcp_of(&self, config: &str, name: &str, arguments: Value) -> Value {
+        let mut child = self.client_of(config).spawn().unwrap();
         writeln!(
             child.stdin.take().unwrap(),
             "{}",
@@ -238,7 +275,12 @@ impl Host {
 
     /// A new connection to the daemon, as the toolbox dials it.
     fn connect(&self) -> Channel {
-        let stream = UnixStream::connect(self.socket()).unwrap();
+        self.connect_at(&self.socket())
+    }
+
+    /// A new connection to the daemon listening at `socket`.
+    fn connect_at(&self, socket: &Path) -> Channel {
+        let stream = UnixStream::connect(socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
@@ -280,14 +322,21 @@ impl Drop for Host {
     /// The host ends its session through its binding, as it began it: the
     /// daemon closes its browser and exits. A CLI with other launch settings
     /// would restart that daemon instead of closing it.
+    /// A pooled host closes through its thread's config first: once bound,
+    /// the browser refuses its worker's.
     fn drop(&mut self) {
-        let Ok(mut child) = self.client().spawn() else {
-            return;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "{}", tool_call("agent_browser_close", json!({})));
+        for config in [THREAD_CONFIG, CONFIG] {
+            if !self.path(config).exists() {
+                continue;
+            }
+            let Ok(mut child) = self.client_of(config).spawn() else {
+                continue;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "{}", tool_call("agent_browser_close", json!({})));
+            }
+            let _ = child.wait_with_output();
         }
-        let _ = child.wait_with_output();
     }
 }
 
@@ -1308,4 +1357,33 @@ fn e2e_agent_channel_end_releases_the_keys_its_steps_held() {
 #[test]
 fn the_real_browser_suite_names_what_it_requires() {
     assert!(REQUIRES.contains("AMBIT_TEST_CHROME_EXECUTABLE"));
+}
+
+/// A pooled browser (D127) is no thread's until the first hello an Action
+/// owns binds it; from then on its thread's runners, which take the file
+/// protocol in the thread's namespace, reach that same daemon and its page,
+/// never a second browser of their own.
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_a_bound_pooled_browser_is_its_threads_runners_browser() {
+    let host = Host::pooled();
+    let home = host.path("sockets");
+    let thread = host.path(&format!("sockets/namespaces/{NAMESPACE}/run"));
+    assert!(
+        UnixStream::connect(thread.join("browser.sock")).is_err(),
+        "an unbound pooled browser is no thread's"
+    );
+    let mut channel = host.connect_at(&home.join("browser.sock"));
+    let greeting = channel.hello();
+    assert_eq!(greeting["success"], true, "{greeting}");
+    let page = host.site.url("/");
+    let opened = host.mcp_of(THREAD_CONFIG, "agent_browser_open", json!({ "url": page }));
+    assert_eq!(opened["isError"], false, "{opened}");
+    let read = channel.run(&host, json!([step("agent_browser_get_url", json!({}))]));
+    assert_eq!(read["browser"]["page"]["url"], page, "{read}");
+    assert_eq!(
+        fs::read_to_string(thread.join("browser.pid")).unwrap(),
+        fs::read_to_string(home.join("browser.pid")).unwrap(),
+        "the thread's runner found the pooled daemon"
+    );
 }

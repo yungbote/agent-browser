@@ -60,7 +60,7 @@ async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     super::workspace_role::current().map_err(String::from)?;
     // Claim ownership before changing metadata, sockets, or log files. The guard
     // cleans up only this daemon's files and releases its lock after shutdown.
-    let _session = DaemonSession::acquire(session, mode == DaemonMode::Foreground)?;
+    let owner = DaemonSession::acquire(session, mode == DaemonMode::Foreground)?;
     let socket_dir = get_daemon_socket_dir();
     let socket_path = socket_dir.join(format!("{}.sock", session));
     let stream_path = socket_dir.join(format!("{}.stream", session));
@@ -138,6 +138,7 @@ async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     run_socket_server(
         &socket_path,
         session,
+        owner.files(),
         stream_client,
         stream_server_instance,
         idle_activity,
@@ -202,6 +203,7 @@ fn autosave_interval_ms_from_env() -> u64 {
 async fn run_socket_server(
     socket_path: &PathBuf,
     session: &str,
+    home: &crate::connection::SessionFiles,
     stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>>,
     stream_server: Option<Arc<StreamServer>>,
     idle_activity: Arc<IdleActivity>,
@@ -258,7 +260,8 @@ async fn run_socket_server(
             state.namespace.clone(),
         )
     };
-    let agents = AgentChannels::new(session, namespace, state.clone());
+    namespace.lives_in(home.clone());
+    let agents = AgentChannels::new(session, namespace.clone(), state.clone());
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -391,6 +394,7 @@ async fn run_socket_server(
         server.shutdown().await;
         state.stream_client = None;
     }
+    namespace.withdraw();
     Ok(())
 }
 
