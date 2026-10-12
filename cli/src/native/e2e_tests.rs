@@ -16488,6 +16488,83 @@ async fn e2e_native_typed_keys_reach_frames_at_the_browsers_paint() {
     assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
 }
 
+// Production 2026-10-12 (the owner's run): after a person handed the browser
+// back, a heavy page whose renderer took 8 s for a snapshot and 15 s for a
+// screenshot refused the agent's next scroll with "did not report the native
+// mouse position". Every page wait a scroll makes waits for the renderer as
+// those reads did. On a fresh page (no kept pointer measurement), with the
+// pointer left over the tab strip (no page reports it there), whose renderer
+// CPU throttling slows by each rate of AMBIT_SLOW_RENDERER_RATES (default
+// 60,120), a scroll lands exactly.
+#[tokio::test]
+#[ignore]
+async fn e2e_native_scroll_waits_for_a_slow_renderer() {
+    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY"]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    let rates: Vec<f64> = std::env::var("AMBIT_SLOW_RENDERER_RATES")
+        .unwrap_or_else(|_| "60,120".into())
+        .split(',')
+        .map(|rate| rate.trim().parse().unwrap())
+        .collect();
+    let mut state = DaemonState::new();
+    for rate in rates {
+        let html = format!(
+            "<!doctype html><title>rate {rate}</title><style>body{{margin:0}}</style><div style='height:60000px'></div><script>(function frame(){{const until=performance.now()+12;while(performance.now()<until);requestAnimationFrame(frame)}})()</script>"
+        );
+        assert_success(
+            &control_test_command(
+                &json!({"action":"navigate","url":format!("data:text/html,{}",urlencoding::encode(&html))}),
+                &mut state,
+            )
+            .await,
+        );
+        assert!(state.browser_control.lock().await.has_native_display());
+        let display = state.browser.as_ref().unwrap().display_client().unwrap();
+        let info = display.info().await.unwrap();
+        let window = info.active_window().unwrap();
+        display
+            .input(&[json!({"type":"input_mouse","eventType":"mouseMoved",
+                "x":f64::from(window.x) + 60.0,"y":f64::from(window.y) + 8.0})])
+            .await
+            .unwrap();
+        let throttle = |state: &DaemonState, rate: f64| {
+            let browser = state.browser.as_ref().unwrap();
+            let session = browser.active_session_id().unwrap().to_string();
+            let client = browser.client.clone();
+            async move {
+                client
+                    .send_command(
+                        "Emulation.setCPUThrottlingRate",
+                        Some(json!({ "rate": rate })),
+                        Some(&session),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        throttle(&state, rate).await;
+        let started = std::time::Instant::now();
+        let scrolled = control_test_command(
+            &json!({"action":"scroll","direction":"down","amount":1500}),
+            &mut state,
+        )
+        .await;
+        let took = started.elapsed();
+        throttle(&state, 1.0).await;
+        assert_eq!(
+            scrolled["success"], true,
+            "rate {rate} after {took:?}: {scrolled}"
+        );
+        let read =
+            control_test_command(&json!({"action":"evaluate","script":"scrollY"}), &mut state)
+                .await;
+        assert_eq!(read["data"]["result"], 1500, "rate {rate}: {read}");
+        eprintln!("SLOW_RENDERER rate {rate}: scrolled 1500 in {took:?}");
+    }
+    assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
+}
+
 // Production 2026-09-23: a native mouse move over a Cloudflare challenge
 // iframe and a click whose element was off-screen both failed with "The
 // browser did not report the native mouse position".
