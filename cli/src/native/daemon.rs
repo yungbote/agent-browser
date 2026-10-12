@@ -32,7 +32,31 @@ pub enum DaemonMode {
     Foreground,
 }
 
-pub async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
+/// The stack of each of the daemon's runtime threads: the 8 MiB a Linux main
+/// thread gets. Every task runs the command path, an agent channel's included
+/// (connection, channel, step, host command, launch), and an unoptimized
+/// build's poll frames along it outgrow the 2 MiB tokio gives a thread by
+/// default: the whole daemon aborted on its first command. Only the pages a
+/// thread touches are committed.
+pub(crate) const RUNTIME_STACK_BYTES: usize = 8 << 20;
+
+/// The daemon's runtime: tokio's multi-thread runtime, every driver enabled,
+/// its threads on [`RUNTIME_STACK_BYTES`].
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(RUNTIME_STACK_BYTES)
+        .build()
+}
+
+/// Runs the daemon for `session` to its end, on its own runtime.
+pub fn run(session: &str, mode: DaemonMode) -> Result<(), String> {
+    runtime()
+        .expect("Failed to create tokio runtime")
+        .block_on(run_daemon(session, mode))
+}
+
+async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     super::workspace_role::current().map_err(String::from)?;
     // Claim ownership before changing metadata, sockets, or log files. The guard
     // cleans up only this daemon's files and releases its lock after shutdown.
@@ -740,6 +764,41 @@ fn get_port_for_session(session: &str) -> u16 {
 mod tests {
     #[allow(unused_imports)]
     use super::*;
+
+    /// Every thread of the daemon's runtime, its workers' and its blocking
+    /// pool's, has the stack a thread made with [`RUNTIME_STACK_BYTES`] has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_runtime_runs_every_task_on_the_daemon_stack() {
+        fn stack_bytes() -> usize {
+            // SAFETY: the calling thread's own attributes, read and released.
+            unsafe {
+                let mut attributes = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_getattr_np(libc::pthread_self(), &mut attributes),
+                    0
+                );
+                let mut bytes = 0;
+                assert_eq!(libc::pthread_attr_getstacksize(&attributes, &mut bytes), 0);
+                libc::pthread_attr_destroy(&mut attributes);
+                bytes
+            }
+        }
+        let sized = std::thread::Builder::new()
+            .stack_size(RUNTIME_STACK_BYTES)
+            .spawn(stack_bytes)
+            .unwrap()
+            .join()
+            .unwrap();
+        let (task, blocking) = runtime().unwrap().block_on(async {
+            let task = tokio::spawn(async { stack_bytes() }).await.unwrap();
+            (
+                task,
+                tokio::task::spawn_blocking(stack_bytes).await.unwrap(),
+            )
+        });
+        assert_eq!((task, blocking), (sized, sized));
+    }
 
     #[test]
     fn test_resolve_idle_timeout_unset_applies_default() {

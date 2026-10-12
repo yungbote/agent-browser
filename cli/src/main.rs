@@ -1643,11 +1643,7 @@ fn main() {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         let session = env::var("AGENT_BROWSER_SESSION").unwrap_or_else(|_| "default".to_string());
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-        if let Err(error) = rt.block_on(native::daemon::run_daemon(
-            &session,
-            native::daemon::DaemonMode::Detached,
-        )) {
+        if let Err(error) = native::daemon::run(&session, native::daemon::DaemonMode::Detached) {
             eprintln!("Daemon error: {}", error);
             exit(1);
         }
@@ -2029,11 +2025,9 @@ fn main() {
         // Apply the same parsed options as detached startup, before the runtime
         // creates threads. No fork, exec, setsid, or stdio redirection occurs.
         connection::configure_foreground_daemon(&flags.session, &daemon_opts);
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-        if let Err(error) = rt.block_on(native::daemon::run_daemon(
-            &flags.session,
-            native::daemon::DaemonMode::Foreground,
-        )) {
+        if let Err(error) =
+            native::daemon::run(&flags.session, native::daemon::DaemonMode::Foreground)
+        {
             eprintln!("Daemon error: {}", error);
             exit(1);
         }

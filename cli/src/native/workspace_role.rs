@@ -108,14 +108,10 @@ mod tests {
             if expected.is_err() {
                 let directory = tempfile::tempdir().unwrap();
                 std::env::set_var("AGENT_BROWSER_SOCKET_DIR", directory.path());
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let result = runtime.block_on(super::super::daemon::run_daemon(
+                let result = super::super::daemon::run(
                     "invalid-role-fixture",
                     super::super::daemon::DaemonMode::Foreground,
-                ));
+                );
                 assert_eq!(result, Err(INVALID.to_string()));
                 assert_eq!(
                     std::fs::read_dir(directory.path()).unwrap().count(),
