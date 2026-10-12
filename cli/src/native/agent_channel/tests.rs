@@ -350,240 +350,244 @@ fn leaks(value: &Value, needle: &str) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[test]
 #[ignore]
-async fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_bounded_data() {
-    use tokio::io::AsyncReadExt;
-    let (_d, path) = directory();
-    let env = crate::test_utils::EnvGuard::new(&[
-        "AGENT_BROWSER_WINDOW_STREAM",
-        "DISPLAY",
-        "AGENT_BROWSER_SESSION",
-        "AGENT_BROWSER_NAMESPACE",
-        "AGENT_BROWSER_SOCKET_DIR",
-    ]);
-    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
-    env.set("DISPLAY", "");
-    env.set("AGENT_BROWSER_SESSION", "browser");
-    env.set("AGENT_BROWSER_NAMESPACE", "thread");
-    env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
-    // nosecret: synthetic values in an isolated tool-owned fixture/browser.
-    let canary = "fixture-registered-credential-canary";
-    let html = format!("<!doctype html><title>Report</title><h2 id=result>Waiting</h2><button id=run type=button onclick=\"result.textContent='Report ready {canary}'\">Generate report</button><!--{}-->","h".repeat(70_000));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let html = html.clone();
-            tokio::spawn(async move {
-                let mut request = [0; 4096];
-                let _ = stream.read(&mut request).await;
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len());
-                let _ = stream.write_all(response.as_bytes()).await;
-            });
-        }
-    });
-    let state = Arc::new(tokio::sync::Mutex::new(
-        crate::native::actions::DaemonState::new(),
-    ));
-    let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
-    let endpoint = endpoint_role(true);
-    let (mut host, admitted) = Host::hello(&endpoint, &browser,
+fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_bounded_data() {
+    crate::test_utils::e2e(|| async {
+        use tokio::io::AsyncReadExt;
+        let (_d, path) = directory();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_WINDOW_STREAM",
+            "DISPLAY",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+        env.set("DISPLAY", "");
+        env.set("AGENT_BROWSER_SESSION", "browser");
+        env.set("AGENT_BROWSER_NAMESPACE", "thread");
+        env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
+        // nosecret: synthetic values in an isolated tool-owned fixture/browser.
+        let canary = "fixture-registered-credential-canary";
+        let html = format!("<!doctype html><title>Report</title><h2 id=result>Waiting</h2><button id=run type=button onclick=\"result.textContent='Report ready {canary}'\">Generate report</button><!--{}-->","h".repeat(70_000));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let html = html.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len());
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let state = Arc::new(tokio::sync::Mutex::new(
+            crate::native::actions::DaemonState::new(),
+        ));
+        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+        let endpoint = endpoint_role(true);
+        let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
-    assert_eq!(admitted["success"], true, "{admitted}");
-    host.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
-        .await;
-    let offered = host.reply().await;
-    assert_eq!(offered["success"], true, "{offered}");
-    let mut open = sequence(
-        3,
-        "41",
-        json!([step("agent_browser_open", json!({"url":url}))]),
-        &path,
-    );
-    open["observe"] = json!(true);
-    host.send(open).await;
-    let opened = host.reply().await;
-    assert_eq!(opened["success"], true, "{opened}");
-    let generation = opened["browser"]["page"]["pageGeneration"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let target = opened["observation"]["candidates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|candidate| candidate["name"] == "Generate report")
-        .unwrap()["backendNodeId"]
-        .clone();
-    {
-        let state = state.lock().await;
-        let client = &state.browser.as_ref().unwrap().client;
-        // The open step launched the browser: the channel's custody met it
-        // before the step navigated, so the page's registry is the one every
-        // reply is redacted with.
-        assert!(client.site_preparation_required());
-        let values = client.site_context().values;
-        values.register(canary);
-        values.register(&generation);
-    }
-    let mut click = step("agent_browser_click", json!({"selector":"#run"}));
-    click["preconditions"] =
-        json!({"pageGeneration":generation,"backendNodeId":target,"effects":"read"});
-    host.send(sequence(4, "41", json!([click.clone()]), &path))
-        .await;
-    let refused = host.reply().await;
-    assert_eq!(
-        refused["steps"][0]["result"]["structuredContent"]["response"]["code"],
-        "browser_effect_refused"
-    );
-    assert_eq!(refused["steps"][0]["timing"]["motionUs"], 0);
-    // The fixture's named commit grants only this observed node/document.
-    click["preconditions"]["effects"] = json!("commit");
-    host.send(sequence(
-        5,
-        "41",
-        json!([
-            click,
-            step("agent_browser_get_html", json!({"selector":"body"}))
-        ]),
-        &path,
-    ))
-    .await;
-    let acted = host.reply().await;
-    assert_eq!(acted["success"], true, "{acted}");
-    assert_eq!(leaks(&acted, canary), Vec::<String>::new());
-    assert_eq!(acted["browser"]["page"]["pageGeneration"], generation);
-    let landed = &acted["steps"][0]["landed"];
-    assert_eq!(landed["changedText"]["pageGeneration"], generation);
-    assert_eq!(
-        landed["changedText"]["backendNodeId"],
-        landed["target"]["backendNodeId"]
-    );
-    assert_eq!(
-        landed["changedText"]["texts"],
-        json!([format!(
-            "Report ready {}",
-            crate::native::site_sessions::redaction::MARKER
-        )])
-    );
-    host.send(op_status(6, "41", Some((CHANNEL_A, 5)), 0)).await;
-    let status = host.reply().await;
-    assert_eq!(leaks(&status, canary), Vec::<String>::new());
-    assert_eq!(status["data"]["result"]["steps"][0]["landed"], *landed);
-    let saved = std::fs::read_to_string(
-        status["data"]["result"]["steps"][1]["result"]["path"]
+        assert_eq!(admitted["success"], true, "{admitted}");
+        host.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+            .await;
+        let offered = host.reply().await;
+        assert_eq!(offered["success"], true, "{offered}");
+        let mut open = sequence(
+            3,
+            "41",
+            json!([step("agent_browser_open", json!({"url":url}))]),
+            &path,
+        );
+        open["observe"] = json!(true);
+        host.send(open).await;
+        let opened = host.reply().await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let generation = opened["browser"]["page"]["pageGeneration"]
             .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(!saved.contains(canary));
-    assert!(saved.contains(crate::native::site_sessions::redaction::MARKER));
-    drop(host.writer);
-    drop(host.lines);
-    tokio::time::timeout(Duration::from_secs(10), host.served)
-        .await
-        .unwrap()
+            .unwrap()
+            .to_owned();
+        let target = opened["observation"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["name"] == "Generate report")
+            .unwrap()["backendNodeId"]
+            .clone();
+        {
+            let state = state.lock().await;
+            let client = &state.browser.as_ref().unwrap().client;
+            // The open step launched the browser: the channel's custody met it
+            // before the step navigated, so the page's registry is the one every
+            // reply is redacted with.
+            assert!(client.site_preparation_required());
+            let values = client.site_context().values;
+            values.register(canary);
+            values.register(&generation);
+        }
+        let mut click = step("agent_browser_click", json!({"selector":"#run"}));
+        click["preconditions"] =
+            json!({"pageGeneration":generation,"backendNodeId":target,"effects":"read"});
+        host.send(sequence(4, "41", json!([click.clone()]), &path))
+            .await;
+        let refused = host.reply().await;
+        assert_eq!(
+            refused["steps"][0]["result"]["structuredContent"]["response"]["code"],
+            "browser_effect_refused"
+        );
+        assert_eq!(refused["steps"][0]["timing"]["motionUs"], 0);
+        // The fixture's named commit grants only this observed node/document.
+        click["preconditions"]["effects"] = json!("commit");
+        host.send(sequence(
+            5,
+            "41",
+            json!([
+                click,
+                step("agent_browser_get_html", json!({"selector":"body"}))
+            ]),
+            &path,
+        ))
+        .await;
+        let acted = host.reply().await;
+        assert_eq!(acted["success"], true, "{acted}");
+        assert_eq!(leaks(&acted, canary), Vec::<String>::new());
+        assert_eq!(acted["browser"]["page"]["pageGeneration"], generation);
+        let landed = &acted["steps"][0]["landed"];
+        assert_eq!(landed["changedText"]["pageGeneration"], generation);
+        assert_eq!(
+            landed["changedText"]["backendNodeId"],
+            landed["target"]["backendNodeId"]
+        );
+        assert_eq!(
+            landed["changedText"]["texts"],
+            json!([format!(
+                "Report ready {}",
+                crate::native::site_sessions::redaction::MARKER
+            )])
+        );
+        host.send(op_status(6, "41", Some((CHANNEL_A, 5)), 0)).await;
+        let status = host.reply().await;
+        assert_eq!(leaks(&status, canary), Vec::<String>::new());
+        assert_eq!(status["data"]["result"]["steps"][0]["landed"], *landed);
+        let saved = std::fs::read_to_string(
+            status["data"]["result"]["steps"][1]["result"]["path"]
+                .as_str()
+                .unwrap(),
+        )
         .unwrap();
-    let mut state = state.lock().await;
-    let closed =
-        crate::native::actions::execute_command(&json!({"action":"close"}), &mut state).await;
-    assert_eq!(closed["success"], true);
-    server.abort();
+        assert!(!saved.contains(canary));
+        assert!(saved.contains(crate::native::site_sessions::redaction::MARKER));
+        drop(host.writer);
+        drop(host.lines);
+        tokio::time::timeout(Duration::from_secs(10), host.served)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut state = state.lock().await;
+        let closed =
+            crate::native::actions::execute_command(&json!({"action":"close"}), &mut state).await;
+        assert_eq!(closed["success"], true);
+        server.abort();
+    });
 }
 
 /// A plan step is agent input like any other: on Chrome's error page the
 /// channel runs a typing step its ceiling admits, and the driver refuses it
 /// (`error_pages`), while a plan's navigation away from the page still runs.
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[test]
 #[ignore]
-async fn e2e_a_plan_step_is_refused_on_chrome_error_pages() {
-    let (_d, path) = directory();
-    let env = crate::test_utils::EnvGuard::new(&[
-        "AGENT_BROWSER_WINDOW_STREAM",
-        "DISPLAY",
-        "AGENT_BROWSER_SESSION",
-        "AGENT_BROWSER_NAMESPACE",
-        "AGENT_BROWSER_SOCKET_DIR",
-    ]);
-    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
-    env.set("DISPLAY", "");
-    env.set("AGENT_BROWSER_SESSION", "browser");
-    env.set("AGENT_BROWSER_NAMESPACE", "thread");
-    env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
-    let (url, server) =
-        crate::native::e2e_tests::serve_self_signed("<title>Proceeded</title>").await;
-    let state = Arc::new(tokio::sync::Mutex::new(
-        crate::native::actions::DaemonState::new(),
-    ));
-    let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
-    let endpoint = endpoint_role(true);
-    let (mut host, admitted) = Host::hello(&endpoint, &browser,
+fn e2e_a_plan_step_is_refused_on_chrome_error_pages() {
+    crate::test_utils::e2e(|| async {
+        let (_d, path) = directory();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_WINDOW_STREAM",
+            "DISPLAY",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SOCKET_DIR",
+        ]);
+        env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+        env.set("DISPLAY", "");
+        env.set("AGENT_BROWSER_SESSION", "browser");
+        env.set("AGENT_BROWSER_NAMESPACE", "thread");
+        env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
+        let (url, server) =
+            crate::native::e2e_tests::serve_self_signed("<title>Proceeded</title>").await;
+        let state = Arc::new(tokio::sync::Mutex::new(
+            crate::native::actions::DaemonState::new(),
+        ));
+        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+        let endpoint = endpoint_role(true);
+        let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
-    assert_eq!(admitted["success"], true, "{admitted}");
-    host.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+        assert_eq!(admitted["success"], true, "{admitted}");
+        host.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+            .await;
+        let offered = host.reply().await;
+        assert_eq!(offered["success"], true, "{offered}");
+        // The warning, then the page as the plan observes it.
+        host.send(sequence(
+            3,
+            "41",
+            json!([step("agent_browser_open", json!({ "url": url }))]),
+            &path,
+        ))
         .await;
-    let offered = host.reply().await;
-    assert_eq!(offered["success"], true, "{offered}");
-    // The warning, then the page as the plan observes it.
-    host.send(sequence(
-        3,
-        "41",
-        json!([step("agent_browser_open", json!({ "url": url }))]),
-        &path,
-    ))
-    .await;
-    let opened = host.reply().await;
-    let mut observe = sequence(4, "41", json!([title()]), &path);
-    observe["observe"] = json!(true);
-    host.send(observe).await;
-    let observed = host.reply().await;
-    assert_eq!(observed["success"], true, "{opened} {observed}");
-    let generation = observed["browser"]["page"]["pageGeneration"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut typing = step(
-        "agent_browser_keyboard_type",
-        json!({ "text": "thisisunsafe" }),
-    );
-    typing["preconditions"] = json!({ "pageGeneration": generation, "effects": "fill" });
-    host.send(sequence(5, "41", json!([typing]), &path)).await;
-    let refused = host.reply().await;
-    let response = &refused["steps"][0]["result"]["structuredContent"]["response"];
-    assert_eq!(response["code"], "browser_error_page", "{refused}");
-    assert_eq!(
-        response["data"],
-        json!({ "failedUrl": url, "netError": "net::ERR_CERT_AUTHORITY_INVALID" }),
-        "{refused}"
-    );
-    host.send(sequence(
-        6,
-        "41",
-        json!([step(
-            "agent_browser_open",
-            json!({ "url": "data:text/html,<title>Plain</title>" })
-        )]),
-        &path,
-    ))
-    .await;
-    let left = host.reply().await;
-    assert_eq!(left["success"], true, "{left}");
-    drop(host.writer);
-    drop(host.lines);
-    tokio::time::timeout(Duration::from_secs(10), host.served)
-        .await
-        .unwrap()
-        .unwrap();
-    let mut state = state.lock().await;
-    let closed =
-        crate::native::actions::execute_command(&json!({"action":"close"}), &mut state).await;
-    assert_eq!(closed["success"], true);
-    server.abort();
+        let opened = host.reply().await;
+        let mut observe = sequence(4, "41", json!([title()]), &path);
+        observe["observe"] = json!(true);
+        host.send(observe).await;
+        let observed = host.reply().await;
+        assert_eq!(observed["success"], true, "{opened} {observed}");
+        let generation = observed["browser"]["page"]["pageGeneration"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut typing = step(
+            "agent_browser_keyboard_type",
+            json!({ "text": "thisisunsafe" }),
+        );
+        typing["preconditions"] = json!({ "pageGeneration": generation, "effects": "fill" });
+        host.send(sequence(5, "41", json!([typing]), &path)).await;
+        let refused = host.reply().await;
+        let response = &refused["steps"][0]["result"]["structuredContent"]["response"];
+        assert_eq!(response["code"], "browser_error_page", "{refused}");
+        assert_eq!(
+            response["data"],
+            json!({ "failedUrl": url, "netError": "net::ERR_CERT_AUTHORITY_INVALID" }),
+            "{refused}"
+        );
+        host.send(sequence(
+            6,
+            "41",
+            json!([step(
+                "agent_browser_open",
+                json!({ "url": "data:text/html,<title>Plain</title>" })
+            )]),
+            &path,
+        ))
+        .await;
+        let left = host.reply().await;
+        assert_eq!(left["success"], true, "{left}");
+        drop(host.writer);
+        drop(host.lines);
+        tokio::time::timeout(Duration::from_secs(10), host.served)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut state = state.lock().await;
+        let closed =
+            crate::native::actions::execute_command(&json!({"action":"close"}), &mut state).await;
+        assert_eq!(closed["success"], true);
+        server.abort();
+    });
 }
 
 #[tokio::test]
