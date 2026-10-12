@@ -242,6 +242,15 @@ impl PointerProbe {
             .await
             .ok()?
             .ok()?;
+        self.reading(&payload)
+    }
+
+    /// The first trusted pointer event's report, if it has arrived.
+    fn report(mut self) -> Option<Value> {
+        self.report.try_recv().ok()
+    }
+
+    fn reading(&self, payload: &Value) -> Option<activity::NativePointer> {
         let coordinate = |field: &str, limit: f64| {
             payload[field]
                 .as_f64()
@@ -472,6 +481,12 @@ impl ActivityOwner {
         Some((page_generation(&self.pages, &session), session))
     }
 }
+
+/// The longest a command waits for its answer: a renderer that answers
+/// nothing for this long is hung, not slow. Every page read waits this long,
+/// and so does every page wait a command needs; only opportunistic work
+/// (attributing input to its trusted renderer event) keeps a shorter budget.
+pub(crate) const PAGE_ANSWER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long an acknowledged pointer command waits for its trusted renderer
 /// event before completing without a native measurement. The event is emitted
@@ -1115,10 +1130,9 @@ impl CdpClient {
         let mut pending = self
             .enqueue_command_from(method, params, session_id, source)
             .await?;
-        let response =
-            tokio::time::timeout(std::time::Duration::from_secs(30), pending.acknowledgment())
-                .await
-                .map_err(|_| format!("CDP command timed out: {}", method))??;
+        let response = tokio::time::timeout(PAGE_ANSWER, pending.acknowledgment())
+            .await
+            .map_err(|_| format!("CDP command timed out: {}", method))??;
         if let Some(error) = response.error {
             return Err(format!("CDP error ({}): {}", method, error));
         }
@@ -1149,6 +1163,7 @@ impl CdpClient {
             params,
             session_id,
             source,
+            None,
         )
     }
 
@@ -1168,7 +1183,7 @@ impl CdpClient {
         params: Option<Value>,
         session_id: Option<&'a str>,
     ) -> impl std::future::Future<Output = Result<PendingCommand, String>> + 'a {
-        self.enqueue_with_id(id, method, params, session_id, InputSource::Agent)
+        self.enqueue_with_id(id, method, params, session_id, InputSource::Agent, None)
     }
 
     /// Both acknowledged and fire-and-forget native commands share the
@@ -1226,6 +1241,11 @@ impl CdpClient {
         Ok((method, params))
     }
 
+    /// Sends one command under `id`. `armed` is a probe that holds the
+    /// pointer order, owns its realm's report and observes the pointer
+    /// command it causes: that command takes none of them, so it neither
+    /// waits for the order the probe holds, nor re-arms the realm with a
+    /// token of its own, nor publishes before its report joined it.
     // The observation is built here rather than passed in: an async fn keeps
     // a moved-in argument twice, and every CDP command awaits this future.
     async fn enqueue_with_id(
@@ -1235,9 +1255,10 @@ impl CdpClient {
         params: Option<Value>,
         session_id: Option<&str>,
         source: InputSource,
+        armed: Option<&PointerProbe>,
     ) -> Result<PendingCommand, String> {
         let (method, params) = self.prepare_command(method, params, session_id).await?;
-        let mut observation = session_id.and_then(|session| {
+        let mut observation = session_id.filter(|_| armed.is_none()).and_then(|session| {
             activity::from_command(method, params.as_ref()?).map(|value| {
                 self.observe_activity(value, session, self.page_generation(session), source)
             })
@@ -1247,6 +1268,7 @@ impl CdpClient {
             .then(|| session_id.map(String::from))
             .flatten();
         let pointer_guard = if method == "Input.dispatchMouseEvent"
+            && armed.is_none()
             && self.native_pointer_enabled.load(Ordering::Acquire)
         {
             let guard = self.native_pointer_lock.clone().lock_owned().await;
@@ -1503,7 +1525,8 @@ impl CdpClient {
     /// Arms the pointer realm of `session`'s main frame: the first trusted
     /// pointer event there after this returns reports where it landed, in
     /// page and screen coordinates, to the probe. Nothing is dispatched;
-    /// native input produces the event.
+    /// native input produces the event. Arming waits for the page like every
+    /// page read; a caller to whom the probe is optional bounds it.
     pub(crate) async fn arm_pointer_probe(&self, session: &str) -> Result<PointerProbe, String> {
         let order = self.native_pointer_lock.clone().lock_owned().await;
         let token = self.reserve_command_id();
@@ -1526,17 +1549,78 @@ impl CdpClient {
             probes: self.pointer_probes.clone(),
             _order: order,
         };
-        probe.context = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-            let (_, context) = self.pointer_realm(session).await?;
-            if self.listen_for_pointer(session, context, token).await? {
-                Ok(context)
-            } else {
-                Err("The page's pointer realm could not be armed.".to_string())
-            }
-        })
-        .await
-        .map_err(|_| "The page's pointer realm did not answer in time.".to_string())??;
+        let (_, context) = self.pointer_realm(session).await?;
+        if !self.listen_for_pointer(session, context, token).await? {
+            return Err("The page's pointer realm could not be armed.".into());
+        }
+        probe.context = context;
         Ok(probe)
+    }
+
+    /// Measures `session`'s page natively with a CDP hover at its own page
+    /// point (`x`, `y`): the hover's trusted renderer event reports where
+    /// that point shows on the screen. The measurement is one a command
+    /// needs, so it waits for the page like every page read: the realm is
+    /// armed without a budget, and no wall clock decides whether the page
+    /// reported. The renderer reports the event while it handles the hover,
+    /// before it acknowledges it, and its answers in one session keep their
+    /// order: once a round trip in the realm's session answers after the
+    /// acknowledgment, a report the page sent has arrived. The report joins
+    /// the hover's observation as any input's does, and viewers see the
+    /// hover where it showed. `None` when the page did not report the hover.
+    pub(crate) async fn measure_pointer(
+        &self,
+        session: &str,
+        x: f64,
+        y: f64,
+    ) -> Result<Option<activity::NativePointer>, String> {
+        let probe = self.arm_pointer_probe(session).await?;
+        let params = serde_json::json!({ "type": "mouseMoved", "x": x, "y": y, "buttons": 0 });
+        let mut observation = activity::from_command("Input.dispatchMouseEvent", &params)
+            .map(|value| {
+                self.observe_activity(
+                    value,
+                    session,
+                    self.page_generation(session),
+                    InputSource::Agent,
+                )
+            })
+            .ok_or("Pointer coordinates are unavailable")?;
+        let mut hover = self
+            .enqueue_with_id(
+                self.reserve_command_id(),
+                "Input.dispatchMouseEvent",
+                Some(params),
+                Some(session),
+                InputSource::Agent,
+                Some(&probe),
+            )
+            .await?;
+        let response = tokio::time::timeout(PAGE_ANSWER, hover.acknowledgment())
+            .await
+            .map_err(|_| {
+                "The browser did not acknowledge the pre-hover; inspect it before retrying."
+            })??;
+        if let Some(error) = response.error {
+            return Err(format!("Browser pre-hover failed: {error}"));
+        }
+        // The hover happened: viewers see it whether or not it measured.
+        let ordered = self
+            .send_command(
+                "Runtime.evaluate",
+                Some(serde_json::json!({ "expression": "0", "contextId": probe.context })),
+                Some(session),
+            )
+            .await;
+        observation.track_native();
+        observation.set_native_context(probe.context);
+        if let Some(report) = probe.report() {
+            observation.native_event(session, &report);
+        }
+        let measured = observation.native_pointer();
+        observation.acknowledged();
+        ordered?;
+        Ok(measured)
     }
 
     /// Reports each trusted pointer event of `context` (in `session`) with

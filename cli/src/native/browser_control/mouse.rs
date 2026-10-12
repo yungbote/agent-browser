@@ -48,41 +48,17 @@ const UNMEASURED: &str =
 /// moved, so its pointer input is refused until the next command proves it.
 const RESIZED: &str = "The browser window was resized after this page was last observed, so this mouse input was not sent. Observe the page before choosing the next action.";
 
-/// How long a probe of the pointer waits for the renderer to report it.
+/// How long a probe of the pointer where it is waits for the page to arm
+/// its pointer realm, and then for the renderer to report the move. The
+/// probe is optional: a pointer over the browser's controls is reported by
+/// no page, and a page too slow for these is measured by `calibrate`, whose
+/// measurement waits for the page like every page read.
+const PROBE_ARM: Duration = Duration::from_millis(500);
 const PROBE_WAIT: Duration = Duration::from_millis(100);
 
 /// The smaller side, in CSS pixels, of a travel's target when nothing under
 /// it is aimed at: a wheel turned somewhere else, or a held drag.
 const UNAIMED_WIDTH_CSS: f64 = 40.0;
-
-/// A CDP move whose trusted renderer event, when this page's own document
-/// receives it, measures where page coordinates are on the native display.
-/// Used only when the pointer cannot be measured where it is.
-async fn pre_hover(
-    client: &CdpClient,
-    session: &str,
-    x: f64,
-    y: f64,
-) -> Result<Option<NativePointer>, String> {
-    let mut command = client
-        .enqueue_command(
-            "Input.dispatchMouseEvent",
-            Some(json!({
-                "type": "mouseMoved", "x": x, "y": y, "buttons": 0,
-            })),
-            Some(session),
-        )
-        .await?;
-    let response = tokio::time::timeout(Duration::from_secs(5), command.acknowledgment())
-        .await
-        .map_err(|_| {
-            "The browser did not acknowledge the pre-hover; inspect it before retrying."
-        })??;
-    if let Some(error) = response.error {
-        return Err(format!("Browser pre-hover failed: {error}"));
-    }
-    Ok(command.native_pointer())
-}
 
 /// Chooses the visible point of this page's own document nearest the
 /// viewport's centre. A point over an iframe, object or embed delivers its
@@ -106,8 +82,9 @@ const CALIBRATION_PROBE: &str = r#"(() => {
 /// The page-to-native mapping is one affine relation for the whole page, so
 /// a page the pointer cannot be measured over (it is over a child frame or
 /// the browser's own controls) is measured at its own visible point nearest
-/// the viewport's centre. A CDP hover shows there until the travel's first
-/// sample moves the real pointer.
+/// the viewport's centre, by a CDP hover there (`CdpClient::measure_pointer`)
+/// whose trusted event this page's own document receives. The hover shows
+/// there until the travel's first sample moves the real pointer.
 async fn calibrate(client: &CdpClient, session: &str) -> Result<NativePointer, String> {
     let read = client
         .send_command(
@@ -126,7 +103,8 @@ async fn calibrate(client: &CdpClient, session: &str) -> Result<NativePointer, S
     ) else {
         return Err(UNMEASURED.into());
     };
-    pre_hover(client, session, calibration_x, calibration_y)
+    client
+        .measure_pointer(session, calibration_x, calibration_y)
         .await?
         .ok_or_else(|| UNMEASURED.into())
 }
@@ -808,7 +786,9 @@ impl NativeMouse {
             }
             _ => center,
         };
-        let Ok(probe) = client.arm_pointer_probe(session).await else {
+        let Ok(Ok(probe)) =
+            tokio::time::timeout(PROBE_ARM, client.arm_pointer_probe(session)).await
+        else {
             return Ok((None, None));
         };
         let atomic = display.atomic_input().await;

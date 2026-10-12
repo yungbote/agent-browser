@@ -21,14 +21,22 @@ use super::{stopped, Acted, Mapping, NativeMouse, Pacing};
 use crate::native::actions::CommandError;
 use crate::native::browser_control::interrupts::Interrupts;
 use crate::native::browser_control::motion::{self, Glide};
-use crate::native::cdp::client::CdpClient;
+use crate::native::cdp::client::{CdpClient, PAGE_ANSWER};
 use crate::native::display::DisplayClient;
 
 /// A scroller that has not moved for this many frames in a row has settled.
 const SETTLED_FRAMES: u32 = 3;
 
-/// The longest an unheld precision wheel may settle before refusing.
+/// The longest an unheld precision wheel may settle before refusing. A
+/// settling scroll is read once per frame, so its limit is counted in the
+/// page's readings (`settling_readings`): a slow page's answers do not use
+/// it up, while a page that never settles is still refused.
 const SETTLE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How many of the page's readings, one per frame, a settle limit holds.
+fn settling_readings(limit: Duration) -> u32 {
+    (limit.as_nanos() / motion::FRAME.as_nanos()) as u32
+}
 
 // Selection of a hiding scroller and the distance that scroller moves must
 // read the same clipped point. Compile the one projection into both read-only
@@ -689,7 +697,7 @@ impl NativeMouse {
                     Some(scroll.session),
                 )
                 .await?;
-            let response = tokio::time::timeout(Duration::from_secs(5), command.acknowledgment())
+            let response = tokio::time::timeout(PAGE_ANSWER, command.acknowledgment())
             .await.map_err(|_| "browser_control_outcome_unknown: Precision wheel acknowledgement was lost. Inspect the page before continuing; do not replay the scroll.")??;
             if let Some(error) = response.error {
                 return Err(format!("browser_control_outcome_unknown: Precision wheel input failed ({error}). Inspect the page before continuing.").into());
@@ -698,19 +706,16 @@ impl NativeMouse {
             drop(atomic);
             pacing.sent();
         }
-        let started = if self.buttons != 0 {
-            operation_started
-        } else {
-            Instant::now()
-        };
-        let settle_limit = if self.buttons != 0 {
-            motion::WHEEL_BUDGET
+        // A held gesture's notches spent part of its budget; the readings
+        // get what is left.
+        let settling = if self.buttons != 0 {
+            motion::WHEEL_BUDGET.saturating_sub(operation_started.elapsed())
         } else {
             SETTLE_LIMIT
         };
         let mut now = *first;
         let mut still = 0;
-        while started.elapsed() < settle_limit {
+        for _ in 0..settling_readings(settling) {
             pacing.tick().await;
             if pacing.check(Acted::Turned)? {
                 return Ok(true);

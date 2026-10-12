@@ -300,6 +300,8 @@ struct Page {
     blocker: Option<String>,
     fail_readback: bool,
     token: Option<String>,
+    /// How long the renderer takes to answer each command: a slow page.
+    delay: Duration,
     scroller: Scroller,
 }
 
@@ -419,6 +421,12 @@ fn answer(page: &mut Page, command: &Value) -> Value {
         "Runtime.evaluate" if expression.contains("document.scrollingElement") => {
             json!({"result":{"objectId":"scroller"}})
         }
+        "Runtime.evaluate" if expression == "({scrollX,scrollY})" => {
+            json!({"result":{"value":{"scrollX":0,"scrollY":0}}})
+        }
+        "Runtime.evaluate" if expression == CALIBRATION_PROBE => {
+            json!({"result":{"value":{"calibration":{"x":640.0,"y":320.0}}}})
+        }
         "Runtime.callFunctionOn" => {
             let function = command["params"]["functionDeclaration"]
                 .as_str()
@@ -455,6 +463,29 @@ fn answer(page: &mut Page, command: &Value) -> Value {
     json!({"id":command["id"],"result":result})
 }
 
+/// The trusted renderer report of a CDP hover over the page, while its
+/// pointer realm is armed: at its page point, shown at display
+/// (2x, 160 + 2y), whose screen coordinates are half of that.
+#[cfg(target_os = "linux")]
+fn hover_report(page: &Page, command: &Value) -> Option<Value> {
+    if command["method"] != "Input.dispatchMouseEvent" || command["params"]["type"] != "mouseMoved"
+    {
+        return None;
+    }
+    let token = page.token.clone()?;
+    let (x, y) = (
+        command["params"]["x"].as_f64()?,
+        command["params"]["y"].as_f64()?,
+    );
+    let (screen_x, screen_y) = shown(x, y);
+    Some(
+        json!({"method":"Runtime.bindingCalled","sessionId":"page","params":{
+        "name":crate::native::activity::POINTER_BINDING,
+        "payload":json!({"token":token,"eventType":"move","clientX":x,"clientY":y,
+            "screenX":screen_x / 2.0,"screenY":screen_y / 2.0,"geometry":page.geometry}).to_string()}}),
+    )
+}
+
 #[cfg(target_os = "linux")]
 impl Fake {
     async fn new() -> Self {
@@ -466,6 +497,7 @@ impl Fake {
             blocker: None,
             fail_readback: false,
             token: None,
+            delay: Duration::ZERO,
             scroller: Scroller {
                 at: 0.0,
                 target: 0.0,
@@ -485,12 +517,19 @@ impl Fake {
                     message = socket.next() => {
                         let Some(Ok(Message::Text(text))) = message else { break };
                         let command: Value = serde_json::from_str(&text).unwrap();
-                        let reply = {
+                        let delay = browser_page.lock().unwrap().delay;
+                        tokio::time::sleep(delay).await;
+                        let (reply, report) = {
                             let mut page = browser_page.lock().unwrap();
                             page.commands.push(command.clone());
-                            answer(&mut page, &command)
+                            (answer(&mut page, &command), hover_report(&page, &command))
                         };
                         if socket.send(Message::Text(reply.to_string())).await.is_err() { break }
+                        // Chrome may acknowledge a hover before its trusted
+                        // event's report reaches the connection.
+                        if let Some(report) = report {
+                            if socket.send(Message::Text(report.to_string())).await.is_err() { break }
+                        }
                     }
                     moved = pointer.recv() => {
                         let Some((x, y)) = moved else { break };
@@ -779,6 +818,69 @@ async fn a_pointer_with_no_known_place_appears_at_the_windows_centre() {
     };
     assert_eq!(screen(&moves[0]), (1280.0, 720.0));
     assert_eq!(moves.len(), inputs.len());
+}
+
+/// Production 2026-10-12 (the owner's run): after a person handed the
+/// browser back, on a page whose renderer took seconds to answer, the first
+/// scroll was refused with "did not report the native mouse position".
+/// Where the pointer cannot measure the page (it is over the browser's own
+/// controls), a CDP hover at the page's own point measures it. That is a
+/// measurement the command needs: it waits for the page like every page
+/// read, on a fast renderer and a slow one alike.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_page_is_measured_with_the_pointer_over_the_browsers_controls() {
+    for delay in [Duration::ZERO, Duration::from_millis(200)] {
+        let fake = Fake::new().await;
+        fake.client.enable_window_pointer();
+        let mut control = fake.control();
+        let mut activity = fake.client.subscribe();
+        fake.place_pointer((100.0, 40.0)).await;
+        fake.page.lock().unwrap().delay = delay;
+        control
+            .agent_native_mouse(moved(600.0, 300.0), &fake.client, "page", &["page"])
+            .await
+            .unwrap_or_else(|error| panic!("renderer delay {delay:?}: {}", error.error));
+        // One CDP hover at the calibration point measured the page, and
+        // viewers saw it where it showed; then the real pointer travelled.
+        assert_eq!(
+            fake.page_commands("Input.dispatchMouseEvent"),
+            1,
+            "renderer delay {delay:?}"
+        );
+        let hover = agent_activity(&mut activity)
+            .into_iter()
+            .find(|event| event["eventType"] == "move")
+            .unwrap();
+        let (screen_x, screen_y) = shown(640.0, 320.0);
+        let at = |field: &str| hover[field].as_f64().unwrap();
+        assert_eq!(
+            (at("x"), at("y"), at("screenX"), at("screenY")),
+            (640.0, 320.0, screen_x / 2.0, screen_y / 2.0),
+            "renderer delay {delay:?}"
+        );
+        assert_eq!(fake.display.pointer(), Some(shown(600.0, 300.0)));
+    }
+}
+
+/// A slow page's scroll settles at the page's own pace: the settle limit
+/// counts the page's readings, one per frame, not the time its answers take.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scroll_on_a_slow_page_settles_at_the_pages_pace() {
+    let fake = Fake::new().await;
+    let mut control = fake.control();
+    fake.place_pointer((100.0, 1200.0)).await;
+    control
+        .agent_native_scroll(&fake.client, "page", None, (0.0, 300.0))
+        .await
+        .unwrap();
+    fake.page.lock().unwrap().delay = Duration::from_millis(150);
+    control
+        .agent_native_scroll(&fake.client, "page", None, (0.0, 300.0))
+        .await
+        .unwrap_or_else(|error| panic!("{}", error.error));
+    assert_eq!(fake.page.lock().unwrap().scroller.at, 600.0);
 }
 
 /// A takeover stops the travel at its next sample: the press never goes,
