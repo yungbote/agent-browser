@@ -2329,7 +2329,9 @@ agent-browser eval - Execute JavaScript
 
 Usage: agent-browser eval [options] <script>
 
-Executes JavaScript code in the browser context and returns the result.
+Executes JavaScript code in the browser context and returns the result: the
+value of the script's last expression. A script written as a function body may
+use await and return its result.
 
 Options:
   -b, --base64         Decode script from base64 (avoids shell escaping issues)
@@ -2349,6 +2351,12 @@ Examples:
   cat <<'EOF' | agent-browser eval --stdin
   const links = document.querySelectorAll('a');
   links.length;
+  EOF
+
+  # A function body may await and return its result
+  cat <<'EOF' | agent-browser eval --stdin
+  const response = await fetch(location.href);
+  return response.status;
   EOF
 "##
         }

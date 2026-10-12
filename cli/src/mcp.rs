@@ -1025,7 +1025,7 @@ fn tools() -> Vec<Value> {
             "Evaluate JavaScript",
             "Run JavaScript in the page using stdin to avoid shell escaping.",
             json!({
-                "script": { "type": "string", "description": "JavaScript expression or script to evaluate." }
+                "script": { "type": "string", "description": "JavaScript to run in the page. The value of its last expression is the result; written as a function body, it may await and return its result." }
             }),
             &["script"],
         ),

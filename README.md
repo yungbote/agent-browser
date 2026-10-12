@@ -139,7 +139,7 @@ agent-browser screenshot --screenshot-dir ./shots    # Save to custom directory
 agent-browser screenshot --screenshot-format jpeg --screenshot-quality 80
 agent-browser pdf <path>              # Save as PDF
 agent-browser snapshot                # Accessibility tree with refs (best for AI)
-agent-browser eval <js>               # Run JavaScript (-b for base64, --stdin for piped input)
+agent-browser eval <js>               # Run JavaScript; a function body may await and return (-b for base64, --stdin for piped input)
 agent-browser run-playwright <code>    # Async Playwright body; starts the managed browser when fresh (--stdin, --target, --timeout-ms)
 agent-browser connect <port>          # Connect to browser via CDP
 agent-browser stream enable [--port <port>]  # Start runtime WebSocket streaming

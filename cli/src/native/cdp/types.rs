@@ -275,6 +275,17 @@ pub struct ExceptionDetails {
     pub column_number: Option<i64>,
 }
 
+impl ExceptionDetails {
+    /// Whether the exception is a `SyntaxError`, which is what a script that
+    /// does not compile throws (a running script may throw one too).
+    pub fn is_syntax_error(&self) -> bool {
+        self.exception
+            .as_ref()
+            .and_then(|exception| exception.class_name.as_deref())
+            == Some("SyntaxError")
+    }
+}
+
 // Runtime.consoleAPICalled
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

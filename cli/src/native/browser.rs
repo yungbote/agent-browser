@@ -850,6 +850,12 @@ const LIGHTPANDA_CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIGHTPANDA_CDP_CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const LIGHTPANDA_TARGET_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The body of an async function that runs `script`. The newline ends a
+/// trailing line comment before the closing brace.
+fn async_function_body(script: &str) -> String {
+    format!("(async () => {{{script}\n}})()")
+}
+
 impl BrowserManager {
     pub(crate) fn retained_profile(&self) -> Option<RetainedChromeProfile> {
         match self.browser_process.as_ref()? {
@@ -1779,21 +1785,26 @@ impl BrowserManager {
         Ok(result.as_str().unwrap_or("").to_string())
     }
 
+    /// Runs `script` in the active page and returns its result. A script
+    /// runs as a script: its completion value is the result. A script that
+    /// does not compile as one (it uses a top-level `return` or `await`)
+    /// runs as the body of an async function instead, whose returned value
+    /// is the result. Only a proven compile failure, in which nothing ran,
+    /// selects the function body, so no script ever runs twice.
     pub async fn evaluate(&self, script: &str, _args: Option<Value>) -> Result<Value, String> {
         let session_id = self.active_session_id()?.to_string();
 
-        let result: EvaluateResult = self
-            .client
-            .send_command_typed(
-                "Runtime.evaluate",
-                &EvaluateParams {
-                    expression: script.to_string(),
-                    return_by_value: Some(true),
-                    await_promise: Some(true),
-                },
-                Some(&session_id),
-            )
-            .await?;
+        let mut result = self.evaluate_expression(&session_id, script).await?;
+        if result
+            .exception_details
+            .as_ref()
+            .is_some_and(ExceptionDetails::is_syntax_error)
+            && self.fails_to_compile(&session_id, script).await
+        {
+            result = self
+                .evaluate_expression(&session_id, &async_function_body(script))
+                .await?;
+        }
 
         if let Some(ref details) = result.exception_details {
             let msg = details
@@ -1809,6 +1820,38 @@ impl BrowserManager {
 
     async fn evaluate_simple(&self, expression: &str) -> Result<Value, String> {
         self.evaluate(expression, None).await
+    }
+
+    async fn evaluate_expression(
+        &self,
+        session_id: &str,
+        expression: &str,
+    ) -> Result<EvaluateResult, String> {
+        self.client
+            .send_command_typed(
+                "Runtime.evaluate",
+                &EvaluateParams {
+                    expression: expression.to_string(),
+                    return_by_value: Some(true),
+                    await_promise: Some(true),
+                },
+                Some(session_id),
+            )
+            .await
+    }
+
+    /// Whether the browser proves `script` does not compile as a script in
+    /// the page's context. Compiling runs nothing. An unanswered proof is
+    /// not a failure to compile.
+    async fn fails_to_compile(&self, session_id: &str, script: &str) -> bool {
+        self.client
+            .send_command(
+                "Runtime.compileScript",
+                Some(json!({ "expression": script, "sourceURL": "", "persistScript": false })),
+                Some(session_id),
+            )
+            .await
+            .is_ok_and(|compiled| compiled.get("exceptionDetails").is_some())
     }
 
     pub async fn wait_for_lifecycle_external(

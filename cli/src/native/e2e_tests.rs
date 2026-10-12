@@ -3150,6 +3150,115 @@ async fn e2e_launch_navigate_evaluate_close() {
     assert_eq!(get_data(&resp)["closed"], true);
 }
 
+// Production 2026-10-05..12: model-written scripts failed with "Illegal
+// return statement" (5) and a top-level `await` (1). A script runs as a
+// script; one that does not compile as a script runs as the body of an async
+// function, so it may `return` its result and `await` promises.
+#[tokio::test]
+#[ignore]
+async fn e2e_evaluate_runs_a_function_body_that_returns_or_awaits() {
+    let mut state = DaemonState::new();
+    assert_success(
+        &control_test_command(&json!({ "action": "launch", "headless": true }), &mut state).await,
+    );
+    let page = "data:text/html,<title>Bodies</title><p id=p>text</p>";
+    assert_success(
+        &control_test_command(&json!({ "action": "navigate", "url": page }), &mut state).await,
+    );
+    let evaluate = |script: &str| json!({ "action": "evaluate", "script": script });
+
+    // A script keeps its completion value.
+    for (script, expected) in [
+        ("1 + 2", json!(3)),
+        ("var completion = 5; completion", json!(5)),
+        ("document.title", json!("Bodies")),
+    ] {
+        let resp = control_test_command(&evaluate(script), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["result"], expected, "{script}");
+    }
+
+    // A function body returns its result and may await.
+    for (script, expected) in [
+        ("return document.title", json!("Bodies")),
+        (
+            "const p = document.querySelector('#p');\nif (!p) return null;\nreturn p.textContent // trailing comment",
+            json!("text"),
+        ),
+        (
+            "const v = await new Promise(r => setTimeout(() => r(7), 10)); return v * 6",
+            json!(42),
+        ),
+        ("return await Promise.resolve([1, 2])", json!([1, 2])),
+    ] {
+        let resp = control_test_command(&evaluate(script), &mut state).await;
+        assert_success(&resp);
+        assert_eq!(get_data(&resp)["result"], expected, "{script}");
+    }
+
+    // A top-level await without return runs once; its result is null.
+    let resp = control_test_command(
+        &evaluate(
+            "window.awaited = (window.awaited || 0) + 1; await Promise.resolve(); window.awaited",
+        ),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], Value::Null);
+    let resp = control_test_command(&evaluate("window.awaited"), &mut state).await;
+    assert_eq!(get_data(&resp)["result"], 1, "the body ran exactly once");
+
+    // A SyntaxError thrown while running is the script's own failure: it ran
+    // once and is never run again in another form.
+    let resp = control_test_command(
+        &evaluate("window.ran = (window.ran || 0) + 1; JSON.parse('{')"),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(
+        resp["error"].as_str().unwrap().contains("SyntaxError"),
+        "{resp}"
+    );
+    let resp = control_test_command(&evaluate("window.ran"), &mut state).await;
+    assert_eq!(
+        get_data(&resp)["result"],
+        1,
+        "a script that ran is not replayed"
+    );
+
+    // A redeclared global lexical binding is refused before anything runs,
+    // and the script, which compiles, is not rerun as a function body.
+    assert_success(
+        &control_test_command(
+            &evaluate("let declared = 1; window.declarations = 1"),
+            &mut state,
+        )
+        .await,
+    );
+    let resp = control_test_command(
+        &evaluate("let declared = 2; window.declarations += 1"),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    let resp = control_test_command(&evaluate("window.declarations"), &mut state).await;
+    assert_eq!(get_data(&resp)["result"], 1);
+
+    // Invalid in both forms: the function body's own syntax error is reported.
+    let resp = control_test_command(&evaluate("return document.title)"), &mut state).await;
+    assert_eq!(resp["success"], false, "{resp}");
+    let error = resp["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("Evaluation error: SyntaxError: "),
+        "{error}"
+    );
+    assert!(!error.contains("Illegal return"), "{error}");
+
+    assert_success(&control_test_command(&json!({ "action": "close" }), &mut state).await);
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_lightpanda_launch_can_open_page() {

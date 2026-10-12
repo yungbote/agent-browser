@@ -283,7 +283,7 @@ Array.from(rows).map(r => ({
 EOF
 ```
 
-Prefer `eval --stdin` (heredoc) or `eval -b <base64>` for any JS with quotes or special characters. Inline `agent-browser eval "..."` works only for simple expressions.
+Prefer `eval --stdin` (heredoc) or `eval -b <base64>` for any JS with quotes or special characters. Inline `agent-browser eval "..."` works only for simple expressions. The result is the value of the script's last expression; a script written as a function body may `await` and `return` its result.
 
 ### Screenshot
 
