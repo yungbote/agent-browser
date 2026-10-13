@@ -566,6 +566,14 @@ fn should_send_local_launch_config(flags: &Flags, command: &serde_json::Value) -
         && !flags.auto_connect
         && !command_is_external_launch(command)
         && command["action"] != "run_playwright"
+        // A manifest's launch defaults cannot turn profile custody or another
+        // daemon-only operation into a browser start. Explicit launch retains
+        // its existing setup; ordinary first browser actions still receive it.
+        && (command["action"] == "launch"
+            || !native::actions::skip_launch_action(
+                command,
+                command["action"].as_str().unwrap_or_default(),
+            ))
 }
 
 fn attach_restore_config_to_command(cmd: &mut serde_json::Value, flags: &Flags) {
@@ -2822,6 +2830,34 @@ mod tests {
         let mut launch = json!({ "action": "launch" });
         attach_webmcp_launch_option(&mut launch, &flags);
         assert_eq!(launch["webmcp"], false);
+    }
+
+    #[test]
+    fn local_launch_configuration_does_not_start_a_browser_for_profile_custody() {
+        let mut flags = neutral_launch_config_flags();
+        flags.executable_path = Some("/opt/ambit/browser/chrome/chrome".into());
+        for arguments in [
+            vec!["profile", "import", "--fresh"],
+            vec!["profile", "export", "--archive", "/tmp/profile-fixture.tar"],
+            vec!["profile", "forget", "--site", "https://fixture.invalid"],
+            vec!["close"],
+            vec!["state", "list"],
+        ] {
+            let arguments = arguments.into_iter().map(String::from).collect::<Vec<_>>();
+            let command = parse_command(&arguments, &flags).unwrap();
+            assert!(
+                !should_send_local_launch_config(&flags, &command),
+                "A command that acts without a browser must not launch one first: {command}"
+            );
+        }
+        assert!(should_send_local_launch_config(
+            &flags,
+            &json!({"action":"snapshot"}),
+        ));
+        assert!(should_send_local_launch_config(
+            &flags,
+            &json!({"action":"launch"}),
+        ));
     }
 
     #[test]
