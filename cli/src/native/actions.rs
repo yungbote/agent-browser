@@ -2732,7 +2732,7 @@ fn provider_plugin_launch_options_from_command(cmd: &Value) -> Value {
     Value::Object(options)
 }
 
-fn skip_launch_action(cmd: &Value, action: &str) -> bool {
+pub(crate) fn skip_launch_action(cmd: &Value, action: &str) -> bool {
     // A named target addresses an existing browser/tab. An untargeted
     // program uses the same managed startup as any ordinary first action.
     if action == "run_playwright" {
