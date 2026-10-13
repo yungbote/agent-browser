@@ -50,6 +50,18 @@ pub(crate) struct DaemonBrowser {
 }
 
 impl DaemonBrowser {
+    pub(crate) async fn program_transport(
+        &self,
+        channel: ChannelId,
+        owner: super::frame::Owner,
+        program: crate::native::playwright::remote::ProgramId,
+        ledger: &super::ledger::Ledger,
+    ) -> Result<Value, String> {
+        self.programs
+            .transport(channel, owner, program, ledger)
+            .await
+    }
+
     pub(crate) fn new(state: Arc<Mutex<DaemonState>>) -> Self {
         Self {
             custody: crate::native::site_sessions::custody::Custody::new(),

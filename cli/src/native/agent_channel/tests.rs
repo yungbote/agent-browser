@@ -18,6 +18,27 @@ const CHANNEL_B: &str = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c22";
 const CHANNEL_C: &str = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c33";
 const ACTION: &str = "8c1f0e2a-3b4c-4d5e-8f60-718293a4b5c6";
 
+#[test]
+fn program_transport_admission_has_only_exact_native_owner_coordinates() {
+    let valid = json!({"action":PROGRAM_ACTION,"protocol":1,"channel":CHANNEL_A,
+        "actionId":ACTION,"ownerGeneration":"9223372036854775807",
+        "programId":"01234567-89ab-4cde-8fab-0123456789ab"});
+    assert!(ProgramTransportWire::read(valid.clone()).is_ok());
+    for (field, invalid) in [
+        ("protocol", json!(2)),
+        ("action", json!("launch")),
+        ("channel", json!("00000000-0000-0000-0000-000000000000")),
+        ("ownerGeneration", json!("01")),
+        ("ownerGeneration", json!("9223372036854775808")),
+        ("programId", json!("not-a-program")),
+        ("endpoint", json!("ws://127.0.0.1:19/arbitrary")),
+    ] {
+        let mut request = valid.clone();
+        request[field] = invalid;
+        assert!(ProgramTransportWire::read(request).is_err(), "{field}");
+    }
+}
+
 /// A browser whose steps do what the test says: `agent_browser_get_url`
 /// fails, `agent_browser_wait_ms` waits for the test's go-ahead, and
 /// `agent_browser_get_html` answers with as many bytes as its selector says.
@@ -691,7 +712,10 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
     assert_eq!(data["catalog"], crate::mcp::host_bound::catalog_identity());
     assert!(data["catalog"].get("tools").is_none());
     assert_eq!(data["driverArtifactDigest"], DIGEST);
-    assert_eq!(data["features"], json!(["motion"]));
+    assert_eq!(
+        data["features"],
+        json!(["motion", "browser-profile-v1", "browser-program-relay-v1"])
+    );
     assert_eq!(data["excludedOps"], json!(["agent_browser_run_playwright"]));
     assert_eq!(
         data["limits"],

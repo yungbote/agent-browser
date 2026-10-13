@@ -492,6 +492,14 @@ async fn handle_connection<S>(
                     return;
                 }
 
+                if action == agent_channel::PROGRAM_ACTION {
+                    let response = agents.program_transport(&cmd).await;
+                    let mut encoded = serde_json::to_vec(&response).unwrap_or_default();
+                    encoded.push(b'\n');
+                    let _ = writer.write_all(&encoded).await;
+                    return;
+                }
+
                 // A person's window input never waits for command custody.
                 if let Some(response) =
                     serve_window_input(&browser_control, &cmd, received_at).await

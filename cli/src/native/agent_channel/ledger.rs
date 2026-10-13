@@ -306,6 +306,21 @@ impl Ledger {
         })
     }
 
+    /// An existing transport attachment proves the exact Action owner, not
+    /// merely that some newer owner can still use the same channel.
+    pub(crate) fn owns(&self, channel: ChannelId, owner: Owner) -> bool {
+        self.read(|state| {
+            state.channels.get(&channel).is_some_and(|record| {
+                !record.stopped
+                    && record.actions.get(&owner.action) == Some(&owner.generation)
+                    && state
+                        .fences
+                        .get(&owner.action)
+                        .is_some_and(|fence| fence.generation == owner.generation)
+            })
+        })
+    }
+
     /// Records what a frame did: `{success, steps, browser}`.
     pub(crate) fn settle(&self, channel: ChannelId, id: FrameId, result: Value) {
         self.update(|state| state.set_result(channel, id, result))

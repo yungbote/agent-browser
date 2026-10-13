@@ -72,6 +72,12 @@ pub(crate) struct Owner {
     pub(crate) generation: u64,
 }
 
+impl Owner {
+    pub(crate) fn parse(action: String, generation: String) -> Result<Self, String> {
+        owner(Some(action), Some(generation))?.ok_or("An Action owner is required.".into())
+    }
+}
+
 pub(crate) enum Frame {
     Hello(Hello),
     Sequence(Sequence),

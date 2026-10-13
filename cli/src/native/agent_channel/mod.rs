@@ -48,10 +48,11 @@ use crate::native::stream::IdleActivity;
 
 /// The daemon action the toolbox's agent route names on every line.
 pub(crate) const ACTION: &str = "ambit_browser_agent";
+pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 
 /// What this daemon adds to the operations it runs: the motion layer's
 /// glide, key cadence, per-sample interruption and end-of-travel hit test.
-pub(crate) const FEATURES: &[&str] = &["motion"];
+pub(crate) const FEATURES: &[&str] = &["motion", "browser-profile-v1", "browser-program-relay-v1"];
 
 /// Frames written and unanswered that the toolbox allows.
 const MAX_IN_FLIGHT: usize = 4;
@@ -223,6 +224,26 @@ pub(crate) struct AgentChannels {
 }
 
 impl AgentChannels {
+    /// Read-only admission for the toolbox's separate Program socket. The
+    /// native lease and channel ledger remain the sole authority owners.
+    pub(crate) async fn program_transport(&self, line: &Value) -> Value {
+        let parsed = ProgramTransportWire::read(line.clone());
+        let result = match parsed {
+            Ok((channel, owner, program)) => {
+                self.browser
+                    .program_transport(channel, owner, program, &self.endpoint.ledger)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(data) => json!({"success":true,"data":data,"error":null}),
+            Err(_) => {
+                json!({"success":false,"data":null,"error":"This Program transport is unavailable for the current Action channel.","code":"browser_program_refused"})
+            }
+        }
+    }
+
     /// The channels of the daemon for `session`, whose command custody is
     /// `state`.
     pub(crate) fn new(
@@ -251,6 +272,41 @@ impl AgentChannels {
         self.endpoint
             .serve(&self.browser, idle, first, reader, writer, pending, partial)
             .await
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProgramTransportWire {
+    action: String,
+    protocol: u32,
+    channel: String,
+    program_id: String,
+    action_id: String,
+    owner_generation: String,
+}
+
+impl ProgramTransportWire {
+    fn read(
+        value: Value,
+    ) -> Result<
+        (
+            ChannelId,
+            Owner,
+            crate::native::playwright::remote::ProgramId,
+        ),
+        String,
+    > {
+        let wire: Self =
+            serde_json::from_value(value).map_err(|_| "Invalid Program transport request.")?;
+        if wire.action != PROGRAM_ACTION || wire.protocol != 1 {
+            return Err("Unsupported Program transport protocol.".into());
+        }
+        Ok((
+            ChannelId::parse(&wire.channel).ok_or("Invalid originating channel.")?,
+            Owner::parse(wire.action_id, wire.owner_generation)?,
+            crate::native::playwright::remote::ProgramId::parse(&wire.program_id)?,
+        ))
     }
 }
 
