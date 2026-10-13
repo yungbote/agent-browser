@@ -18,7 +18,7 @@ use crate::native::browser_control::InterruptReason;
 pub(crate) struct ProgramId(uuid::Uuid);
 
 impl ProgramId {
-    pub(super) fn parse(value: &str) -> Result<Self, String> {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
         let id = uuid::Uuid::parse_str(value)
             .map_err(|_| "programId must be a canonical lower-case UUID.")?;
         if id.is_nil() || id.hyphenated().to_string() != value {
@@ -47,6 +47,61 @@ mod tests {
     }
     fn channel() -> ChannelId {
         ChannelId::parse(&uuid::Uuid::new_v4().to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn transport_requires_the_exact_live_originating_owner_and_lease() {
+        let programs = Programs::default();
+        let ledger = crate::native::agent_channel::ledger::Ledger::default();
+        let origin = channel();
+        let selected = program();
+        assert!(ledger.open(origin));
+        ledger.register(origin, owner(1)).unwrap();
+        let (stop, _) = watch::channel(None);
+        let (status, _) = watch::channel(json!({"state":"active"}));
+        let lease = Arc::new(Lease {
+            program: selected,
+            channel: origin,
+            owner: owner(1),
+            timeout_ms: 1000,
+            selected: None,
+            deadline: Instant::now() + Duration::from_secs(1),
+            opened: json!({"endpoint":"ws://127.0.0.1:19/012345678901234567890123456789ab"}),
+            stop,
+            status,
+            files: super::super::files::StagedFiles::default(),
+        });
+        programs.leases.lock().await.push_back(lease.clone());
+        let admitted = programs
+            .transport(origin, owner(1), selected, &ledger)
+            .await
+            .unwrap();
+        assert_eq!(admitted["protocol"], 1);
+        assert!(programs
+            .transport(channel(), owner(1), selected, &ledger)
+            .await
+            .is_err());
+        assert!(programs
+            .transport(origin, owner(2), selected, &ledger)
+            .await
+            .is_err());
+        assert!(programs
+            .transport(origin, owner(1), program(), &ledger)
+            .await
+            .is_err());
+        // Reusing the same channel for a newer owner still fences the exact
+        // old attachment, even though the channel itself may continue.
+        ledger.register(origin, owner(2)).unwrap();
+        assert!(ledger.may_continue(origin));
+        assert!(programs
+            .transport(origin, owner(1), selected, &ledger)
+            .await
+            .is_err());
+        lease.stop(StopReason::Cancel);
+        assert!(programs
+            .transport(origin, owner(1), selected, &ledger)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -907,6 +962,32 @@ pub(crate) struct Programs {
 }
 
 impl Programs {
+    /// The toolbox attaches only to an already admitted live lease. No
+    /// daemon command mutex is held while the resulting CDP socket is used.
+    pub(crate) async fn transport(
+        &self,
+        channel: ChannelId,
+        owner: Owner,
+        program: ProgramId,
+        ledger: &crate::native::agent_channel::ledger::Ledger,
+    ) -> Result<Value, String> {
+        let leases = self.leases.lock().await;
+        let lease = leases
+            .iter()
+            .find(|lease| lease.program == program)
+            .ok_or("browser_program_refused: This Program lease is not retained.")?;
+        if lease.channel != channel
+            || lease.owner != owner
+            || !ledger.owns(channel, owner)
+            || lease.stop.borrow().is_some()
+            || lease.status.borrow()["state"] != "active"
+            || Instant::now() >= lease.deadline
+        {
+            return Err("browser_program_refused: This Program lease is no longer current for its originating Action channel.".into());
+        }
+        Ok(json!({"protocol":1,"endpoint":lease.opened["endpoint"]}))
+    }
+
     pub(crate) async fn fence(&self, owner: Owner) {
         let leases = self.leases.lock().await;
         let older: Vec<_> = leases
