@@ -2521,24 +2521,52 @@ fn named_key_info(key: &str) -> (String, String, i32) {
 mod tests {
     use super::*;
 
-    /// `inserttext` in the owned window: up to 64 characters are typed key
-    /// by key, longer text is one visible paste.
+    /// A value in the owned window (a fill, `inserttext`): up to eight
+    /// characters are typed key by key, a longer value is one visible paste.
+    /// Characters count, not bytes.
     #[test]
-    fn inserted_text_is_typed_up_to_the_paste_threshold() {
-        let short = native_inserted_events("hi");
+    fn a_value_is_typed_up_to_eight_characters_and_pasted_beyond() {
+        let short = native_inserted_events("Jane Doe");
         assert!(short.iter().all(|event| event["eventType"] != "insertText"));
         assert_eq!(
             short
                 .iter()
                 .filter(|event| event["eventType"] == "keyDown")
                 .count(),
-            2
+            8
         );
-        let long = "x".repeat(65);
+        let paste = |text: &str| {
+            [serde_json::json!({"type":"input_keyboard","eventType":"insertText","text":text})]
+        };
+        assert_eq!(native_inserted_events("Ada Lovel"), paste("Ada Lovel"));
+        let accented = "é".repeat(8);
         assert_eq!(
-            native_inserted_events(&long),
-            [serde_json::json!({"type":"input_keyboard","eventType":"insertText","text":long})]
+            native_inserted_events(&accented),
+            native_text_events(&accented)
         );
+        let accented = "é".repeat(9);
+        assert_eq!(native_inserted_events(&accented), paste(&accented));
+    }
+
+    /// The address bar takes a URL as a person enters one, whatever its
+    /// length: Control+L, the whole URL as one visible paste, then Enter.
+    #[test]
+    fn an_address_is_one_paste_between_control_l_and_enter() {
+        use crate::native::browser_control::motion::strokes;
+        for url in [
+            "https://a.co/",
+            "https://httpbin.org/anything/bs1-driver-paste-measure",
+        ] {
+            let events = native_address_events(url);
+            let mut expected = native_key_chord_events("l", Some(2));
+            expected.extend(native_paste_events(url));
+            expected.extend(native_key_chord_events("Enter", None));
+            assert_eq!(events, expected, "{url}");
+            let strokes = strokes(&events);
+            assert_eq!(strokes.len(), 3, "{url}");
+            assert!(strokes.iter().all(|stroke| stroke.paced));
+            assert_eq!(strokes[1].characters, url.chars().count());
+        }
     }
 
     /// `keydown` and `keyup` name the physical key the helper knows, and a

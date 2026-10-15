@@ -9596,9 +9596,9 @@ async fn e2e_native_browser_navigation_uses_chrome_ui_and_keeps_page_guards() {
             typing += 1;
         }
     }
-    assert!(
-        typing > 0,
-        "the address bar received real acknowledged native typing"
+    assert_eq!(
+        typing, 1,
+        "the address bar received the URL as one acknowledged native paste"
     );
     let fragment = format!("{base}/landed/next#section");
     let opened =
@@ -9712,6 +9712,11 @@ async fn e2e_native_browser_navigation_uses_chrome_ui_and_keeps_page_guards() {
             .contains("ERR_CONNECTION_REFUSED"),
         "{failed}"
     );
+    // A prefix of an address entered before is not completed to it.
+    let prefix = format!("{base}/redirect");
+    let opened = control_test_command(&json!({"action":"navigate","url":prefix}), &mut state).await;
+    assert_success(&opened);
+    assert_eq!(opened["data"]["url"], prefix);
     assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
     navigation_trace.abort();
     server.abort();
@@ -17299,13 +17304,14 @@ async fn e2e_reused_launch_reconciles_theme_without_replacing_the_page() {
 }
 
 /// The motion lane's proof on a real Chrome, display helper and X server: a
-/// click, a 20-character fill, a drag and a scroll, then a person taking
-/// control during a travel, during typing and during a scroll. The numbers
-/// come from what the page received (its own trusted event times) and from
-/// the agent activity viewers receive (`ts`, stamped at the helper's
-/// acknowledgement). Prints `MOTION <json>` and writes it to
-/// `$AMBIT_MOTION_PROOF` when set. Timings are this machine's measurements;
-/// the assertions hold the contract, not a latency guarantee.
+/// click, an eight-character fill typed key by key, a 20-character fill
+/// pasted, a drag and a scroll, then a person taking control during a
+/// travel, during typing and during a scroll. The numbers come from what the
+/// page received (its own trusted event times) and from the agent activity
+/// viewers receive (`ts`, stamped at the helper's acknowledgement). Prints
+/// `MOTION <json>` and writes it to `$AMBIT_MOTION_PROOF` when set. Timings
+/// are this machine's measurements; the assertions hold the contract, not a
+/// latency guarantee.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn e2e_native_motion_proof() {
@@ -17445,9 +17451,9 @@ async fn e2e_native_motion_proof() {
         "sample_interval_ms": stats(&gaps(&moves)),
     });
 
-    // One 20-character fill.
-    let text = "The quick brown fox!";
-    assert_eq!(text.chars().count(), 20);
+    // One eight-character fill, key by key.
+    let text = "Jane Doe";
+    assert_eq!(text.chars().count(), 8);
     let started = Instant::now();
     let filled = control_test_command(
         &json!({"action":"fill","selector":"#field","value":text}),
@@ -17472,7 +17478,7 @@ async fn e2e_native_motion_proof() {
         })
         .map(|event| event["t"].as_f64().unwrap())
         .collect();
-    assert_eq!(keys.len(), 20, "one trusted keydown per character");
+    assert_eq!(keys.len(), 8, "one trusted keydown per character");
     let key_gaps = gaps(&keys);
     let key_stats = stats(&key_gaps);
     let p50 = key_stats["p50"].as_f64().unwrap();
@@ -17481,13 +17487,50 @@ async fn e2e_native_motion_proof() {
         .iter()
         .filter(|event| event["kind"] == "typing")
         .count();
-    assert_eq!(typed, 20, "one typing activity per acknowledged key");
+    assert_eq!(typed, 8, "one typing activity per acknowledged key");
     let fill = json!({
         "command_ms": fill_ms,
-        "characters": 20,
+        "characters": 8,
         "typing_activities": typed,
         "field_value": field["data"]["result"],
         "key_interval_ms": key_stats,
+    });
+
+    // One 20-character fill over it: a select-all chord, then one paste.
+    let text = "The quick brown fox!";
+    assert_eq!(text.chars().count(), 20);
+    let started = Instant::now();
+    let filled = control_test_command(
+        &json!({"action":"fill","selector":"#field","value":text}),
+        &mut state,
+    )
+    .await;
+    let paste_ms = ms(started);
+    assert_success(&filled);
+    assert!(filled["data"].get("valueMatches").is_none(), "{filled}");
+    let paste_keys: Vec<String> = page_log(&mut state)
+        .await
+        .iter()
+        .filter(|event| event["type"] == "keydown" && event["trusted"] == true)
+        .map(|event| event["key"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(paste_keys, ["Control", "a", "Control", "v"], "pasted");
+    let field = control_test_command(
+        &json!({"action":"evaluate","script":"field.value"}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(field["data"]["result"], text);
+    let pasted = agent(&mut activity)
+        .iter()
+        .filter(|event| event["kind"] == "typing")
+        .count();
+    assert_eq!(pasted, 1, "one typing activity for the paste");
+    let paste = json!({
+        "command_ms": paste_ms,
+        "characters": 20,
+        "page_keydowns": paste_keys,
+        "typing_activities": pasted,
     });
 
     // One drag: the button is held along the whole travel.
@@ -17733,12 +17776,13 @@ async fn e2e_native_motion_proof() {
         )
     };
 
-    // A person takes control during typing.
+    // A person takes control during typing: `type` sends keys whatever
+    // the text's length.
     let typing = {
         let long = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567";
-        let fill = json!({"action":"fill","selector":"#field","value":long});
+        let keys = json!({"action":"type","selector":"#field","text":long,"clear":true});
         let mut watch = client.subscribe();
-        let command = control_test_command(&fill, &mut state);
+        let command = control_test_command(&keys, &mut state);
         // A person takes control once typing is under way: the field may
         // first be brought into view and clicked.
         let takeover = async {
@@ -17974,6 +18018,7 @@ async fn e2e_native_motion_proof() {
         "scrollintoview": into_view,
         "click": click,
         "fill": fill,
+        "paste": paste,
         "drag": drag,
         "scroll": scroll,
         "nested_scroll": nested,
