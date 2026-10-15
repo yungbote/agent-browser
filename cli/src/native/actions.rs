@@ -6151,13 +6151,7 @@ async fn navigate_active_page(
     wait_until: WaitUntil,
 ) -> Result<Value, String> {
     if state.browser_control.lock().await.has_native_display() {
-        let mut events = interaction::native_key_chord_events("l", Some(2));
-        events.extend(interaction::native_inserted_events(url));
-        // Chrome may select an inline history completion after the typed
-        // address. Delete removes that suffix; at the text's end with no
-        // completion it does nothing. Enter must submit the requested URL.
-        events.extend(interaction::native_key_chord_events("Delete", None));
-        events.extend(interaction::native_key_chord_events("Enter", None));
+        let events = interaction::native_address_events(url);
         return Box::pin(navigate_native_active_page(state, url, wait_until, &events)).await;
     }
     clear_active_page_context(state).await;
