@@ -29,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 pub(crate) mod ceiling;
 pub(crate) mod dispatch;
+pub(crate) mod field_state;
 pub(crate) mod frame;
 pub(crate) mod landed;
 pub(crate) mod ledger;

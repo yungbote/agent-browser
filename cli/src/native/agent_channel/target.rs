@@ -27,25 +27,43 @@ pub(crate) const WORLD: &str = "agent-browser-channel";
 /// Page sessions remembered as recording secret fields.
 const RECORDED_SESSIONS: usize = 4096;
 
-/// Records, from each document's start, the inputs that were password
-/// fields at any moment: a field a page turns into plain text stays secret.
+/// Records sensitive inputs from each document's start. Old attribute
+/// values and pending records matter: a page can change password to text
+/// and ask for a read before the observer's callback has run.
 const RECORDER: &str = r#"(() => {
     if (globalThis.__ambitSecrets) return true;
     const seen = globalThis.__ambitSecrets = new WeakSet();
+    const attr = (el, name) => Element.prototype.getAttribute.call(el, name) || '';
+    const type = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type').get;
+    const sensitive = (name, value) => name === 'type' ? value.toLowerCase() === 'password'
+        : value.toLowerCase().trim().split(/\s+/).some((t) =>
+            t === 'one-time-code' || t === 'current-password' || t === 'new-password' || t.startsWith('cc-'));
     const note = (el) => {
-        if (el && el.localName === 'input' && String(el.type || '').toLowerCase() === 'password') seen.add(el);
+        if (el && el.nodeType === 1
+            && ((el.localName === 'input' && sensitive('type', type.call(el)))
+                || sensitive('autocomplete', attr(el, 'autocomplete')))) seen.add(el);
     };
-    const scan = (root) => { if (root.querySelectorAll) root.querySelectorAll('input').forEach(note); };
-    const watch = () => {
-        new MutationObserver((records) => {
-            for (const record of records) {
-                if (record.type === 'attributes') note(record.target);
-                else for (const node of record.addedNodes) if (node.nodeType === 1) { note(node); scan(node); }
+    const scan = (root) => { if (root.querySelectorAll) root.querySelectorAll('input,[autocomplete]').forEach(note); };
+    const consume = (records) => {
+        for (const record of records) {
+            if (record.type === 'attributes') {
+                if ((record.attributeName !== 'type' || record.target.localName === 'input')
+                    && sensitive(record.attributeName, record.oldValue || '')) seen.add(record.target);
+                note(record.target);
             }
-        }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'] });
-        scan(document);
+            else for (const node of record.addedNodes) if (node.nodeType === 1) { note(node); scan(node); }
+        }
     };
-    watch();
+    const observer = new MutationObserver(consume);
+    observer.observe(document, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['type', 'autocomplete'], attributeOldValue: true });
+    globalThis.__ambitSecret = (el, mark = false) => {
+        consume(observer.takeRecords());
+        note(el);
+        if (mark) seen.add(el);
+        return seen.has(el);
+    };
+    scan(document);
     return true;
 })()"#;
 
@@ -60,10 +78,10 @@ pub(crate) const FACTS: &str = r#"((el) => {
         const inputType = tag === 'input' ? String(node.type || 'text').toLowerCase() : null;
         const complete = (attr('autocomplete') || '').trim().toLowerCase().slice(0, 64);
         const tokens = complete ? complete.split(/\s+/) : [];
-        const recorded = globalThis.__ambitSecrets;
+        const recorded = globalThis.__ambitSecret;
         const secret = inputType === 'password'
             || tokens.some((t) => t === 'one-time-code' || t === 'current-password' || t === 'new-password' || t.startsWith('cc-'))
-            || !!(recorded && recorded.has(node));
+            || !!(recorded && recorded(node));
         const listed = tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea';
         const form = listed ? node.form : (node.closest ? node.closest('form') : null);
         const link = (tag === 'a' || tag === 'area') && node.hasAttribute('href');
