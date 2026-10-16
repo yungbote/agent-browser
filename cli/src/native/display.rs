@@ -131,7 +131,28 @@ pub(crate) struct WindowInfo {
     pub window_type: String,
 }
 
+impl WindowInfo {
+    fn contains(&self, (x, y): (f64, f64)) -> bool {
+        let (left, top) = (f64::from(self.x), f64::from(self.y));
+        x >= left
+            && y >= top
+            && x < left + f64::from(self.width)
+            && y < top + f64::from(self.height)
+    }
+}
+
 impl DisplayInfo {
+    /// The browser's own popup at display point `point`: a mapped
+    /// override-redirect window (the values Chrome lists under a field being
+    /// edited, a menu, a select's list, a picker, a tooltip). It lies above
+    /// the page and takes a press there instead of the page, whose own hit
+    /// test cannot see it.
+    pub(crate) fn popup_at(&self, point: (f64, f64)) -> Option<&WindowInfo> {
+        self.windows
+            .iter()
+            .find(|window| window.mapped && window.override_redirect && window.contains(point))
+    }
+
     pub(crate) fn active_window(&self) -> Option<&WindowInfo> {
         let mut candidates = self.windows.iter().filter(|window| {
             window.pid.is_some_and(|pid| pid > 0)

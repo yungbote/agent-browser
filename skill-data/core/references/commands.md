@@ -78,7 +78,7 @@ agent-browser drag @e1 @e2        # Drag and drop
 agent-browser upload @e1 file.pdf # Upload files
 ```
 
-Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action.
+Clicks fail before dispatch when another element covers the target's click point. The error names the covering element, for example `covered by <div#consent-banner>`. Dismiss or interact with that element, run a fresh snapshot, then retry the original action. In the owned window, a list, menu or tooltip of the browser's own over the click point (the values Chrome suggests under a field just filled, over the field below it) is closed with Escape before the press; one that stays open fails the click the same way, with nothing pressed.
 
 ## Get Information
 

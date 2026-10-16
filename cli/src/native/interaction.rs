@@ -317,6 +317,12 @@ pub struct FieldState {
 const FIELD_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 const FIELD_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// A field read after native input reached it that the page did not answer:
+/// what the input did there is unknown.
+fn unread(why: impl std::fmt::Display) -> String {
+    format!("browser_control_outcome_unknown: The field could not be read after the input reached it ({why}). Inspect the page before continuing; do not replay the input.")
+}
+
 /// Reads the field until `settled` holds for its state or `FIELD_SETTLE`
 /// passes, and returns the last state read.
 async fn field_state(
@@ -337,10 +343,11 @@ async fn field_state(
                 })),
                 Some(session_id),
             )
-            .await?;
+            .await
+            .map_err(unread)?;
         let value = &read["result"]["value"];
         if read.get("exceptionDetails").is_some() || !value.is_object() {
-            return Err("The field could not be read.".into());
+            return Err(unread("the page answered no field state"));
         }
         let state = FieldState {
             focused: value["focused"] == true,
@@ -404,7 +411,7 @@ async fn click_field(
             .await?;
         if read["result"]["value"] != true {
             return Err(
-                "Choose a text field; no control was clicked and nothing was typed.".into(),
+                "browser_operation_rejected: Choose a text field; no control was clicked and nothing was typed.".into(),
             );
         }
     }
@@ -435,7 +442,10 @@ async fn click_field(
     })
     .await?;
     if !state.focused {
-        return Err(format!("'{selector_or_ref}' did not take keyboard focus when it was clicked, so nothing was typed. Choose the editable field itself.").into());
+        return Err(CommandError::with_data(
+            format!("browser_operation_interrupted: '{selector_or_ref}' was clicked but did not take keyboard focus, so nothing was typed: it may be disabled, or the page moved focus elsewhere. Inspect the page before continuing."),
+            json!({"executionStopped":true,"effectsMayHaveOccurred":true,"charactersTyped":0}),
+        ));
     }
     Ok(Clicked::Field(ClickedField {
         object_id,

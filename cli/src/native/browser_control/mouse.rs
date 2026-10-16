@@ -14,7 +14,9 @@
 //! per page session while its page generation, window and page geometry
 //! stand. It is proven when a gesture starts and again before a press, and a
 //! hit test at the end of travel refuses a press the aimed element no longer
-//! receives. Only the display helper sends buttons.
+//! receives. The browser's own popup over the press point (a list of values
+//! Chrome shows under a field, a menu) is closed with Escape before the press
+//! (`uncover`). Only the display helper sends buttons.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -27,7 +29,7 @@ use crate::native::actions::CommandError;
 use crate::native::activity::{InputSource, NativePointer};
 use crate::native::cdp::client::CdpClient;
 use crate::native::cdp::types::CdpEvent;
-use crate::native::display::{AtomicInput, DisplayClient, Surface};
+use crate::native::display::{AtomicInput, DisplayClient, DisplayInfo, Surface};
 
 const GEOMETRY: &str = "({scale:devicePixelRatio*(visualViewport?.scale??1),width:innerWidth,height:innerHeight,offsetX:visualViewport?.offsetLeft??0,offsetY:visualViewport?.offsetTop??0})";
 
@@ -59,6 +61,14 @@ const PROBE_WAIT: Duration = Duration::from_millis(100);
 /// The smaller side, in CSS pixels, of a travel's target when nothing under
 /// it is aimed at: a wheel turned somewhere else, or a held drag.
 const UNAIMED_WIDTH_CSS: f64 = 40.0;
+
+/// How long the browser's own popup over a press point has to close once
+/// Escape went: Chrome hides a list as it takes the key, and the display
+/// reports it gone a frame or two later.
+const POPUP_CLOSE: Duration = Duration::from_millis(250);
+
+/// The refusal of a press under the browser's own popup that did not close.
+const POPUP_STAYS: &str = "browser_observation_stale: A popup of the browser's own (a list, a menu or a tooltip) covers the target at the press point and stayed open after Escape, so no button was pressed. Observe the page before choosing the next action.";
 
 /// Chooses the visible point of this page's own document nearest the
 /// viewport's centre. A point over an iframe, object or embed delivers its
@@ -664,12 +674,14 @@ impl NativeMouse {
         Err(failure)
     }
 
+    /// Proves `mapping` still holds: its page, window and geometry stand.
+    /// Answers the display as it read it.
     async fn current(
         &self,
         mapping: &Mapping,
         client: &CdpClient,
         display: &DisplayClient,
-    ) -> Result<(), String> {
+    ) -> Result<DisplayInfo, String> {
         let session = mapping.session.as_str();
         if !display.ready()
             || mapping.surface != display.surface().generation
@@ -706,7 +718,7 @@ impl NativeMouse {
                 return Err("The pointer frame changed during this mouse gesture.".into());
             }
         }
-        Ok(())
+        Ok(info)
     }
 
     /// The mapping of `session`, proven current: the kept one while its page,
@@ -723,7 +735,7 @@ impl NativeMouse {
         }
         if let Some(mapping) = self.mappings.get(session).cloned() {
             match self.current(&mapping, client, display).await {
-                Ok(()) => return Ok(mapping),
+                Ok(_) => return Ok(mapping),
                 Err(error) if self.buttons != 0 => return Err(error),
                 Err(_) => {
                     self.mappings.remove(session);
@@ -896,6 +908,62 @@ impl NativeMouse {
             message,
             json!({ "precondition": "hitTest", "observed": observed }),
         ))
+    }
+
+    /// A press goes to the page, never to the browser's own popup over it
+    /// (`DisplayInfo::popup_at` in `shown`, the display as the press was
+    /// proven): the values Chrome lists under a field just filled lie over
+    /// the field below it, and a press there would put one of them into the
+    /// field above. Such a popup is closed with Escape first, as a person
+    /// closes it before clicking past it; Chrome gives a list or a menu the
+    /// key before the page. One still there `POPUP_CLOSE` later refuses the
+    /// press, as a page layer over the target does.
+    async fn uncover(
+        &mut self,
+        shown: &DisplayInfo,
+        point: (f64, f64),
+        display: &DisplayClient,
+    ) -> Result<(), CommandError> {
+        if shown.popup_at(point).is_none() {
+            return Ok(());
+        }
+        let escape = self.with_held_modifiers(
+            &crate::native::interaction::native_key_chord_events("Escape", None),
+        );
+        let atomic = display.atomic_input().await;
+        self.same_layout(display)?;
+        self.send_keys(&escape, display).await?;
+        drop(atomic);
+        let closes_by = Instant::now() + POPUP_CLOSE;
+        loop {
+            let info = display.info().await.map_err(|error| error.to_string())?;
+            if info.popup_at(point).is_none() {
+                return Ok(());
+            }
+            if Instant::now() >= closes_by {
+                return Err(CommandError::with_data(
+                    POPUP_STAYS,
+                    json!({ "precondition": "hitTest", "observed": null }),
+                ));
+            }
+            tokio::time::sleep(motion::FRAME).await;
+        }
+    }
+
+    /// Keyboard events through the helper, keeping the keys they hold. Their
+    /// outcome is unknown until the helper acknowledges them.
+    async fn send_keys(&mut self, events: &[Value], display: &DisplayClient) -> Result<(), String> {
+        self.unknown = true;
+        if let Err(error) = display.input(events).await {
+            if error.operation_performed == Some(json!(false)) {
+                self.unknown = false;
+                return Err(error.to_string());
+            }
+            return Err(format!("browser_control_outcome_unknown: Native input may have executed ({error}). Do not replay the original action."));
+        }
+        self.keys_acknowledged(events);
+        self.unknown = false;
+        Ok(())
     }
 
     /// One pointer move to `point` (display pixels) with the buttons this
@@ -1143,8 +1211,9 @@ impl NativeMouse {
 
     /// One mouse event and the travel that brings the pointer to it: proven
     /// before it starts, stopped by a pending interruption, and for a press
-    /// proven again and hit tested at the end of travel. A press is admitted
-    /// before anything moves and again as it is sent (`admit_press`).
+    /// proven again, hit tested and cleared of the browser's own popups at
+    /// the end of travel (`uncover`). A press is admitted before anything
+    /// moves and again as it is sent (`admit_press`).
     #[allow(clippy::too_many_arguments)]
     async fn gesture(
         &mut self,
@@ -1236,8 +1305,9 @@ impl NativeMouse {
             }
         }
         if presses {
-            self.current(&mapping, client, display).await?;
+            let shown = self.current(&mapping, client, display).await?;
             self.hit_test(&mapping, (x, y), client).await?;
+            self.uncover(&shown, to, display).await?;
             if let Some(reason) = interrupts.pending() {
                 return Err(stopped(reason, Acted::Nothing));
             }
