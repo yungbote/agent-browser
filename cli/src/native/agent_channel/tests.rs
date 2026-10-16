@@ -705,6 +705,89 @@ async fn semantic_registry_remains_scrubbed_when_a_new_owner_fences_the_running_
     assert_eq!(browser.ran(), ["agent_browser_wait_ms"]);
 }
 
+/// A credential the person wrote (C-BS1-1) is admitted on its fill step,
+/// and whatever echoes it never carries it out of the daemon: the reply,
+/// the landed block, the ledger's answer with the step's arguments, the
+/// retained result, every file under the Action's directory, and the
+/// answer a recovering channel reads. The hello says the daemon reads it.
+#[tokio::test]
+async fn a_credential_is_admitted_on_its_fill_and_never_leaves_the_daemon() {
+    use crate::native::site_sessions::redaction::MARKER;
+    // nosecret: a synthetic credential.
+    let credential = "correct horse b@ttery staple";
+    let browser = Arc::new(Scripted {
+        landed: Some(semantic_landing(json!([format!("Signed in {credential}")]))),
+        result_text: Some(format!("{} {credential}", "h".repeat(70_000))),
+        ..Scripted::default()
+    });
+    let endpoint = endpoint();
+    let (_d, path) = directory();
+    let (mut host, admitted) = Host::hello(&endpoint, &browser, json!({})).await;
+    assert!(
+        admitted["data"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("credential")),
+        "{admitted}"
+    );
+    let mut fill = step(
+        "agent_browser_fill",
+        json!({ "selector": "@e3", "text": credential }),
+    );
+    fill["preconditions"] = json!({ "pageGeneration": "G", "backendNodeId": 42,
+        "effects": "fill", "credential": { "origin": "https://shop.example" } });
+    host.send(sequence(2, "41", json!([fill]), &path)).await;
+    let reply = host.reply().await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(browser.ran(), ["agent_browser_fill"]);
+    assert_eq!(leaks(&reply, credential), Vec::<String>::new());
+    assert_eq!(
+        reply["steps"][0]["landed"]["changedText"]["texts"],
+        json!([format!("Signed in {MARKER}")])
+    );
+    host.send(op_status(3, "41", Some((CHANNEL_A, 2)), 0)).await;
+    let status = host.reply().await;
+    assert_eq!(leaks(&status, credential), Vec::<String>::new());
+    let kept = &status["data"]["result"]["steps"][0];
+    assert_eq!(kept["arguments"]["text"], MARKER, "{status}");
+    assert_eq!(kept["arguments"]["selector"], "@e3");
+    let mut files = vec![path.clone()];
+    let mut read = 0;
+    while let Some(next) = files.pop() {
+        if next.is_dir() {
+            files.extend(
+                std::fs::read_dir(&next)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            let bytes = std::fs::read(&next).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(credential),
+                "{}",
+                next.display()
+            );
+            read += 1;
+        }
+    }
+    assert!(read > 0, "the retained result was written");
+    drop(host.writer);
+    drop(host.lines);
+    tokio::time::timeout(Duration::from_secs(10), host.served)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reopened = Host::open(&endpoint, &browser, hello(CHANNEL_B, json!({}))).await;
+    assert_eq!(reopened.reply().await["success"], true);
+    reopened
+        .send(op_status(2, "41", Some((CHANNEL_A, 2)), 0))
+        .await;
+    assert_eq!(
+        leaks(&reopened.reply().await, credential),
+        Vec::<String>::new()
+    );
+}
+
 fn wait() -> Value {
     step("agent_browser_wait_ms", json!({ "ms": 1 }))
 }

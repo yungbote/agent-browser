@@ -310,6 +310,89 @@ mod tests {
         assert!(press(json!({})).is_err());
     }
 
+    /// A credential the person wrote (C-BS1-1) rides only a fill or type
+    /// step, names its origin exactly as a page serializes its own, and
+    /// holds only what keys type: printable ASCII and spaces. Anything else
+    /// refuses the frame before a step runs.
+    #[test]
+    fn a_credential_rides_only_a_fill_or_type_step_of_one_exact_origin_typed_by_keys() {
+        let with = |op: &str, arguments: Value, origin: &str| {
+            prepare(
+                &flags(),
+                &[step(
+                    op,
+                    arguments,
+                    json!({ "pageGeneration": "G", "backendNodeId": 530, "effects": "fill",
+                        "credential": { "origin": origin } }),
+                )],
+            )
+        };
+        let fill = |text: &str, origin: &str| {
+            with(
+                "agent_browser_fill",
+                json!({ "selector": "@e3", "text": text }),
+                origin,
+            )
+        };
+        assert!(fill("correct horse b@ttery!", "https://shop.example").is_ok());
+        assert!(fill("pw", "http://127.0.0.1:8443").is_ok());
+        assert!(fill("pw", "http://[::1]:8080").is_ok());
+        assert!(with(
+            "agent_browser_type",
+            json!({ "selector": "@e3", "text": "hunter2" }),
+            "https://shop.example"
+        )
+        .is_ok());
+        // Never on a paste, a raw key, a press or a choice.
+        for (op, arguments) in [
+            (
+                "agent_browser_keyboard_insert_text",
+                json!({ "text": "hunter2" }),
+            ),
+            ("agent_browser_keyboard_type", json!({ "text": "hunter2" })),
+            ("agent_browser_press", json!({ "key": "a" })),
+            ("agent_browser_click", json!({ "selector": "@e3" })),
+            (
+                "agent_browser_select",
+                json!({ "selector": "@e3", "values": ["a"] }),
+            ),
+        ] {
+            assert!(with(op, arguments, "https://shop.example").is_err(), "{op}");
+        }
+        // The origin as the page serializes it: scheme, host and a port
+        // other than the scheme's, and nothing else.
+        for origin in [
+            "https://shop.example/",
+            "https://Shop.example",
+            "https://shop.example:443",
+            "shop.example",
+            "https://user@shop.example",
+            "https://shop.example/login",
+            "file:///etc/passwd",
+            "null",
+            "",
+        ] {
+            assert!(fill("hunter2", origin).is_err(), "{origin:?}");
+        }
+        // Keys type it: no control character (Enter would submit, Tab would
+        // move focus) and no character only a paste enters.
+        for text in [
+            "",
+            "line\nbreak",
+            "tab\tbed",
+            "return\r",
+            "pässwort",
+            "€uro",
+            "🔑key",
+        ] {
+            assert!(fill(text, "https://shop.example").is_err(), "{text:?}");
+        }
+        // A credential carries its origin and nothing else: never a value.
+        assert!(serde_json::from_value::<Preconditions>(json!({
+            "credential": { "origin": "https://shop.example", "value": "hunter2" } }))
+        .is_err());
+    }
+
     #[test]
     fn every_judged_step_of_the_profile_says_what_it_does_to_which_target() {
         let explicit = [

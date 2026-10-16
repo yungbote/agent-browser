@@ -113,6 +113,24 @@ fn page(path: &str) -> (&'static str, String) {
              <input id=upload type=file aria-label=Upload>\
              <script>setTimeout(()=>{{document.getElementById('toggled').type='text'}},50)</script></main>"
         ),
+        "/sign-in" => format!(
+            "<!doctype html><title>Sign in</title>{STYLE}<main style=\"padding:16px\">\
+             <form id=signin action=\"/submit\" method=post><input id=user name=user aria-label=User>\
+             <input id=pass type=password name=pass aria-label=Pass autocomplete=current-password>\
+             <input id=steer type=password name=steer aria-label=Steer autocomplete=new-password oninput=\"if(this.value.length===3)other.focus()\">\
+             <button id=enter>Sign in</button></form>\
+             <button id=reveal type=button onclick=\"echo.textContent='Typed '+pass.value\">Reveal</button><p id=echo></p>\
+             <iframe id=other name=other style=\"width:420px;height:80px\"></iframe></main>\
+             <script>window.__keys=[];window.__pastes=0;window.__framed=[];\
+             addEventListener('message',e=>__framed.push(e.data));\
+             addEventListener('keydown',e=>__keys.push(e.isTrusted?e.key:'untrusted'),true);\
+             addEventListener('paste',()=>__pastes++,true);\
+             other.src=new URLSearchParams(location.search).get('frame')</script>"
+        ),
+        "/other-sign-in" => format!(
+            "<!doctype html><title>Other</title>{STYLE}<input id=otherpass type=password aria-label=\"Other pass\" autocomplete=current-password>\
+             <script>addEventListener('focus',()=>otherpass.focus());otherpass.addEventListener('input',()=>parent.postMessage('typed','*'))</script>"
+        ),
         "/results" => format!("<!doctype html><title>Results</title>{STYLE}<main><h1>Results</h1></main>"),
         "/submit" => format!("<!doctype html><title>Submitted</title>{STYLE}<main><h1>Submitted</h1></main>"),
         "/slow" => format!("<!doctype html><title>Slow</title>{STYLE}<main><h1>Slow</h1></main>"),
@@ -155,13 +173,26 @@ fn page(path: &str) -> (&'static str, String) {
 struct Host {
     directory: TempDir,
     site: Site,
+    /// Whether its daemon writes the debug log beside its socket.
+    debug: bool,
 }
 
 impl Host {
     /// A host whose first step, over the file protocol, starts the daemon
     /// and opens the site's home page.
     fn new() -> Self {
-        let host = Self::empty();
+        Self::opened(false)
+    }
+
+    /// A host whose daemon writes its debug log, so a test can read every
+    /// file the daemon wrote.
+    fn debugged() -> Self {
+        Self::opened(true)
+    }
+
+    fn opened(debug: bool) -> Self {
+        let mut host = Self::empty();
+        host.debug = debug;
         host.write_config(CONFIG, Some(NAMESPACE));
         let opened = host.mcp("agent_browser_open", json!({ "url": host.site.url("/") }));
         assert_eq!(opened["isError"], false, "{opened}");
@@ -183,6 +214,7 @@ impl Host {
         let host = Self {
             directory: tempfile::tempdir().unwrap(),
             site: Site::start(),
+            debug: false,
         };
         fs::create_dir(host.path("captures")).unwrap();
         fs::create_dir(host.path("sockets")).unwrap();
@@ -234,6 +266,9 @@ impl Host {
         }
         if let Ok(helper) = std::env::var("AGENT_BROWSER_DISPLAY_HELPER") {
             command.env("AGENT_BROWSER_DISPLAY_HELPER", helper);
+        }
+        if self.debug {
+            command.env("AGENT_BROWSER_DEBUG", "1");
         }
         command
     }
@@ -840,6 +875,235 @@ fn e2e_agent_channel_refusals_by_hit_test_ceiling_and_secret_field() {
     assert_eq!(rejected["data"], json!({ "step": 1 }));
     assert_eq!(rejected["steps"], json!([]));
     evidence("e2e-refusals", &Value::Object(seen));
+}
+
+/// A credential the person wrote (C-BS1-1, D205): typed key by key into the
+/// secret field of exactly its origin, under `fill`; refused without it, for
+/// another origin, for a field in a frame of another origin, under `read`,
+/// on a paste and with a character only a paste enters. Whatever echoes it,
+/// it never leaves the daemon: no reply, ledger answer or file the daemon
+/// wrote (its debug log, retained results, captures) carries it.
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_a_credential_the_person_wrote_types_only_into_its_origin() {
+    // nosecret: a synthetic credential on a loopback fixture.
+    let credential = "correct horse b@ttery 42";
+    let host = Host::debugged();
+    let mut channel = host.channel();
+    let origin = host.site.origin.clone();
+    // The frame's origin differs from the page's by its port.
+    let framing = Site::start();
+    let other = framing.origin.clone();
+    channel.run(
+        &host,
+        json!([step(
+            "agent_browser_open",
+            json!({ "url": host.site.url(&format!("/sign-in?frame={}", framing.url("/other-sign-in"))) })
+        )]),
+    );
+    // The frame of the other origin loads after the page.
+    for _ in 0..50 {
+        let mut observe = sequence(&host, json!([]));
+        observe["observe"] = json!(true);
+        if channel.call(observe).0["observation"]["frames"]
+            .to_string()
+            .contains("/other-sign-in")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (generation, nodes) = channel.resolve(&host, &["#pass", "#reveal", "#steer"]);
+    let fill = |selector: &str, node: &Value, text: &str, effects: &str, by: Option<&str>| {
+        let mut step = judged(
+            "agent_browser_fill",
+            json!({ "selector": selector, "text": text }),
+            &generation,
+            node,
+            effects,
+        );
+        if let Some(by) = by {
+            step["preconditions"]["credential"] = json!({ "origin": by });
+        }
+        step
+    };
+    let pass =
+        |text: &str, effects: &str, by: Option<&str>| fill("#pass", &nodes[0], text, effects, by);
+    let mut replies = Vec::new();
+    let mut seen = serde_json::Map::new();
+    let mut refused = |channel: &mut Channel, name: &str, step: Value, code: &str| {
+        let (reply, _) = channel.call(sequence(&host, json!([step])));
+        assert_eq!(reply["success"], false, "{name}: {reply}");
+        let answered = if reply["steps"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty())
+        {
+            response(&reply, 0).clone()
+        } else {
+            reply.clone()
+        };
+        assert_eq!(answered["code"], code, "{name}: {reply}");
+        seen.insert(name.into(), answered);
+        replies.push(reply);
+    };
+
+    // Without a credential nothing types into a secret field, as before.
+    refused(
+        &mut channel,
+        "noCredential",
+        pass(credential, "commit", None),
+        "browser_effect_refused",
+    );
+    // A credential is typed only into a field of its own origin, under fill.
+    refused(
+        &mut channel,
+        "otherOrigin",
+        pass(credential, "fill", Some(&other)),
+        "browser_effect_refused",
+    );
+    refused(
+        &mut channel,
+        "underRead",
+        pass(credential, "read", Some(&origin)),
+        "browser_effect_refused",
+    );
+    // Never through the clipboard: not as a paste, not with a character only
+    // a paste enters; and the origin is the page's exact serialization.
+    let mut paste = judged(
+        "agent_browser_keyboard_insert_text",
+        json!({ "text": credential }),
+        &generation,
+        &nodes[0],
+        "fill",
+    );
+    paste["preconditions"]["credential"] = json!({ "origin": origin });
+    refused(&mut channel, "paste", paste, "browser_operation_rejected");
+    refused(
+        &mut channel,
+        "pastedCharacter",
+        pass("pässwort", "fill", Some(&origin)),
+        "browser_operation_rejected",
+    );
+    refused(
+        &mut channel,
+        "inexactOrigin",
+        pass(credential, "fill", Some(&format!("{origin}/"))),
+        "browser_operation_rejected",
+    );
+    let (untouched, _) = channel.call(sequence(
+        &host,
+        json!([step(
+            "agent_browser_eval",
+            json!({ "script": "pass.value.length" })
+        )]),
+    ));
+    assert_eq!(response(&untouched, 0)["data"]["result"], 0, "{untouched}");
+
+    // The credential of the page's origin, under fill: typed key by key.
+    let mut typed = sequence(&host, json!([pass(credential, "fill", Some(&origin))]));
+    typed["observe"] = json!(true);
+    typed["capture"] = json!(true);
+    let (typed, _) = channel.call(typed);
+    assert_eq!(typed["success"], true, "{typed}");
+    let typed_id = typed["id"].as_u64().unwrap();
+    let (checked, _) = channel.call(sequence(
+        &host,
+        json!([step("agent_browser_eval", json!({ "script": format!(
+            "JSON.stringify([pass.value === {}, __keys.filter(k => !['Shift','Control','Alt','Meta'].includes(k)).length, __keys.includes('Control'), __pastes])",
+            serde_json::to_string(credential).unwrap()) }))]),
+    ));
+    assert_eq!(
+        response(&checked, 0)["data"]["result"],
+        format!("[true,{},false,0]", credential.chars().count()),
+        "{checked}"
+    );
+
+    // A page that moves focus into a frame of another origin while the
+    // credential goes in stops it at that frame: the keys before went into
+    // the field of its origin, none reached the frame.
+    let (steered, _) = channel.call(sequence(
+        &host,
+        json!([fill("#steer", &nodes[2], credential, "fill", Some(&origin))]),
+    ));
+    let stopped = response(&steered, 0);
+    assert_eq!(
+        stopped["code"], "browser_operation_interrupted",
+        "{steered}"
+    );
+    assert_eq!(stopped["data"]["charactersTyped"], 3, "{steered}");
+    seen.insert("frameOfAnotherOrigin".into(), stopped.clone());
+    let (framed, _) = channel.call(sequence(
+        &host,
+        json!([step(
+            "agent_browser_eval",
+            json!({ "script":
+            "JSON.stringify([steer.value.length, __framed.length, document.activeElement.id])" })
+        )]),
+    ));
+    assert_eq!(
+        response(&framed, 0)["data"]["result"],
+        "[3,0,\"other\"]",
+        "{framed}"
+    );
+    assert_ne!(other, origin);
+
+    // The page echoes what was typed: every answer carries the marker.
+    let (echoed, _) = channel.call(sequence(
+        &host,
+        json!([
+            judged(
+                "agent_browser_click",
+                json!({ "selector": "#reveal" }),
+                &generation,
+                &nodes[1],
+                "commit"
+            ),
+            step("agent_browser_get_text", json!({ "selector": "#echo" }))
+        ]),
+    ));
+    assert_eq!(echoed["success"], true, "{echoed}");
+    assert!(
+        echoed.to_string().contains("[redacted credential]"),
+        "{echoed}"
+    );
+    let (status, _) = channel.call(json!({ "type": "op_status", "actionId": ACTION,
+        "ownerGeneration": "41", "waitMs": 0,
+        "of": { "channel": channel.channel, "id": typed_id } }));
+    assert_eq!(
+        status["data"]["result"]["steps"][0]["arguments"]["text"], "[redacted credential]",
+        "{status}"
+    );
+    for reply in replies
+        .iter()
+        .chain([&typed, &checked, &framed, &echoed, &status])
+    {
+        assert!(!reply.to_string().contains(credential), "{reply}");
+    }
+    // Every file under the host's directory: the daemon's debug log, the
+    // Action's retained results and captures, the sockets' state.
+    let mut files = vec![host.directory.path().to_path_buf()];
+    let (mut read, mut log) = (0, false);
+    while let Some(next) = files.pop() {
+        if next.is_dir() {
+            files.extend(
+                fs::read_dir(&next)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            );
+        } else if let Ok(bytes) = fs::read(&next) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(credential), "{}", next.display());
+            log |= next.extension().is_some_and(|extension| extension == "log");
+            read += 1;
+        }
+    }
+    assert!(
+        read > 0 && log,
+        "read {read} files, the debug log among them: {log}"
+    );
+    seen.insert("typed".into(), typed["steps"][0].clone());
+    evidence("e2e-credential", &Value::Object(seen));
 }
 
 #[test]
