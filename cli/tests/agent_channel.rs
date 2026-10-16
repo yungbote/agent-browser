@@ -1007,12 +1007,13 @@ fn e2e_agent_channel_take_control_during_a_step_and_during_the_landed_wait() {
     );
     let (generation, nodes) = channel.resolve(&host, &["#name"]);
 
-    // During a step: the typing stops at the next key.
+    // During a step: the typing stops at the next key. `type` sends keys
+    // whatever the text's length; a fill this long is one paste.
     let id = channel.id();
     let mut frame = sequence(
         &host,
         json!([judged(
-            "agent_browser_fill",
+            "agent_browser_type",
             json!({ "selector": "#name", "text": "abcdefghij".repeat(6) }),
             &generation,
             &nodes[0],
