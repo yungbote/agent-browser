@@ -1319,15 +1319,30 @@ async fn native_select_state(
     client: &CdpClient,
     session_id: &str,
     object_id: &str,
+    strict: bool,
 ) -> Result<NativeSelectState, String> {
     let read = client.send_command("Runtime.callFunctionOn", Some(json!({
         "objectId": object_id, "returnByValue": true,
-        "functionDeclaration": r#"function() {
+        "functionDeclaration": if strict { r#"function() {
+            const get=(p,k,n)=>Object.getOwnPropertyDescriptor(p,k).get.call(n);
+            if (get(Node.prototype,'ownerDocument',this)!==document || !get(Node.prototype,'isConnected',this)
+                || get(Element.prototype,'localName',this)!=='select') return {error:'Choose a select control on the current page.'};
+            if (typeof __ambitSecret!=='function' || __ambitSecret(this)) return {error:'The select field cannot be read safely.'};
+            const options=get(HTMLSelectElement.prototype,'options',this), read=[];
+            for(let i=0;i<options.length;i++) {const o=options.item(i);read.push({
+                value:get(HTMLOptionElement.prototype,'value',o),label:get(Node.prototype,'textContent',o).trim(),
+                disabled:get(HTMLOptionElement.prototype,'disabled',o)||Boolean(Element.prototype.closest.call(o,'optgroup:disabled')),
+                selected:get(HTMLOptionElement.prototype,'selected',o)});}
+            const root=Node.prototype.getRootNode.call(this);
+            return {multiple:get(HTMLSelectElement.prototype,'multiple',this),popup:get(HTMLSelectElement.prototype,'size',this)<=1,
+                disabled:Element.prototype.matches.call(this,':disabled')||Boolean(Element.prototype.closest.call(this,'[inert],[aria-disabled="true"]')),
+                focused:document.activeElement===this||root.activeElement===this,options:read};
+        }"# } else { r#"function() {
             if (!this.isConnected || this.tagName !== 'SELECT') return {error:'Choose a select control on the current page.'};
             return {multiple:this.multiple,popup:this.size<=1,disabled:this.matches(':disabled')||Boolean(this.closest('[inert],[aria-disabled="true"]')),
                 focused:document.activeElement===this||this.getRootNode().activeElement===this,
                 options:Array.from(this.options,o=>({value:o.value,label:o.textContent.trim(),disabled:o.disabled||Boolean(o.closest('optgroup:disabled')),selected:o.selected}))};
-        }"#,
+        }"# },
     })), Some(session_id)).await?;
     let value = &read["result"]["value"];
     if let Some(error) = value["error"].as_str() {
@@ -1427,20 +1442,32 @@ pub(crate) async fn native_select_option(
     selector_or_ref: &str,
     values: &[String],
     iframe_sessions: &HashMap<String, String>,
-) -> Result<ClickResult, CommandError> {
+    bound: Option<(&str, &str)>,
+) -> Result<NativeSelectResult, CommandError> {
     use super::browser_control::motion::KEY_INTERVAL;
-    let (object_id, element_session) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
-    let before = native_select_state(client, &element_session, &object_id).await?;
+    let (object_id, element_session) = if let Some((object, session)) = bound {
+        (object.to_string(), session.to_string())
+    } else {
+        resolve_element_object_id(
+            client,
+            session_id,
+            ref_map,
+            selector_or_ref,
+            iframe_sessions,
+        )
+        .await?
+    };
+    let before = native_select_state(client, &element_session, &object_id, bound.is_some()).await?;
     let desired = native_select_indices(&before.options, values, before.multiple)?;
+    let selected = |input| NativeSelectResult {
+        input,
+        intended_values: desired
+            .iter()
+            .map(|index| before.options[*index].value.clone())
+            .collect(),
+    };
     if selected_indices(&before) == desired {
-        return Ok(ClickResult::default());
+        return Ok(selected(ClickResult::default()));
     }
     if before.disabled || desired.iter().any(|index| before.options[*index].disabled) {
         return Err(
@@ -1466,10 +1493,10 @@ pub(crate) async fn native_select_option(
         )
         .await?
         else {
-            return Ok(ClickResult {
+            return Ok(selected(ClickResult {
                 dialog_opened: true,
                 pending_release: None,
-            });
+            }));
         };
         let click = dispatch_click(
             client,
@@ -1483,7 +1510,7 @@ pub(crate) async fn native_select_option(
         )
         .await?;
         if click.dialog_opened {
-            return Ok(click);
+            return Ok(selected(click));
         }
     } else {
         if before.multiple {
@@ -1499,7 +1526,7 @@ pub(crate) async fn native_select_option(
             )
             .await?;
             if focus.dialog_opened {
-                return Ok(focus);
+                return Ok(selected(focus));
             }
         } else {
             match click_field(
@@ -1513,11 +1540,12 @@ pub(crate) async fn native_select_option(
             )
             .await?
             {
-                Clicked::Dialog(click) => return Ok(click),
+                Clicked::Dialog(click) => return Ok(selected(click)),
                 Clicked::Field(_) => {}
             }
         }
-        let current = native_select_state(client, &element_session, &object_id).await?;
+        let current =
+            native_select_state(client, &element_session, &object_id, bound.is_some()).await?;
         if !same_select_options(&before, &current)
             || !current.focused
             || current.disabled
@@ -1541,7 +1569,8 @@ pub(crate) async fn native_select_option(
                 None,
             )
             .await?;
-            let current = native_select_state(client, &element_session, &object_id).await?;
+            let current =
+                native_select_state(client, &element_session, &object_id, bound.is_some()).await?;
             if !same_select_options(&before, &current) || !current.focused {
                 return Err("The select control changed while it was taking keyboard focus. Inspect the current page before choosing again.".into());
             }
@@ -1586,18 +1615,24 @@ pub(crate) async fn native_select_option(
     }
     let deadline = tokio::time::Instant::now() + FIELD_SETTLE;
     loop {
-        let final_state = native_select_state(client, &element_session, &object_id).await?;
+        let final_state =
+            native_select_state(client, &element_session, &object_id, bound.is_some()).await?;
         if !same_select_options(&before, &final_state) {
             return Err("The options changed during selection. Inspect the current page before choosing again.".into());
         }
         if selected_indices(&final_state) == desired {
-            return Ok(ClickResult::default());
+            return Ok(selected(ClickResult::default()));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err("The page did not accept the requested selection. Inspect its current values before retrying; no DOM repair was attempted.".into());
         }
         tokio::time::sleep(FIELD_POLL).await;
     }
+}
+
+pub(crate) struct NativeSelectResult {
+    pub(crate) input: ClickResult,
+    pub(crate) intended_values: Vec<String>,
 }
 
 pub async fn select_option(
@@ -1607,20 +1642,40 @@ pub async fn select_option(
     selector_or_ref: &str,
     values: &[String],
     iframe_sessions: &HashMap<String, String>,
-) -> Result<(), String> {
-    let (object_id, effective_session_id) = resolve_element_object_id(
-        client,
-        session_id,
-        ref_map,
-        selector_or_ref,
-        iframe_sessions,
-    )
-    .await?;
+    bound: Option<(&str, &str)>,
+) -> Result<Vec<String>, String> {
+    let (object_id, effective_session_id) = if let Some((object, session)) = bound {
+        (object.to_string(), session.to_string())
+    } else {
+        resolve_element_object_id(
+            client,
+            session_id,
+            ref_map,
+            selector_or_ref,
+            iframe_sessions,
+        )
+        .await?
+    };
 
     // Matching nothing must be an error, not a silent success: an agent that
     // selects a misspelled option otherwise sees "Done", and only discovers
     // the page state is wrong after more commands. List what was available.
-    let js = r#"function(vals) {
+    let js = if bound.is_some() {r#"function(vals) {
+            const get=(p,k,n)=>Object.getOwnPropertyDescriptor(p,k).get.call(n);
+            if (get(Node.prototype,'ownerDocument',this)!==document || !get(Node.prototype,'isConnected',this)
+                || get(Element.prototype,'localName',this)!=='select' || typeof __ambitSecret!=='function'
+                || __ambitSecret(this)) return {error:'The select field cannot be read safely.'};
+            const options=get(HTMLSelectElement.prototype,'options',this),set=Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype,'selected').set;
+            let matched=0;
+            for(let i=0;i<options.length;i++) {const option=options.item(i);
+                const choose=vals.includes(get(HTMLOptionElement.prototype,'value',option))||vals.includes(get(Node.prototype,'textContent',option).trim());
+                set.call(option,choose);if(choose)matched++;}
+            if(!matched)return {error:'No option matched the requested selection.'};
+            const intended=[];
+            for(let i=0;i<options.length;i++) {const option=options.item(i);if(get(HTMLOptionElement.prototype,'selected',option))intended.push(get(HTMLOptionElement.prototype,'value',option));}
+            EventTarget.prototype.dispatchEvent.call(this,new Event('change',{bubbles:true}));
+            return {matched,intended};
+        }"#}else{r#"function(vals) {
             const options = Array.from(this.options);
             let matched = 0;
             for (const opt of options) {
@@ -1633,7 +1688,7 @@ pub async fn select_option(
             }
             this.dispatchEvent(new Event('change', { bubbles: true }));
             return { matched };
-        }"#
+        }"#}
     .to_string();
 
     let result = client
@@ -1662,7 +1717,19 @@ pub async fn select_option(
         return Err(error.to_string());
     }
 
-    Ok(())
+    if bound.is_none() {
+        return Ok(Vec::new());
+    }
+    result["result"]["value"]["intended"]
+        .as_array()
+        .ok_or("The selected option values are unavailable.".to_string())
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
 }
 
 fn checkbox_function(body: &str) -> String {

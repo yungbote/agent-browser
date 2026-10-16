@@ -55,7 +55,7 @@ pub(crate) const ACTION: &str = "ambit_browser_agent";
 /// glide, key cadence, per-sample interruption and end-of-travel hit test;
 /// and a fill or type step's `credential` precondition (C-BS1-1), which a
 /// daemon without it refuses with the whole frame.
-pub(crate) const FEATURES: &[&str] = &["motion", "credential"];
+pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState"];
 
 /// Frames written and unanswered that the toolbox allows.
 const MAX_IN_FLIGHT: usize = 4;
@@ -106,6 +106,7 @@ pub(crate) struct FrameContext<'a> {
 pub(crate) struct Asks<'a> {
     pub(crate) observe: bool,
     pub(crate) resolve: &'a [String],
+    pub(crate) fields: &'a [field_state::FieldRead],
     pub(crate) capture: bool,
 }
 
@@ -151,6 +152,7 @@ pub(crate) struct Finish {
     pub(crate) browser: Value,
     pub(crate) observation: Option<Value>,
     pub(crate) resolved: Option<Value>,
+    pub(crate) field_states: Option<Value>,
     pub(crate) queue_us: u64,
     pub(crate) observe_us: u64,
 }
@@ -363,16 +365,16 @@ impl Endpoint {
             queued_bytes: 0,
             closed: false,
         };
-        inbox.receive(first, &self.ledger);
+        inbox.receive(first, &self.ledger, browser);
         for line in pending.drain(..) {
-            inbox.receive(line, &self.ledger);
+            inbox.receive(line, &self.ledger, browser);
         }
         let mut session: Option<Session> = None;
         let mut events = browser.custody_events();
         loop {
             let received = loop {
                 tokio::select! {
-                    received=inbox.next(&self.ledger)=>break received,
+                    received=inbox.next(&self.ledger,browser)=>break received,
                     event=async { events.as_mut().unwrap().recv().await }, if events.is_some()=>{
                         if let Ok((channel,event))=event {
                             if session.as_ref().is_some_and(|session|session.channel==channel) && write_line(writer,&event).await.is_err() {inbox.close(&self.ledger);}
@@ -414,7 +416,7 @@ impl Endpoint {
                         }
                         line=inbox.read_line(), if !inbox.closed=>{
                             if let Some(line)=line {
-                                inbox.receive(line,&self.ledger);
+                                inbox.receive(line,&self.ledger,browser);
                                 if inbox.frames.back().is_some_and(|received| match &received.frame {
                                     Ok((_,Frame::Site(_)))=>true,
                                     Ok((_,Frame::Files(_,_)))=>true,
@@ -436,13 +438,14 @@ impl Endpoint {
                 }
             };
             // A line without a usable id cannot be answered in step.
-            let Some((reply, established)) = outcome else {
+            let Some((mut reply, established)) = outcome else {
                 break;
             };
             if let Some(established) = established {
                 inbox.channel = Some(established.channel);
                 session = Some(established);
             }
+            browser.redact(&mut reply);
             let mut line = reply.to_string();
             line.push('\n');
             if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
@@ -722,17 +725,6 @@ impl Endpoint {
             }
             browser.fence_program(owner).await;
         }
-        // A credential is concealed as it arrives, whether or not its step
-        // is admitted or runs: no answer from now on carries it.
-        for step in frame
-            .steps
-            .iter()
-            .filter(|step| step.preconditions.credential.is_some())
-        {
-            if let Some(value) = step.arguments["text"].as_str() {
-                browser.conceal(value);
-            }
-        }
         let steps = match step::prepare(&session.flags, &frame.steps) {
             Ok(steps) => steps,
             Err(rejected) => {
@@ -782,6 +774,7 @@ impl Endpoint {
                 &Asks {
                     observe: frame.observe && live,
                     resolve: if live { &frame.resolve } else { &[] },
+                    fields: if live { &frame.fields } else { &[] },
                     capture: frame.capture && live,
                 },
             )
@@ -792,6 +785,30 @@ impl Endpoint {
         }
         if let Some(resolved) = &mut finish.resolved {
             browser.redact(resolved);
+        }
+        if let Some(fields) = &mut finish.field_states {
+            browser.redact(fields);
+        }
+        // Field proof is complete or unavailable. Existing byte bounds apply
+        // before retention too; never retain an arbitrarily expanded value.
+        let proof_bytes = records
+            .iter()
+            .filter_map(|record| record.landed.as_ref()?.pointer("/target/fieldState"))
+            .map(|proof| proof.to_string().len())
+            .sum::<usize>()
+            + finish
+                .field_states
+                .as_ref()
+                .map_or(0, |proof| proof.to_string().len());
+        if proof_bytes > MAX_REPLY_BYTES {
+            for record in &mut records {
+                if let Some(landed) = &mut record.landed {
+                    refuse_field_proof(landed);
+                }
+            }
+            if finish.field_states.is_some() {
+                finish.field_states = Some(field_proof_too_large());
+            }
         }
         let success = records.iter().all(|record| record.succeeded);
         let retained = |step: usize| Retained {
@@ -850,6 +867,11 @@ impl Endpoint {
         if let Some(resolved) = finish.resolved {
             reply["resolved"] = resolved;
         }
+        // Fresh proof belongs to this finish only. The ledger intentionally
+        // retains no fieldStates: a recovered reply must observe again.
+        if let Some(fields) = finish.field_states {
+            reply["fieldStates"] = fields;
+        }
         let slots = references
             .into_iter()
             .enumerate()
@@ -860,6 +882,14 @@ impl Endpoint {
             })
             .collect();
         reply::fit(&mut reply, slots, MAX_REPLY_BYTES);
+        if reply::line_length(&reply) > MAX_REPLY_BYTES && reply.get("fieldStates").is_some() {
+            reply["fieldStates"] = field_proof_too_large();
+        }
+        if reply::line_length(&reply) > MAX_REPLY_BYTES {
+            for step in reply["steps"].as_array_mut().into_iter().flatten() {
+                refuse_field_proof(&mut step["landed"]);
+            }
+        }
         reply
     }
 
@@ -947,6 +977,18 @@ impl Endpoint {
     }
 }
 
+fn field_proof_too_large() -> Value {
+    json!({"status":"unavailable","code":"field_proof_too_large"})
+}
+
+fn refuse_field_proof(landed: &mut Value) {
+    if let Some(proof) = landed.pointer_mut("/target/fieldState") {
+        let field = proof["field"].clone();
+        *proof = field_proof_too_large();
+        proof["field"] = field;
+    }
+}
+
 /// A connection's channel once its hello was accepted.
 struct Session {
     channel: ChannelId,
@@ -984,7 +1026,7 @@ struct Inbox<'a, R> {
 impl<R: AsyncRead + Unpin> Inbox<'_, R> {
     /// Takes in one line: what it is, and, once the channel exists, its
     /// arrival in the ledger. A second unanswered `sequence` is refused now.
-    fn receive(&mut self, line: String, ledger: &Ledger) {
+    fn receive<B: Browser>(&mut self, line: String, ledger: &Ledger, browser: &B) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
@@ -1000,6 +1042,24 @@ impl<R: AsyncRead + Unpin> Inbox<'_, R> {
                 None,
             ),
             Ok(value) => {
+                // Conceal private values before any typed parse, rejection,
+                // ledger or diagnostic can reflect malformed frame bytes.
+                for step in value["steps"].as_array().into_iter().flatten() {
+                    if step["preconditions"].get("credential").is_some() {
+                        if let Some(value) = step["arguments"]["text"].as_str() {
+                            browser.conceal(value);
+                        }
+                    }
+                }
+                for field in value["fields"].as_array().into_iter().flatten() {
+                    if field["expect"].get("credential").is_some()
+                        || field["expect"]["kind"] == "credential"
+                    {
+                        if let Some(value) = field["expect"]["value"].as_str() {
+                            browser.conceal(value);
+                        }
+                    }
+                }
                 let sequence = value["type"] == "sequence";
                 let owner = frame::lenient_owner(&value);
                 let kind = value["type"].as_str().unwrap_or_default();
@@ -1068,10 +1128,10 @@ impl<R: AsyncRead + Unpin> Inbox<'_, R> {
     }
 
     /// The next frame in receipt order, reading one when none waits.
-    async fn next(&mut self, ledger: &Ledger) -> Option<Received> {
+    async fn next<B: Browser>(&mut self, ledger: &Ledger, browser: &B) -> Option<Received> {
         while self.frames.is_empty() && !self.closed {
             match self.read_line().await {
-                Some(line) => self.receive(line, ledger),
+                Some(line) => self.receive(line, ledger, browser),
                 None => self.close(ledger),
             }
         }

@@ -3034,6 +3034,23 @@ pub(crate) async fn run_host_command(
             if let Err(refusal) = fence.browser_ready(state).await {
                 return refusal;
             }
+            // The host-bound legacy value read shares the atomic native
+            // owner. A separate sensitivity check is never read authority.
+            if command["action"] == "inputvalue" {
+                let recorders = state.browser_control.lock().await.recorders();
+                return match super::agent_channel::field_state::legacy_value(
+                    state,
+                    &recorders,
+                    command["selector"].as_str().unwrap_or_default(),
+                )
+                .await
+                {
+                    Ok(value) => json!({"id":command["id"],"success":true,"data":{"value":value}}),
+                    Err(code) => json!({"id":command["id"],"success":false,
+                        "code":if code=="field_sensitive" {"browser_effect_refused"} else {"browser_observation_stale"},
+                        "error":"The field cannot be read safely on the current document. Observe the page again."}),
+                };
+            }
             Box::pin(run_operation(&command, state, prepared)).await
         };
         // Playwright owns a deadline followed by process/input settlement.
@@ -7031,6 +7048,28 @@ async fn handle_select(cmd: &Value, state: &mut DaemonState) -> Result<Value, Co
             .unwrap_or_default(),
     };
 
+    let bound = if let Some(value) = cmd.get(super::agent_channel::field_state::COMMAND_FIELD) {
+        let expected: super::agent_channel::field_state::FieldIdentity =
+            serde_json::from_value(value.clone()).map_err(|_| "The field identity is invalid.")?;
+        let recorders = state.browser_control.lock().await.recorders();
+        Some(
+            super::agent_channel::field_state::bound_node(
+                state,
+                &recorders,
+                selector,
+                Some(&expected),
+            )
+            .await
+            .map_err(|_| "The selected field changed; observe the page again.")?
+            .1,
+        )
+    } else {
+        None
+    };
+    let bound_object = bound
+        .as_ref()
+        .map(|node| (node.object.as_str(), node.session.as_str()));
+
     if state.browser_control.lock().await.has_native_display() {
         let selected = interaction::native_select_option(
             &mgr.client,
@@ -7040,24 +7079,57 @@ async fn handle_select(cmd: &Value, state: &mut DaemonState) -> Result<Value, Co
             selector,
             &values,
             &state.iframe_sessions,
+            bound_object,
         )
-        .await?;
-        if selected.dialog_opened {
-            state.pending_pointer_release = selected.pending_release;
-            return Ok(json!({ "selected": values, "dialogOpened": true }));
+        .await;
+        if let Some(node) = &bound {
+            let _ = mgr
+                .client
+                .send_command(
+                    "Runtime.releaseObject",
+                    Some(json!({"objectId":node.object})),
+                    Some(&node.session),
+                )
+                .await;
         }
-        return Ok(json!({ "selected": values }));
+        let selected = selected?;
+        let mut result = json!({"selected":values});
+        if bound.is_some() {
+            result[super::agent_channel::field_state::SELECTED_VALUES] =
+                json!(selected.intended_values);
+        }
+        if selected.input.dialog_opened {
+            state.pending_pointer_release = selected.input.pending_release;
+            result["dialogOpened"] = json!(true);
+        }
+        return Ok(result);
     }
-    interaction::select_option(
+    let selected = interaction::select_option(
         &mgr.client,
         &session_id,
         &state.ref_map,
         selector,
         &values,
         &state.iframe_sessions,
+        bound_object,
     )
-    .await?;
-    Ok(json!({ "selected": values }))
+    .await;
+    if let Some(node) = &bound {
+        let _ = mgr
+            .client
+            .send_command(
+                "Runtime.releaseObject",
+                Some(json!({"objectId":node.object})),
+                Some(&node.session),
+            )
+            .await;
+    }
+    let mut result = json!({"selected":values});
+    let selected = selected?;
+    if bound.is_some() {
+        result[super::agent_channel::field_state::SELECTED_VALUES] = json!(selected);
+    }
+    Ok(result)
 }
 
 async fn handle_check(cmd: &Value, state: &mut DaemonState) -> Result<Value, CommandError> {

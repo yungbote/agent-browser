@@ -84,6 +84,12 @@ fn prepare_step(flags: &HostFlags, step: &Step) -> Result<PreparedStep, String> 
             })
         })
         .transpose()?;
+    if step.preconditions.field.is_some() && judged.is_none() {
+        return Err(
+            "A field precondition belongs to a judged target; use a field read for observation."
+                .into(),
+        );
+    }
     Ok(PreparedStep {
         op: step.op.clone(),
         call,

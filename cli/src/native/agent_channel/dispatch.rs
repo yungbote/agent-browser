@@ -96,6 +96,9 @@ impl DaemonBrowser {
         if let Some(credential) = &step.preconditions.credential {
             command[crate::native::secret_fields::CREDENTIAL_FIELD] = json!(credential);
         }
+        if let Some(field) = &step.preconditions.field {
+            command[super::field_state::COMMAND_FIELD] = json!(field);
+        }
         command[REQUEST_FIELD] = json!({ "namespace": frame.binding.namespace,
             "session": frame.binding.session,
             "captureDirectory": frame.directory.join("captures"),
@@ -125,6 +128,7 @@ impl DaemonBrowser {
         mut landing: Landing,
         state: tokio::sync::MutexGuard<'_, DaemonState>,
         deadline: Instant,
+        field_read: Option<super::field_state::FieldRead>,
     ) -> (Value, Duration) {
         let mut person = PersonWatch::of(&state).await;
         drop(state);
@@ -139,7 +143,28 @@ impl DaemonBrowser {
         let read = tokio::select! {
             biased;
             _ = person.taken() => None,
-            read = landing.read(&mut state, pending, deadline) => Some(read),
+            read = async {
+                let mut landed=landing.read(&mut state,pending,deadline).await;
+                if let Some(read)=field_read {
+                    if landed["target"]["backendNodeId"]==read.field.backend_node_id {
+                        let unavailable=||json!({"field":read.field,"status":"unavailable","code":"field_read_unavailable"});
+                        let mut proof=if !pending && landed["pending"]!=true
+                            && !state.dialog_blocks_active_page() && !state.active_page_between_documents()
+                            && Instant::now()<deadline {
+                            // Reuse the landing's existing deadline. A proof
+                            // never extends a cut or blocked final read.
+                            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline),
+                                super::field_state::read(&state,&self.recorders,&read.field,&read.expect))
+                                .await.unwrap_or_else(|_|unavailable())
+                        } else {unavailable()};
+                        if let super::field_state::FieldExpectation::Selected {values}=&read.expect {
+                            if proof["status"]=="available" {proof["intendedValues"]=json!(values);}
+                        }
+                        landed["target"]["fieldState"]=proof;
+                    }
+                }
+                landed
+            } => Some(read),
         };
         drop(state);
         (read.unwrap_or_else(|| landing.without_read()), queued)
@@ -278,12 +303,13 @@ fn unavailable(
     request: &FeedbackRequest,
     asks: &Asks<'_>,
     code: &str,
-) -> (Value, Option<Value>, Option<Value>) {
+) -> (Value, Option<Value>, Option<Value>, Option<Value>) {
     let unavailable = json!({ "status": "unavailable", "code": code });
     (
         request.unavailable(code),
         asks.observe.then(|| unavailable.clone()),
-        (!asks.resolve.is_empty()).then_some(unavailable),
+        (!asks.resolve.is_empty()).then(|| unavailable.clone()),
+        (!asks.fields.is_empty()).then_some(unavailable),
     )
 }
 
@@ -440,13 +466,56 @@ impl Browser for DaemonBrowser {
         };
         *state.native_action_owner.lock().unwrap() = frame.owner;
         let projection = ActionProjection(state.native_action_owner.clone());
-        let (response, paced) =
+        let (mut response, paced) =
             paced::measured(self.dispatch(&mut state, frame, step, &mut fence)).await;
+        let selected = response["data"]
+            .as_object_mut()
+            .and_then(|data| data.remove(super::field_state::SELECTED_VALUES));
+        let field_read = step.preconditions.field.as_ref().and_then(|field| {
+            use super::field_state::{FieldExpectation as Expect, FieldRead};
+            let expect = match step.op.as_str() {
+                "agent_browser_fill" | "agent_browser_type" => {
+                    let value = step.call.command[if step.op == "agent_browser_fill" {
+                        "value"
+                    } else {
+                        "text"
+                    }]
+                    .as_str()?
+                    .to_string();
+                    match &step.preconditions.credential {
+                        Some(credential) => Expect::Credential {
+                            value,
+                            credential: credential.clone(),
+                        },
+                        None => Expect::Text { value },
+                    }
+                }
+                "agent_browser_check" => Expect::Checked {
+                    state: "true".into(),
+                },
+                "agent_browser_uncheck" => Expect::Checked {
+                    state: "false".into(),
+                },
+                "agent_browser_select" => Expect::Selected {
+                    values: selected
+                        .as_ref()?
+                        .as_array()?
+                        .iter()
+                        .map(|value| value.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()?,
+                },
+                _ => return None,
+            };
+            Some(FieldRead {
+                field: field.clone(),
+                expect,
+            })
+        });
         drop(projection);
         let (landed, queued_again) = match fence.landing.filter(|_| landed::lands(&response)) {
             Some(landing) => {
                 let deadline = held + Duration::from_millis(step.call.timeout_ms);
-                let (landed, queued) = self.land(landing, state, deadline).await;
+                let (landed, queued) = self.land(landing, state, deadline, field_read).await;
                 (Some(landed), queued)
             }
             None => {
@@ -475,7 +544,7 @@ impl Browser for DaemonBrowser {
         let request = Self::request(frame, feedback::MAX_CALL_MS);
         let _ = state.drain_cdp_events_background().await;
         let controlled = state.browser_control.lock().await.agent_error();
-        let (browser, observation, resolved) = if let Some(error) = controlled {
+        let (browser, observation, resolved, field_states) = if let Some(error) = controlled {
             // While a person holds the browser, nothing is read from it: the
             // capture, the observation and the resolutions say why.
             unavailable(&request, asks, error.code)
@@ -496,6 +565,13 @@ impl Browser for DaemonBrowser {
                 } else {
                     Some(observe::resolutions(&mut state, &self.recorders, asks.resolve).await)
                 };
+                let field_states = if asks.fields.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(
+                        super::field_state::read_many(&state, &self.recorders, asks.fields).await,
+                    ))
+                };
                 let browser = if asks.capture {
                     match super::reply::private_directory(&request.capture_directory) {
                         Ok(_) => feedback::capture_for(&request, &state).await,
@@ -509,7 +585,7 @@ impl Browser for DaemonBrowser {
                         Err(code) => request.unavailable(code),
                     }
                 };
-                (browser, observation, resolved)
+                (browser, observation, resolved, field_states)
             };
             tokio::select! {
                 biased;
@@ -522,6 +598,7 @@ impl Browser for DaemonBrowser {
             browser,
             observation,
             resolved,
+            field_states,
             queue_us: micros(held - asked),
             observe_us: micros(held.elapsed()),
         }

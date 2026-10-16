@@ -11,6 +11,10 @@ use super::target::Recorders;
 use crate::native::actions::DaemonState;
 use crate::native::cdp::client::CdpClient;
 
+/// Internal host-command source binding, after public argument validation.
+pub(crate) const COMMAND_FIELD: &str = "ambitField";
+pub(crate) const SELECTED_VALUES: &str = "ambitSelectedValues";
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct FieldIdentity {
@@ -21,6 +25,22 @@ pub(crate) struct FieldIdentity {
     pub(crate) frame_loader_id: String,
     pub(crate) origin: String,
     pub(crate) backend_node_id: i64,
+}
+
+impl FieldIdentity {
+    pub(crate) fn valid(&self) -> bool {
+        self.backend_node_id > 0
+            && [
+                &self.target_id,
+                &self.loader_id,
+                &self.page_generation,
+                &self.frame_id,
+                &self.frame_loader_id,
+                &self.origin,
+            ]
+            .iter()
+            .all(|value| !value.is_empty())
+    }
 }
 
 // Deliberately no Debug: a private credential expectation must never enter
@@ -55,6 +75,16 @@ struct IsolatedNode {
     context: i64,
 }
 
+async fn release(client: &CdpClient, session: &str, object: &str) {
+    let _ = client
+        .send_command(
+            "Runtime.releaseObject",
+            Some(json!({"objectId":object})),
+            Some(session),
+        )
+        .await;
+}
+
 /// Native DOM prototype getters avoid page-world overrides and own
 /// accessors. The only credential result is a boolean. Values arrive as
 /// CDP CallArguments, never interpolated source code.
@@ -74,6 +104,12 @@ const READ: &str = r#"function(expected, request) {
     if (globalThis.__ambitSecret(this, credential) && !credential) return {status:'unavailable', code:'field_sensitive'};
     const attr = (name) => Element.prototype.getAttribute.call(this, name);
     const inputType = tag === 'input' ? get(HTMLInputElement.prototype, 'type', this) : '';
+    if (request.kind === 'legacyValue') {
+        const value = tag === 'input' ? get(HTMLInputElement.prototype,'value',this)
+            : tag === 'textarea' ? get(HTMLTextAreaElement.prototype,'value',this)
+            : tag === 'select' ? get(HTMLSelectElement.prototype,'value',this) : '';
+        return {status:'available',kind:'text',value,matches:true};
+    }
     if (request.kind === 'checked') {
         let state;
         if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio'))
@@ -257,15 +293,16 @@ pub(crate) async fn identify(
         else {
             continue;
         };
-        let Ok(result) = call(
+        let result = call(
             &browser.client,
             node_session,
             &object,
             &field,
             json!({"kind":"identity"}),
         )
-        .await
-        else {
+        .await;
+        release(&browser.client, node_session, &object.object).await;
+        let Ok(result) = result else {
             continue;
         };
         if result["status"] == "available" {
@@ -311,6 +348,143 @@ async fn fence(state: &DaemonState, field: &FieldIdentity) -> Result<(), &'stati
     Ok(())
 }
 
+/// The same source fence for a judged physical target; no value is read.
+pub(crate) async fn check_identity(
+    state: &DaemonState,
+    recorders: &Recorders,
+    field: &FieldIdentity,
+    backend_node_id: i64,
+) -> Result<(), &'static str> {
+    if field.backend_node_id != backend_node_id {
+        return Err("field_identity_changed");
+    }
+    fence(state, field).await?;
+    let browser = state.browser.as_ref().unwrap();
+    let page = browser.active_session_id().unwrap();
+    let frame_session = session(state, page, &field.frame_id);
+    let node = isolated_node(
+        &browser.client,
+        recorders,
+        frame_session,
+        &field.frame_id,
+        field.backend_node_id,
+    )
+    .await?;
+    let result = call(
+        &browser.client,
+        frame_session,
+        &node,
+        field,
+        json!({"kind":"identity"}),
+    )
+    .await;
+    release(&browser.client, frame_session, &node.object).await;
+    let result = result?;
+    if result["status"] != "available" || result["origin"] != field.origin {
+        return Err("field_identity_changed");
+    }
+    fence(state, field).await
+}
+
+/// A host-bound legacy value/selection uses the same owning isolated frame.
+/// The optional channel identity is native data, never reconstituted from a ref.
+pub(crate) async fn bound_node(
+    state: &DaemonState,
+    recorders: &Recorders,
+    selector: &str,
+    expected: Option<&FieldIdentity>,
+) -> Result<(FieldIdentity, crate::native::agent_channel::target::Node), &'static str> {
+    let browser = state.browser.as_ref().ok_or("field_browser_unavailable")?;
+    let page = browser
+        .active_session_id()
+        .map_err(|_| "field_page_unavailable")?;
+    crate::native::element::set_active_frame(state.active_frame.as_ref());
+    let (object, node_session) = crate::native::element::resolve_element_object_id(
+        &browser.client,
+        page,
+        &state.ref_map,
+        selector,
+        &state.iframe_sessions,
+    )
+    .await
+    .map_err(|_| "field_node_unavailable")?;
+    let described = browser
+        .client
+        .send_command(
+            "DOM.describeNode",
+            Some(json!({"objectId":object})),
+            Some(&node_session),
+        )
+        .await;
+    release(&browser.client, &node_session, &object).await;
+    let described = described.map_err(|_| "field_node_unavailable")?;
+    let backend = described["node"]["backendNodeId"]
+        .as_i64()
+        .ok_or("field_node_unavailable")?;
+    let field = if let Some(expected) = expected {
+        check_identity(state, recorders, expected, backend).await?;
+        expected.clone()
+    } else {
+        identify(state, recorders, &node_session, backend).await?
+    };
+    let frame_session = session(state, page, &field.frame_id);
+    let node = isolated_node(
+        &browser.client,
+        recorders,
+        frame_session,
+        &field.frame_id,
+        backend,
+    )
+    .await?;
+    Ok((
+        field,
+        crate::native::agent_channel::target::Node {
+            backend_node_id: backend,
+            session: frame_session.to_string(),
+            object: node.object,
+        },
+    ))
+}
+
+pub(crate) async fn legacy_value(
+    state: &DaemonState,
+    recorders: &Recorders,
+    selector: &str,
+) -> Result<String, &'static str> {
+    let (field, node) = bound_node(state, recorders, selector, None).await?;
+    let browser = state.browser.as_ref().unwrap();
+    let context = recorders
+        .frame_world(&browser.client, &node.session, &field.frame_id)
+        .await
+        .map_err(|_| "field_world_unavailable");
+    let result = match context {
+        Ok(context) => {
+            call(
+                &browser.client,
+                &node.session,
+                &IsolatedNode {
+                    object: node.object.clone(),
+                    context,
+                },
+                &field,
+                json!({"kind":"legacyValue"}),
+            )
+            .await
+        }
+        Err(code) => Err(code),
+    };
+    release(&browser.client, &node.session, &node.object).await;
+    let result = result?;
+    fence(state, &field).await?;
+    result["value"].as_str().map(str::to_string).ok_or_else(|| {
+        if result["code"] == "field_sensitive" {
+            "field_sensitive"
+        } else {
+            "field_read_unavailable"
+        }
+    })
+}
+
 pub(crate) async fn read(
     state: &DaemonState,
     recorders: &Recorders,
@@ -345,6 +519,11 @@ pub(crate) async fn read_many(
         .collect();
     let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
     for (index, read) in reads.iter().enumerate() {
+        if matches!(&read.expect,FieldExpectation::Credential {credential,..} if !credential.names_an_exact_origin())
+        {
+            results[index] = unavailable(&read.field, "field_credential_origin");
+            continue;
+        }
         let mut document = json!(read.field);
         document.as_object_mut().unwrap().remove("backendNodeId");
         groups.entry(document.to_string()).or_default().push(index);
@@ -601,6 +780,10 @@ mod tests {
             let result = read(&state, &recorders, &plain, &text(&value)).await;
             assert_eq!(result["value"].as_str(), Some(value.as_str()));
             assert_eq!(result["matches"], true);
+            assert_eq!(
+                legacy_value(&state, &recorders, "#plain").await.unwrap(),
+                value
+            );
             let changed = format!("{}different", &value[..value.len() - 3]);
             assert_eq!(
                 read(&state, &recorders, &plain, &text(&changed)).await["matches"],
@@ -619,6 +802,10 @@ mod tests {
             "A page accessor substituted for native state"
         );
         assert!(result["value"] != "page-override" && result["value"] != "own-override");
+        assert_eq!(
+            legacy_value(&state, &recorders, "#plain").await.unwrap(),
+            ""
+        );
 
         let check = field(&state, &recorders, "#check").await;
         assert_eq!(
@@ -663,6 +850,28 @@ mod tests {
             "An option label impersonated the raw selected value"
         );
         receipts.push(selected);
+        // The native resolver keeps its established last label/value match
+        // policy, while its receipt remembers the raw value before handlers.
+        evaluate(&state,"Object.defineProperty(HTMLSelectElement.prototype,'options',{get(){throw Error('page override')}});document.querySelector('#choice').addEventListener('change',()=>{document.querySelector('#choice').selectedIndex=0})").await;
+        let changed = execute_command(
+            &json!({"action":"select","selector":"#choice","values":["m"],COMMAND_FIELD:select}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(changed["success"], true, "{changed}");
+        assert_eq!(changed["data"][SELECTED_VALUES], json!(["l"]));
+        assert_eq!(
+            read(
+                &state,
+                &recorders,
+                &select,
+                &FieldExpectation::Selected {
+                    values: vec!["l".into()]
+                }
+            )
+            .await["matches"],
+            false
+        );
 
         // Queue both changes in the same synchronous function as the read,
         // before MutationObserver delivery can run.
@@ -727,6 +936,12 @@ mod tests {
         evaluate(&state, "document.querySelector('#opaque').type='text';document.querySelector('#opaque').setAttribute('autocomplete','off')").await;
         assert_eq!(
             read(&state, &recorders, &opaque, &text(credential)).await["code"],
+            "field_sensitive"
+        );
+        assert_eq!(
+            legacy_value(&state, &recorders, "#opaque")
+                .await
+                .unwrap_err(),
             "field_sensitive"
         );
         let browser = state.browser.as_ref().unwrap();

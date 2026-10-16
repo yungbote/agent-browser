@@ -204,6 +204,7 @@ impl Redaction {
                         "targetId",
                         "frameId",
                         "loaderId",
+                        "frameLoaderId",
                         "pageGeneration",
                         "channel",
                         "namespace",

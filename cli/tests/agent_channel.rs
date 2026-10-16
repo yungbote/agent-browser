@@ -113,6 +113,7 @@ fn page(path: &str) -> (&'static str, String) {
              <input id=upload type=file aria-label=Upload>\
              <script>setTimeout(()=>{{document.getElementById('toggled').type='text'}},50)</script></main>"
         ),
+        "/field-proof"=>format!("<!doctype html><title>nosecret proof</title>{STYLE}<input id=long aria-label=Long><input id=opaque aria-label=Opaque type=password><select id=choice aria-label=Choice><option value=m>First label</option><option value=l>m</option></select><script>for(let i=0;i<40;i++){{const input=document.createElement('input');input.id='batch'+i;input.setAttribute('aria-label','Batch '+i);input.value='nosecret-'+i;document.body.append(input)}}choice.addEventListener('change',()=>{{choice.selectedIndex=0}});Object.defineProperty(HTMLSelectElement.prototype,'options',{{get(){{throw Error('page override')}}}})</script>"),
         "/sign-in" => format!(
             "<!doctype html><title>Sign in</title>{STYLE}<main style=\"padding:16px\">\
              <form id=signin action=\"/submit\" method=post><input id=user name=user aria-label=User>\
@@ -475,6 +476,147 @@ fn response(reply: &Value, index: usize) -> &Value {
 
 fn micros(value: &Value) -> u64 {
     value.as_u64().unwrap_or_default()
+}
+
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_field_state_is_fresh_complete_native_and_private() {
+    let host = Host::new();
+    let mut channel = host.connect();
+    let greeting = channel.hello();
+    assert_eq!(greeting["success"], true);
+    assert!(greeting["data"]["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fieldState")));
+    let opened = channel.run(
+        &host,
+        json!([step(
+            "agent_browser_open",
+            json!({"url":host.site.url("/field-proof")})
+        )]),
+    );
+    assert_eq!(opened["success"], true, "{opened}");
+    let mut discover = sequence(&host, json!([]));
+    discover["resolve"] = json!(["#long", "#opaque", "#choice"]);
+    discover["observe"] = json!(true);
+    let initial = channel.call(discover).0;
+    let fields: Vec<Value> = initial["resolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["field"].clone())
+        .collect();
+    assert!(
+        fields.iter().all(Value::is_object),
+        "native identities missing"
+    );
+    let generation = initial["browser"]["page"]["pageGeneration"].clone();
+    let mut receipts = Vec::new();
+    for length in [199, 200, 201, 2049] {
+        let value = format!("{}nosecret-end", "x".repeat(length - 12));
+        let mut fill = judged(
+            "agent_browser_fill",
+            json!({"selector":"#long","text":value}),
+            &generation,
+            &fields[0]["backendNodeId"],
+            "fill",
+        );
+        fill["preconditions"]["field"] = fields[0].clone();
+        let landed = channel.run(&host, json!([fill]));
+        assert_eq!(landed["success"], true, "{landed}");
+        assert_eq!(
+            landed["steps"][0]["landed"]["target"]["fieldState"]["matches"], true,
+            "{landed}"
+        );
+        let mut query = sequence(&host, json!([]));
+        query["observe"] = json!(true);
+        query["fields"] = json!([{"field":fields[0],"expect":{"kind":"text","value":value}}]);
+        let observed = channel.call(query.clone()).0;
+        assert_eq!(observed["fieldStates"][0]["value"], value);
+        assert_eq!(observed["fieldStates"][0]["matches"], true);
+        let legacy = host.mcp("agent_browser_get_value", json!({"selector":"#long"}));
+        assert_eq!(
+            legacy["structuredContent"]["response"]["data"]["value"], value,
+            "{legacy}"
+        );
+        query["fields"][0]["expect"]["value"] = json!(format!("{value}different"));
+        assert_eq!(channel.call(query).0["fieldStates"][0]["matches"], false);
+        receipts.push(json!({"length":length,"complete":true,"suffixRefused":true}));
+    }
+    let mut select = judged(
+        "agent_browser_select",
+        json!({"selector":"#choice","values":["m"]}),
+        &generation,
+        &fields[2]["backendNodeId"],
+        "fill",
+    );
+    select["preconditions"]["field"] = fields[2].clone();
+    let selected = channel.run(&host, json!([select]));
+    assert_eq!(
+        selected["success"], false,
+        "The change handler resets the intended selection"
+    );
+    // The operation correctly refuses its changed selection; its proof must
+    // still distinguish raw m from the other option's label m.
+    let mut raw = sequence(&host, json!([]));
+    raw["fields"] = json!([{"field":fields[2],"expect":{"kind":"selected","values":["l"]}}]);
+    let current = channel.call(raw).0;
+    assert_eq!(current["fieldStates"][0]["values"], json!(["m"]));
+    assert_eq!(current["fieldStates"][0]["matches"], false);
+    // nosecret: an explicit public fixture, entered through the private frame.
+    let credential = "nosecret-opaque-42";
+    let mut fill = judged(
+        "agent_browser_fill",
+        json!({"selector":"#opaque","text":credential}),
+        &generation,
+        &fields[1]["backendNodeId"],
+        "fill",
+    );
+    fill["preconditions"]["field"] = fields[1].clone();
+    fill["preconditions"]["credential"] = json!({"origin":host.site.origin});
+    let placed = channel.run(&host, json!([fill]));
+    assert_eq!(placed["success"], true, "{placed}");
+    let mut private = sequence(&host, json!([]));
+    private["fields"] = json!([{"field":fields[1],"expect":{"kind":"credential","value":credential,"credential":{"origin":host.site.origin}}}]);
+    let matched = channel.call(private.clone()).0;
+    assert_eq!(matched["fieldStates"][0]["matches"], true);
+    assert!(matched["fieldStates"][0].get("value").is_none());
+    let hidden = host.mcp("agent_browser_get_value", json!({"selector":"#opaque"}));
+    assert_eq!(hidden["isError"], true, "{hidden}");
+    assert!(!hidden.to_string().contains(credential));
+    // Public fixture mutation through the existing test-only eval surface.
+    let clear = channel.run(
+        &host,
+        json!([step(
+            "agent_browser_eval",
+            json!({"script":"document.querySelector('#opaque').value=''"})
+        )]),
+    );
+    assert_eq!(clear["success"], true, "{clear}");
+    let cleared = channel.call(private).0;
+    assert_eq!(cleared["fieldStates"][0]["matches"], false);
+    for reply in [&placed, &matched, &cleared] {
+        assert!(!reply.to_string().contains(credential));
+    }
+    let mut observe = sequence(&host, json!([]));
+    observe["observe"] = json!(true);
+    let all = channel.call(observe).0;
+    let batch:Vec<Value>=all["observation"]["candidates"].as_array().unwrap().iter().filter(|candidate|candidate["name"].as_str().is_some_and(|name|name.starts_with("Batch "))).map(|candidate|json!({"field":candidate["field"],"expect":{"kind":"text","value":format!("nosecret-{}",candidate["name"].as_str().unwrap().trim_start_matches("Batch "))}})).collect();
+    assert_eq!(batch.len(), 40, "The real page's whole visible batch");
+    let mut query = sequence(&host, json!([]));
+    query["fields"] = json!(batch);
+    let observed = channel.call(query).0;
+    assert_eq!(observed["fieldStates"].as_array().unwrap().len(), 40);
+    assert!(observed["fieldStates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|proof| proof["matches"] == true));
+    evidence(
+        "d205-field-state",
+        &json!({"ordinary":receipts,"rawSelectResetRefused":true,"opaqueClearRefusedWithoutValue":true,"batchFields":40}),
+    );
 }
 
 /// p50 and p95 of `values`.

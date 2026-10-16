@@ -26,6 +26,7 @@ struct Scripted {
     values: crate::native::site_sessions::redaction::Redaction,
     landed: Option<Value>,
     result_text: Option<String>,
+    field_states: Option<Value>,
     custody: Option<tokio::sync::broadcast::Sender<(ChannelId, Value)>>,
     ran: StdMutex<Vec<String>>,
     started: Notify,
@@ -163,6 +164,8 @@ impl Browser for Scripted {
                     "candidates": [], "omitted": 0, "frames": [], "canvasCoverage": 0 })
             }),
             resolved: (!asks.resolve.is_empty()).then(|| json!([])),
+            field_states: (!asks.fields.is_empty())
+                .then(|| self.field_states.clone().unwrap_or_else(|| json!([]))),
             queue_us: 5,
             observe_us: 50,
         }
@@ -323,6 +326,116 @@ fn title() -> Value {
 fn semantic_landing(texts: Value) -> Value {
     json!({"changedNodes": 2, "target":{"backendNodeId":42},
         "changedText":{"texts":texts,"omitted":0,"pageGeneration":"G","backendNodeId":42}})
+}
+
+fn native_field(node: i64) -> Value {
+    json!({"targetId":"T","loaderId":"L","pageGeneration":"G","frameId":"F",
+        "frameLoaderId":"FL","origin":"https://example.test","backendNodeId":node})
+}
+
+#[tokio::test]
+async fn field_reads_have_no_selector_count_cap_and_are_never_replayed_as_fresh_proof() {
+    let fields: Vec<Value> = (1..=40)
+        .map(|node| {
+            json!({"field":native_field(node),
+        "expect":{"kind":"text","value":format!("nosecret-{node}")}})
+        })
+        .collect();
+    let states: Vec<Value> = (1..=40)
+        .map(|node| {
+            json!({"field":native_field(node),
+        "status":"available","kind":"text","value":format!("nosecret-{node}"),"matches":true})
+        })
+        .collect();
+    let browser = Arc::new(Scripted {
+        field_states: Some(json!(states)),
+        ..Scripted::default()
+    });
+    let endpoint = endpoint();
+    let (_directory, path) = directory();
+    let (mut host, _) = Host::hello(&endpoint, &browser, json!({})).await;
+    let mut request = sequence(2, "41", json!([]), &path);
+    request["fields"] = json!(fields);
+    host.send(request).await;
+    let observed = host.reply().await;
+    assert_eq!(observed["success"], true, "{observed}");
+    assert_eq!(observed["fieldStates"], json!(states));
+    assert!(browser.ran().is_empty());
+    host.send(op_status(3, "41", Some((CHANNEL_A, 2)), 0)).await;
+    let retained = host.reply().await;
+    assert_eq!(retained["data"]["state"], "settled", "{retained}");
+    assert!(
+        retained["data"]["result"].get("fieldStates").is_none(),
+        "{retained}"
+    );
+}
+
+#[tokio::test]
+async fn field_proof_over_the_reply_byte_bound_refuses_the_complete_proof() {
+    let browser = Arc::new(Scripted {
+        field_states: Some(json!([
+            {"field":native_field(1),"status":"available","kind":"text",
+             "value":"x".repeat(MAX_REPLY_BYTES),"matches":false}
+        ])),
+        ..Scripted::default()
+    });
+    let endpoint = endpoint();
+    let (_directory, path) = directory();
+    let (mut host, _) = Host::hello(&endpoint, &browser, json!({})).await;
+    let mut request = sequence(2, "41", json!([]), &path);
+    request["fields"] =
+        json!([{"field":native_field(1),"expect":{"kind":"text","value":"nosecret"}}]);
+    host.send(request).await;
+    let observed = host.reply().await;
+    assert_eq!(
+        observed["fieldStates"],
+        json!({"status":"unavailable","code":"field_proof_too_large"})
+    );
+    assert!(line(&observed).len() <= MAX_REPLY_BYTES);
+}
+
+#[tokio::test]
+async fn malformed_private_frames_conceal_before_parse_and_never_reflect_incoming_keys_or_scalars()
+{
+    // nosecret: deliberately public parser/refusal fixtures.
+    let literal = "nosecret-private#copy";
+    let copies = [
+        literal.to_string(),
+        "nosecret-private%23copy".to_string(),
+        "nosecret-private&#35;copy".to_string(),
+    ];
+    for (index, copy) in copies.iter().enumerate() {
+        let browser = Arc::new(Scripted::default());
+        let endpoint = endpoint();
+        let (_directory, path) = directory();
+        let (mut host, _) = Host::hello(&endpoint, &browser, json!({})).await;
+        let mut request = sequence(2, "41", json!([]), &path);
+        request["fields"] = json!([{"field":native_field(1),"expect":{
+            "kind":"credential","value":literal,"credential":{"origin":"https://example.test"}}}]);
+        match index {
+            0 => request["fields"][0]["expect"][copy] = json!(true),
+            1 => request["fields"][0]["field"]["backendNodeId"] = json!(copy),
+            _ => request["type"] = json!(copy),
+        }
+        host.send(request).await;
+        let refusal = host.reply().await;
+        assert_eq!(refusal["code"], "agent_channel_protocol", "{refusal}");
+        for copy in &copies {
+            assert!(leaks(&refusal, copy).is_empty(), "{refusal}");
+        }
+        let mut echo = json!({"known":literal});
+        browser.redact(&mut echo);
+        assert_eq!(
+            echo["known"],
+            crate::native::site_sessions::redaction::MARKER
+        );
+        host.send(op_status(3, "41", Some((CHANNEL_A, 2)), 0)).await;
+        let retained = host.reply().await;
+        for copy in &copies {
+            assert!(leaks(&retained, copy).is_empty(), "{retained}");
+        }
+        assert!(browser.ran().is_empty());
+    }
 }
 
 /// Where `needle` survives in `value`: the JSON pointer of every key and
@@ -814,7 +927,10 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
     assert_eq!(data["catalog"], crate::mcp::host_bound::catalog_identity());
     assert!(data["catalog"].get("tools").is_none());
     assert_eq!(data["driverArtifactDigest"], DIGEST);
-    assert_eq!(data["features"], json!(["motion", "credential"]));
+    assert_eq!(
+        data["features"],
+        json!(["motion", "credential", "fieldState"])
+    );
     assert_eq!(data["excludedOps"], json!(["agent_browser_run_playwright"]));
     assert_eq!(
         data["limits"],

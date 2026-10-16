@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::ceiling::{Ceiling, Credential};
+use super::field_state::{FieldIdentity, FieldRead};
 use crate::native::theme::Theme;
 
 /// The one version of the channel this daemon serves.
@@ -109,6 +110,7 @@ pub(crate) struct Sequence {
     pub(crate) steps: Vec<Step>,
     pub(crate) observe: bool,
     pub(crate) resolve: Vec<String>,
+    pub(crate) fields: Vec<FieldRead>,
     pub(crate) capture: bool,
 }
 
@@ -131,6 +133,7 @@ pub(crate) struct Preconditions {
     pub(crate) effects: Option<Ceiling>,
     /// The step types a credential the person wrote, for this origin only.
     pub(crate) credential: Option<Credential>,
+    pub(crate) field: Option<FieldIdentity>,
 }
 
 /// A border box in viewport CSS pixels.
@@ -204,19 +207,19 @@ impl Frame {
         let frame = match kind {
             "hello" => Frame::Hello(
                 serde_json::from_value::<HelloWire>(members)
-                    .map_err(|error| invalid(format!("The hello is not valid: {error}.")))?
+                    .map_err(|_| invalid("The hello frame is invalid; check its binding, protocol and owner fields.".into()))?
                     .check()
                     .map_err(invalid)?,
             ),
             "sequence" => Frame::Sequence(
                 serde_json::from_value::<SequenceWire>(members)
-                    .map_err(|error| invalid(format!("The sequence is not valid: {error}.")))?
+                    .map_err(|_| invalid("The sequence frame is invalid; check its steps, field reads and preconditions.".into()))?
                     .check()
                     .map_err(invalid)?,
             ),
             "op_status" => Frame::OpStatus(
                 serde_json::from_value::<OpStatusWire>(members)
-                    .map_err(|error| invalid(format!("The op_status is not valid: {error}.")))?
+                    .map_err(|_| invalid("The op_status frame is invalid; check its Action owner and requested frame.".into()))?
                     .check()
                     .map_err(invalid)?,
             ),
@@ -240,10 +243,10 @@ impl Frame {
                 if (kind=="action.files")!=has_files || (kind=="action.files" && wire.files.is_none()) {return Err(invalid("Native file registration needs a roster; release carries no roster.".into()));}
                 Frame::Files(owner,wire.files)
             },
-            other => {
-                return Err(invalid(format!(
-                    "Unknown agent frame type `{other}`: this daemon serves hello, sequence and op_status."
-                )))
+            _ => {
+                return Err(invalid(
+                    "Unknown agent frame type: this daemon serves hello, sequence and op_status.".into()
+                ))
             }
         };
         Ok((id, frame))
@@ -360,6 +363,8 @@ struct SequenceWire {
     #[serde(default)]
     resolve: Vec<String>,
     #[serde(default)]
+    fields: Vec<FieldRead>,
+    #[serde(default)]
     capture: bool,
 }
 
@@ -382,8 +387,25 @@ impl SequenceWire {
                 "A sequence resolves at most {MAX_RESOLVE} selectors."
             ));
         }
-        if self.steps.is_empty() && !self.observe && self.resolve.is_empty() {
-            return Err("A sequence without steps must observe or resolve.".into());
+        if self.steps.is_empty()
+            && !self.observe
+            && self.resolve.is_empty()
+            && self.fields.is_empty()
+        {
+            return Err("A sequence without steps must observe, resolve or read fields.".into());
+        }
+        if self.fields.iter().any(|read| !read.field.valid())
+            || self.steps.iter().any(|step| {
+                step.preconditions
+                    .field
+                    .as_ref()
+                    .is_some_and(|field| !field.valid())
+            })
+        {
+            return Err("A field identity needs its native page, document, frame, origin and positive backend node.".into());
+        }
+        if self.fields.iter().any(|read|matches!(&read.expect, super::field_state::FieldExpectation::Credential {credential, ..} if !credential.names_an_exact_origin())) {
+            return Err("A credential field comparison needs its exact admitted origin.".into());
         }
         for step in &self.steps {
             if let Some(bounds) = step.preconditions.bounds {
@@ -400,8 +422,12 @@ impl SequenceWire {
                 }
             }
         }
+        let owner = owner(self.action_id, self.owner_generation)?;
+        if owner.is_none() && !self.fields.is_empty() {
+            return Err("A field read needs its Action owner.".into());
+        }
         Ok(Sequence {
-            owner: owner(self.action_id, self.owner_generation)?,
+            owner,
             directory: private_directory(&self.directory)?,
             steps: self
                 .steps
@@ -414,6 +440,7 @@ impl SequenceWire {
                 .collect(),
             observe: self.observe,
             resolve: self.resolve,
+            fields: self.fields,
             capture: self.capture,
         })
     }

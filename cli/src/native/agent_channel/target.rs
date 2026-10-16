@@ -449,6 +449,18 @@ pub(crate) async fn check(
             ));
         }
     }
+    if let Some(field) = &step.preconditions.field {
+        let source = match &found {
+            Some(node) => {
+                super::field_state::check_identity(state, recorders, field, node.backend_node_id)
+                    .await
+            }
+            None => Err("field_identity_changed"),
+        };
+        if source.is_err() {
+            return Err(stale(command,"field",Value::Null,"The native target document, frame or field changed. Nothing was pressed or typed; observe the page again."));
+        }
+    }
     let client = &state
         .browser
         .as_ref()

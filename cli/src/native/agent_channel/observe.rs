@@ -258,7 +258,13 @@ async fn observe(state: &mut DaemonState, recorders: &Recorders) -> Result<Value
             (&ax.role, &ax.name),
             page.document.as_deref(),
         );
-        candidates.push(candidate(&ref_id, backend_node_id, facts, &ax));
+        let mut listed = candidate(&ref_id, backend_node_id, facts, &ax);
+        if let Ok(field) =
+            super::field_state::identify(state, recorders, &page.session, backend_node_id).await
+        {
+            listed["field"] = json!(field);
+        }
+        candidates.push(listed);
     }
     let _ = client
         .send_command(
@@ -395,6 +401,9 @@ async fn resolve(state: &mut DaemonState, recorders: &Recorders, selector: &str)
     let matches = matches(state, &client, &page.session, selector).await;
     // A node of a child frame with a session of its own is named by that
     // frame, so a step resolves its ref in the right session.
+    let field = super::field_state::identify(state, recorders, &session, backend_node_id)
+        .await
+        .ok();
     let frame = (session != page.session)
         .then(|| {
             state
@@ -414,6 +423,9 @@ async fn resolve(state: &mut DaemonState, recorders: &Recorders, selector: &str)
         ),
     };
     let mut resolution = candidate(&ref_id, backend_node_id, &facts, &ax);
+    if let Some(field) = field {
+        resolution["field"] = json!(field);
+    }
     resolution["selector"] = json!(selector);
     resolution["matches"] = json!(matches.max(1));
     Some(resolution)
