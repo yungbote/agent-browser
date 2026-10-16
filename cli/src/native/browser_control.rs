@@ -13,6 +13,7 @@ use super::activity::InputSource;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::agent_channel::ceiling::Credential;
 use super::agent_channel::target::Recorders;
 use super::cdp::client::{CdpClient, PendingCommand};
 use super::input::{input_command, presses, stream_event, HeldInputs};
@@ -485,6 +486,17 @@ fn typing_stopped(
     )
 }
 
+/// What a run of agent keys types into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keys<'a> {
+    /// Chrome's own controls: the address bar and its shortcuts.
+    Browser,
+    /// The page's field that has focus, never a secret one (`secret_fields`).
+    Page,
+    /// A credential the person wrote, into fields of its origin only.
+    Credential(&'a Credential),
+}
+
 /// Where one human input batch goes: the owned window's native devices, or
 /// the page through its DevTools session.
 enum InputTarget<'a> {
@@ -570,7 +582,7 @@ impl BrowserControl {
     ) -> Result<(), CommandError> {
         let mut page_events = client.subscribe();
         let refusal = FocusedField::new(self.recorders.clone())
-            .refuses(client, session, event, &mut page_events)
+            .refuses(client, session, event, &mut page_events, None)
             .await;
         match refusal {
             None => Ok(()),
@@ -624,7 +636,7 @@ impl BrowserControl {
         client: &CdpClient,
         session: &str,
     ) -> Result<(), CommandError> {
-        self.agent_native_keys_for(events, interval, client, session, true)
+        self.agent_native_keys_for(events, interval, client, session, Keys::Page)
             .await
     }
 
@@ -639,8 +651,30 @@ impl BrowserControl {
         client: &CdpClient,
         session: &str,
     ) -> Result<(), CommandError> {
-        self.agent_native_keys_for(events, interval, client, session, false)
+        self.agent_native_keys_for(events, interval, client, session, Keys::Browser)
             .await
+    }
+
+    /// Keys typing a credential the person wrote (C-BS1-1): each goes only
+    /// into a field of the credential's origin, secret or not
+    /// (`ceiling::required`), and none is a paste, which would leave it on
+    /// the display's clipboard.
+    pub(crate) async fn agent_native_credential_keys(
+        &mut self,
+        events: &[Value],
+        interval: Duration,
+        credential: &Credential,
+        client: &CdpClient,
+        session: &str,
+    ) -> Result<(), CommandError> {
+        self.agent_native_keys_for(
+            events,
+            interval,
+            client,
+            session,
+            Keys::Credential(credential),
+        )
+        .await
     }
 
     async fn agent_native_keys_for(
@@ -649,10 +683,21 @@ impl BrowserControl {
         interval: Duration,
         client: &CdpClient,
         session: &str,
-        page_target: bool,
+        keys: Keys<'_>,
     ) -> Result<(), CommandError> {
         if let Some(error) = self.agent_error() {
             return Err(format!("{}: {}", error.code, error.message).into());
+        }
+        let credential = match keys {
+            Keys::Credential(credential) => Some(credential),
+            Keys::Page | Keys::Browser => None,
+        };
+        if credential.is_some()
+            && events
+                .iter()
+                .any(|event| event["eventType"] == "insertText")
+        {
+            return Err("browser_effect_refused: A credential is typed key by key, never pasted; nothing was typed.".into());
         }
         self.native_mouse
             .require_known()
@@ -660,7 +705,7 @@ impl BrowserControl {
         let display = self.display.clone().ok_or("No owned browser display")?;
         // Reserved Chrome controls need their exact shortcut, rather than
         // inheriting a prior agent keydown/gesture's held modifiers.
-        if !page_target && self.native_mouse.needs_release() {
+        if keys == Keys::Browser && self.native_mouse.needs_release() {
             self.native_mouse.release(&display).await?;
         }
         let strokes = motion::strokes(events);
@@ -688,13 +733,14 @@ impl BrowserControl {
             }
             // Read when the stroke is due, a whole interval after the one
             // before it went, so the page has taken what came before.
-            if page_target {
+            if keys != Keys::Browser {
                 if let Some(refusal) = focused
                     .refuses(
                         client,
                         session,
                         &events[stroke.events.start],
                         &mut page_events,
+                        credential,
                     )
                     .await
                 {

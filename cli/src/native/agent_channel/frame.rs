@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::ceiling::Ceiling;
+use super::ceiling::{Ceiling, Credential};
 use crate::native::theme::Theme;
 
 /// The one version of the channel this daemon serves.
@@ -129,6 +129,8 @@ pub(crate) struct Preconditions {
     #[serde(rename = "box")]
     pub(crate) bounds: Option<Bounds>,
     pub(crate) effects: Option<Ceiling>,
+    /// The step types a credential the person wrote, for this origin only.
+    pub(crate) credential: Option<Credential>,
 }
 
 /// A border box in viewport CSS pixels.

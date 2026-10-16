@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use super::ceiling::{key_interaction, Ceiling, Interaction};
+use super::ceiling::{key_interaction, Ceiling, Credential, Interaction};
 use super::frame::{Preconditions, Step};
 use crate::mcp::host_bound::{self, HostCall, HostFlags};
 
@@ -72,6 +72,9 @@ fn prepare_step(flags: &HostFlags, step: &Step) -> Result<PreparedStep, String> 
             step.op
         ));
     }
+    if let Some(credential) = &step.preconditions.credential {
+        carries_credential(&step.op, &step.arguments, credential)?;
+    }
     let judged = judge(&step.op, &step.arguments, read_only(&step.op))
         .map(|(interaction, target)| {
             required_preconditions(&step.preconditions, &target).map(|ceiling| Judged {
@@ -87,6 +90,26 @@ fn prepare_step(flags: &HostFlags, step: &Step) -> Result<PreparedStep, String> 
         preconditions: step.preconditions.clone(),
         judged,
     })
+}
+
+/// A credential (C-BS1-1) rides only a fill or type step, names its origin
+/// exactly as a page serializes its own, and holds only what keys type
+/// (`interaction::native_credential_events`). A refusal never names it.
+fn carries_credential(op: &str, arguments: &Value, credential: &Credential) -> Result<(), String> {
+    if !matches!(op, "agent_browser_fill" | "agent_browser_type") {
+        return Err("Only a fill or type step carries a credential.".into());
+    }
+    if !credential.names_an_exact_origin() {
+        return Err("A credential names its origin exactly as the page serializes its own: http or https, the host, and a port only when it is not the scheme's (https://shop.example).".into());
+    }
+    if arguments["text"]
+        .as_str()
+        .and_then(crate::native::interaction::native_credential_events)
+        .is_none()
+    {
+        return Err("A credential is typed key by key, so it holds only printable ASCII characters and spaces, and is not empty.".into());
+    }
+    Ok(())
 }
 
 /// Whether the profile's tool `op` only reads (its `readOnlyHint`).

@@ -46,6 +46,10 @@ impl Scripted {
 }
 
 impl Browser for Scripted {
+    fn conceal(&self, value: &str) {
+        self.values.register(value);
+    }
+
     fn redact(&self, value: &mut Value) {
         self.values.scrub_protocol(value);
     }
@@ -810,7 +814,7 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
     assert_eq!(data["catalog"], crate::mcp::host_bound::catalog_identity());
     assert!(data["catalog"].get("tools").is_none());
     assert_eq!(data["driverArtifactDigest"], DIGEST);
-    assert_eq!(data["features"], json!(["motion"]));
+    assert_eq!(data["features"], json!(["motion", "credential"]));
     assert_eq!(data["excludedOps"], json!(["agent_browser_run_playwright"]));
     assert_eq!(
         data["limits"],

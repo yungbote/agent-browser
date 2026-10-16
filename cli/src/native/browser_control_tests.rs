@@ -1807,7 +1807,80 @@ fn text_field() -> Value {
 
 fn password_field() -> Value {
     json!({ "kind": "field", "method": "post", "inputType": "password", "multiline": false,
-        "secret": true, "frame": false })
+        "secret": true, "frame": false, "documentOrigin": "https://shop.example" })
+}
+
+/// A credential the person wrote for its origin (C-BS1-1) goes key by key
+/// into that origin's secret field that has focus; for another origin it is
+/// refused before its first key; and a paste of it is refused before
+/// anything reaches the helper, whatever has focus.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credential_goes_key_by_key_into_its_origins_secret_field_only() {
+    use super::super::agent_channel::ceiling::Credential;
+    use super::super::interaction::{native_credential_events, native_paste_events};
+    let (display, mut ops, _frames) = acknowledging_display();
+    let browser = Browser::typing_into(vec![Some(password_field())]).await;
+    let mut control = BrowserControl {
+        display: Some(display),
+        ..BrowserControl::default()
+    };
+    let own = Credential {
+        origin: "https://shop.example".into(),
+    };
+    let other = Credential {
+        origin: "https://evil.example".into(),
+    };
+    // nosecret: a synthetic credential.
+    let credential = "hunter2 b@ttery";
+    let keys = native_credential_events(credential).unwrap();
+    control
+        .agent_native_credential_keys(&keys, motion::KEY_INTERVAL, &own, &browser.client, "page")
+        .await
+        .unwrap();
+    let mut sent = 0;
+    while let Ok(request) = ops.try_recv() {
+        assert_ne!(request["events"][0]["eventType"], "insertText");
+        sent += 1;
+    }
+    assert_eq!(sent, credential.chars().count(), "one request per key");
+    let refused = control
+        .agent_native_credential_keys(&keys, motion::KEY_INTERVAL, &other, &browser.client, "page")
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .error
+            .starts_with("browser_effect_refused: What has focus is not a field of the origin"),
+        "{}",
+        refused.error
+    );
+    assert!(ops.try_recv().is_err(), "nothing reached the helper");
+    let pasted = control
+        .agent_native_credential_keys(
+            &native_paste_events(credential),
+            motion::KEY_INTERVAL,
+            &own,
+            &browser.client,
+            "page",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        pasted
+            .error
+            .starts_with("browser_effect_refused: A credential is typed key by key, never pasted"),
+        "{}",
+        pasted.error
+    );
+    assert!(!pasted.error.contains(credential));
+    assert!(ops.try_recv().is_err(), "nothing reached the helper");
+    // Without its credential the same field takes nothing, as before.
+    assert!(control
+        .agent_native_keys(&keys, motion::KEY_INTERVAL, &browser.client, "page")
+        .await
+        .is_err());
+    assert!(ops.try_recv().is_err());
 }
 
 /// The agent never types into a secret field that has focus: text, a paste

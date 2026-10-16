@@ -23,6 +23,7 @@ mod sign_in;
 #[path = "window_actions.rs"]
 mod window_actions;
 pub(crate) const OBSERVATION_REQUIRED: &str = window_actions::OBSERVATION_REQUIRED;
+use super::agent_channel::ceiling::Credential;
 use super::cdp::chrome::{prepare_nss_home, LaunchOptions, Stop};
 use super::cdp::client::CdpClient;
 use super::cdp::types::{
@@ -6702,16 +6703,20 @@ async fn handle_fill(cmd: &Value, state: &mut DaemonState) -> Result<Value, Comm
             return Ok(json!({ "filled": selector }));
         }
     }
-    fill_field(state, selector, value).await
+    let credential = super::secret_fields::credential(cmd);
+    fill_field(state, selector, value, credential.as_ref()).await
 }
 
 /// Fills a field: in the owned window as a person does (pointer, click,
 /// select-all, keys; `interaction::native_fill`), reporting a field that
 /// ended up holding other text than `value`; otherwise through DevTools.
+/// A credential the person wrote goes key by key into fields of its origin
+/// only.
 async fn fill_field(
     state: &mut DaemonState,
     selector: &str,
     value: &str,
+    credential: Option<&Credential>,
 ) -> Result<Value, CommandError> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
@@ -6734,6 +6739,7 @@ async fn fill_field(
         &state.ref_map,
         selector,
         value,
+        credential,
         &state.iframe_sessions,
     )
     .await?;
@@ -6775,6 +6781,7 @@ async fn handle_type(cmd: &Value, state: &mut DaemonState) -> Result<Value, Comm
             &state.ref_map,
             selector,
             text,
+            super::secret_fields::credential(cmd).as_ref(),
             clear,
             key_interval(delay),
             &state.iframe_sessions,
@@ -9074,7 +9081,7 @@ async fn handle_clear(cmd: &Value, state: &mut DaemonState) -> Result<Value, Com
         .ok_or("Missing 'selector' parameter")?;
 
     if state.browser_control.lock().await.has_native_display() {
-        let cleared = fill_field(state, selector, "").await?;
+        let cleared = fill_field(state, selector, "", None).await?;
         if cleared["dialogOpened"] == true {
             return Ok(json!({ "cleared": selector, "dialogOpened": true }));
         }
@@ -10974,7 +10981,7 @@ async fn execute_subaction(
                 .and_then(|v| v.as_str())
                 .ok_or("Missing 'value' for fill subaction")?;
             let selector = selector.to_owned();
-            Ok(fill_field(state, &selector, value).await?)
+            Ok(fill_field(state, &selector, value, None).await?)
         }
         "check" => {
             let clicked = interaction::check(

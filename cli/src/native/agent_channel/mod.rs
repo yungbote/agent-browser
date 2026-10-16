@@ -51,8 +51,10 @@ use crate::native::stream::IdleActivity;
 pub(crate) const ACTION: &str = "ambit_browser_agent";
 
 /// What this daemon adds to the operations it runs: the motion layer's
-/// glide, key cadence, per-sample interruption and end-of-travel hit test.
-pub(crate) const FEATURES: &[&str] = &["motion"];
+/// glide, key cadence, per-sample interruption and end-of-travel hit test;
+/// and a fill or type step's `credential` precondition (C-BS1-1), which a
+/// daemon without it refuses with the whole frame.
+pub(crate) const FEATURES: &[&str] = &["motion", "credential"];
 
 /// Frames written and unanswered that the toolbox allows.
 const MAX_IN_FLIGHT: usize = 4;
@@ -187,6 +189,9 @@ pub(crate) trait Browser: Sync {
     fn custody_events(&self) -> Option<tokio::sync::broadcast::Receiver<(ChannelId, Value)>> {
         None
     }
+    /// A value the person wrote for the agent to type, a credential: from
+    /// now on every answer redacts it wherever it occurs.
+    fn conceal(&self, value: &str);
     fn redact(&self, _value: &mut Value) {}
     fn redact_step(&self, _op: &str, value: &mut Value) {
         self.redact(value);
@@ -716,6 +721,17 @@ impl Endpoint {
             }
             browser.fence_program(owner).await;
         }
+        // A credential is concealed as it arrives, whether or not its step
+        // is admitted or runs: no answer from now on carries it.
+        for step in frame
+            .steps
+            .iter()
+            .filter(|step| step.preconditions.credential.is_some())
+        {
+            if let Some(value) = step.arguments["text"].as_str() {
+                browser.conceal(value);
+            }
+        }
         let steps = match step::prepare(&session.flags, &frame.steps) {
             Ok(steps) => steps,
             Err(rejected) => {
@@ -784,8 +800,8 @@ impl Endpoint {
             step,
         };
         // The ledger keeps every result over its bound as a reference to
-        // the file it is written to now, and each step's arguments, so a
-        // recovering host can tell its steps apart.
+        // the file it is written to now, and each step's arguments, redacted
+        // as every answer is, so a recovering host can tell its steps apart.
         let steps: Vec<Value> = records.iter().map(StepRecord::to_json).collect();
         let references: Vec<Option<Value>> = steps
             .iter()
@@ -802,6 +818,7 @@ impl Endpoint {
             .map(|((step, reference), sent)| {
                 let mut step = step.clone();
                 step["arguments"] = sent.arguments.clone();
+                browser.redact(&mut step["arguments"]);
                 if let Some(reference) = reference {
                     step["result"] = reference.clone();
                 }

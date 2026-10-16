@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::ceiling::{self, TargetFacts};
+use super::ceiling::{self, Credential, TargetFacts};
 use super::frame::{Bounds, Preconditions};
 use super::step::{Judged, PreparedStep, Target};
 use crate::native::actions::DaemonState;
@@ -102,6 +102,7 @@ pub(crate) const FACTS: &str = r#"((el) => {
     facts.text = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     const view = el.ownerDocument.defaultView;
     facts.frameOrigin = view && view !== view.top ? el.ownerDocument.location.href : null;
+    facts.documentOrigin = el.ownerDocument.location.origin;
     return facts;
 })"#;
 
@@ -465,11 +466,15 @@ pub(crate) async fn check(
             input_type: None,
             multiline: false,
             secret: false,
+            document_origin: None,
         },
         |facts| facts.target.clone(),
     );
-    if !ceiling::admits(judged.ceiling, judged.interaction, &target) {
-        return Err(effect_refusal(command, judged, found.as_ref(), &target, client).await);
+    let credential = step.preconditions.credential.as_ref();
+    if !ceiling::admits(judged.ceiling, judged.interaction, &target, credential) {
+        return Err(
+            effect_refusal(command, judged, credential, found.as_ref(), &target, client).await,
+        );
     }
     Ok(found)
 }
@@ -517,10 +522,12 @@ async fn check_page(
 }
 
 /// The ceiling's refusal: what the target is, so the plan can stop with it
-/// or name it in a commit. A secret field's value is never reported.
+/// or name it in a commit. A secret field's value is never reported, nor is
+/// a credential's.
 async fn effect_refusal(
     command: &Value,
     judged: &Judged,
+    credential: Option<&Credential>,
     node: Option<&Node>,
     target: &TargetFacts,
     client: &CdpClient,
@@ -535,8 +542,14 @@ async fn effect_refusal(
     if target.secret {
         observed["secret"] = json!(true);
     }
-    let error = if target.secret && ceiling::required(judged.interaction, target).is_none() {
-        "The step would type into a secret field (a password, one-time code or payment field). No plan types into one; nothing was typed.".to_string()
+    let typable = ceiling::required(judged.interaction, target, credential).is_some();
+    let error = if let Some(credential) = credential.filter(|_| !typable) {
+        format!(
+            "The step's credential is for {}, and its target is not a field of that origin. Nothing was typed.",
+            credential.origin
+        )
+    } else if target.secret && !typable {
+        "The step would type into a secret field (a password, one-time code or payment field). No plan types into one without a credential the person wrote for its origin; nothing was typed.".to_string()
     } else {
         format!(
             "The step's target is outside the plan's `{}` effect ceiling. Nothing was pressed or typed; name it in a commit or change the plan.",

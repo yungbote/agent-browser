@@ -6,6 +6,12 @@
 //! focus is never sent, however focus got there (`FocusedField`, which
 //! `BrowserControl` asks before each key the agent sends).
 //!
+//! The one exception is a credential the person wrote for one origin
+//! (C-BS1-1, D205), which an agent channel step carries into its command
+//! (`CREDENTIAL_FIELD`): it goes key by key only into a field of that
+//! origin, secret or not, and every key of it is checked so
+//! (`ceiling::required`). Nothing of it is ever read back.
+//!
 //! A field is secret by the agent channel's own reading: `target::FACTS`,
 //! read in the channel's isolated world, whose recorder keeps a field secret
 //! once it was a password field. What a key does to it is judged as the
@@ -25,7 +31,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use super::actions::{CommandError, DaemonState};
-use super::agent_channel::ceiling::{self, Interaction, TargetFacts};
+use super::agent_channel::ceiling::{self, Credential, Interaction, TargetFacts};
 use super::agent_channel::target::{self, Recorders, FACTS, FOCUSED, WORLD};
 use super::cdp::client::CdpClient;
 use super::cdp::types::CdpEvent;
@@ -40,6 +46,15 @@ const UNREAD: &str = "browser_observation_stale";
 
 /// Frames within frames followed to the element that has focus.
 const MOST_FRAMES: usize = 8;
+
+/// The member of a host-bound command naming the credential it types, as
+/// the agent channel puts it there from its step's precondition.
+pub(crate) const CREDENTIAL_FIELD: &str = "credential";
+
+/// The credential `command` types, if it carries one.
+pub(crate) fn credential(command: &Value) -> Option<Credential> {
+    serde_json::from_value(command.get(CREDENTIAL_FIELD)?.clone()).ok()
+}
 
 /// What a host-bound command does with a field before it acts.
 enum FieldUse<'a> {
@@ -100,11 +115,22 @@ pub(crate) async fn named_field_refusal(command: &Value, state: &DaemonState) ->
     .await
     .ok()?;
     let recorders = state.browser_control.lock().await.recorders();
+    let credential = credential(command);
     let (code, error) = match element(client, &session, &object, &recorders).await {
-        Ok(facts) if !facts.secret => return None,
+        Ok(facts) if reads && !facts.secret => return None,
+        Ok(facts)
+            if !reads
+                && ceiling::required(Interaction::Type, &facts, credential.as_ref()).is_some() =>
+        {
+            return None
+        }
         Ok(_) if reads => (
             REFUSED,
             format!("'{selector}' is a password, one-time-code or payment field: what it holds is the person's and is never read."),
+        ),
+        Ok(_) if credential.is_some() => (
+            REFUSED,
+            format!("'{selector}' is not a field of {}, the origin the credential was written for. Nothing was done.", credential.map(|credential| credential.origin).unwrap_or_default()),
         ),
         Ok(_) => (
             REFUSED,
@@ -146,6 +172,9 @@ async fn element(
 pub(crate) enum KeyRefusal {
     /// The field that has focus is secret, and the key would type into it.
     Secret,
+    /// The key types a credential, and what has focus is not a field of the
+    /// credential's origin.
+    OutsideOrigin,
     /// A JavaScript dialog opened for the page: nothing in it answers, and
     /// keys would go to the dialog, until someone answers it.
     Dialog,
@@ -170,6 +199,9 @@ impl KeyRefusal {
             (Self::Secret, false) => {
                 return format!("{REFUSED}: The field that has focus is {SECRET}. The agent never types into one; nothing was typed.").into()
             }
+            (Self::OutsideOrigin, false) => {
+                return format!("{REFUSED}: What has focus is not a field of the origin the credential was written for; nothing was typed.").into()
+            }
             (Self::Unread(error), false) => {
                 return format!("{UNREAD}: The field that has focus could not be read ({error}), so nothing was typed. Observe the page again.").into()
             }
@@ -178,6 +210,9 @@ impl KeyRefusal {
             }
             (Self::ErrorPage(page), false) => return page.refused(),
             (Self::Secret, true) => format!("focus moved into {SECRET}"),
+            (Self::OutsideOrigin, true) => {
+                "focus moved out of the credential's origin's fields".to_string()
+            }
             (Self::ErrorPage(page), true) => {
                 format!("{} began showing, and agent input is refused on it", page.describe())
             }
@@ -255,18 +290,20 @@ impl FocusedField {
     }
 
     /// Why `event`, a keyboard event in the display helper's shape, must not
-    /// reach the field that has focus in `session`'s page; `None` when it
-    /// may. No key is pressed while the page shows Chrome's error page. An
-    /// event that cannot type is otherwise admitted without a reading. A
-    /// JavaScript dialog opening for the page, or the page beginning to load
-    /// another document, ends the reading: the page answers nothing until
-    /// the dialog is answered or the document commits.
+    /// reach the field that has focus in `session`'s page, typing
+    /// `credential` when the keys are one; `None` when it may. No key is
+    /// pressed while the page shows Chrome's error page. An event that
+    /// cannot type is otherwise admitted without a reading. A JavaScript
+    /// dialog opening for the page, or the page beginning to load another
+    /// document, ends the reading: the page answers nothing until the
+    /// dialog is answered or the document commits.
     pub(crate) async fn refuses(
         &mut self,
         client: &CdpClient,
         session: &str,
         event: &Value,
         events: &mut broadcast::Receiver<CdpEvent>,
+        credential: Option<&Credential>,
     ) -> Option<KeyRefusal> {
         let interaction = key_interaction(event)?;
         if let Some(page) = client.error_page(session) {
@@ -282,8 +319,12 @@ impl FocusedField {
             facts = self.facts(client, &page) => facts,
         };
         match facts {
-            Ok(facts) if ceiling::required(interaction, &facts).is_none() => {
-                Some(KeyRefusal::Secret)
+            Ok(facts) if ceiling::required(interaction, &facts, credential).is_none() => {
+                Some(if credential.is_some() {
+                    KeyRefusal::OutsideOrigin
+                } else {
+                    KeyRefusal::Secret
+                })
             }
             Ok(_) => None,
             Err(error) => Some(KeyRefusal::Unread(error)),
@@ -531,6 +572,7 @@ mod tests {
                             input_type: input_type.map(str::to_owned),
                             multiline,
                             secret: true,
+                            document_origin: None,
                         })
                     })
             })
@@ -547,7 +589,7 @@ mod tests {
         ] {
             let refused = targets
                 .iter()
-                .any(|target| ceiling::required(interaction, target).is_none());
+                .any(|target| ceiling::required(interaction, target, None).is_none());
             assert_eq!(refused, may_type(interaction), "{interaction:?}");
         }
     }

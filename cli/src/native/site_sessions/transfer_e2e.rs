@@ -1111,6 +1111,9 @@ async fn e2e_site_state_cleanup_failure_fences_actual_reconnect_and_retained_rel
 }
 
 impl crate::native::agent_channel::Browser for NativeFixture {
+    fn conceal(&self, value: &str) {
+        self.custody.conceal(value);
+    }
     async fn site_request(
         &self,
         channel: ChannelId,

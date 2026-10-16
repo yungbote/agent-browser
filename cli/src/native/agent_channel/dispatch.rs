@@ -93,6 +93,9 @@ impl DaemonBrowser {
             Dispatch::Agent { launch } => launch,
         };
         let mut command = step.call.command.clone();
+        if let Some(credential) = &step.preconditions.credential {
+            command[crate::native::secret_fields::CREDENTIAL_FIELD] = json!(credential);
+        }
         command[REQUEST_FIELD] = json!({ "namespace": frame.binding.namespace,
             "session": frame.binding.session,
             "captureDirectory": frame.directory.join("captures"),
@@ -412,6 +415,9 @@ impl Browser for DaemonBrowser {
 
     fn custody_events(&self) -> Option<tokio::sync::broadcast::Receiver<(ChannelId, Value)>> {
         Some(self.custody.subscribe())
+    }
+    fn conceal(&self, value: &str) {
+        self.custody.conceal(value);
     }
     fn redact(&self, value: &mut Value) {
         self.custody.scrub(value);

@@ -140,6 +140,12 @@ impl Custody {
             _lock: lock,
         }
     }
+    /// A value the person wrote for the agent to type (a credential): every
+    /// answer redacts it from now on, as it redacts site values.
+    pub(crate) fn conceal(&self, value: &str) {
+        self.context.values.register(value);
+    }
+
     pub(crate) fn scrub(&self, value: &mut Value) {
         self.context.values.scrub_protocol(value);
     }

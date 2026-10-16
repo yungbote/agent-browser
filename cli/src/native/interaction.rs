@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 
 use super::actions::CommandError;
+use super::agent_channel::ceiling::Credential;
 use super::browser_control::BrowserControl;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
@@ -443,21 +444,31 @@ async fn click_field(
     }))
 }
 
-/// Keys that go after the field was clicked. Typing refused before its
-/// first key (a person's takeover, a secret field that took focus, an error
-/// page the click led to) is interrupted, not refused: the click happened.
+/// Keys that go after the field was clicked, typing `credential` when they
+/// are one. Typing refused before its first key (a person's takeover, a
+/// secret field that took focus, an error page the click led to) is
+/// interrupted, not refused: the click happened.
 async fn type_after_click(
     control: &Mutex<BrowserControl>,
     client: &CdpClient,
     session_id: &str,
     events: &[Value],
     interval: std::time::Duration,
+    credential: Option<&Credential>,
 ) -> Result<(), CommandError> {
-    let typed = control
-        .lock()
-        .await
-        .agent_native_keys(events, interval, client, session_id)
-        .await;
+    let mut control = control.lock().await;
+    let typed = match credential {
+        Some(credential) => {
+            control
+                .agent_native_credential_keys(events, interval, credential, client, session_id)
+                .await
+        }
+        None => {
+            control
+                .agent_native_keys(events, interval, client, session_id)
+                .await
+        }
+    };
     typed.map_err(|error| match error.error.split_once(": ") {
         Some(("browser_controlled_by_user", _)) => CommandError::with_data(
             "browser_operation_interrupted: The user took control of this browser after the field was clicked and before any text was typed. Inspect the page before continuing; do not replay the text.",
@@ -483,8 +494,9 @@ pub struct NativeFill {
 /// Fills a field as a person does in the owned window: the pointer travels
 /// to it and clicks it, a select-all chord takes what it held, and the value
 /// goes in key by key (a value over `motion::PASTE_ABOVE_CHARS` characters
-/// as one visible paste). The field is read back, never rewritten: a page
-/// that reformats, completes or refuses input shows in the result.
+/// as one visible paste; a credential always key by key, into fields of its
+/// origin only). The field is read back, never rewritten: a page that
+/// reformats, completes or refuses input shows in the result.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn native_fill(
     client: &CdpClient,
@@ -493,9 +505,14 @@ pub(crate) async fn native_fill(
     ref_map: &RefMap,
     selector_or_ref: &str,
     value: &str,
+    credential: Option<&Credential>,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<NativeFill, CommandError> {
     use super::browser_control::motion::KEY_INTERVAL;
+    let keys = match credential {
+        Some(_) => Some(native_credential_events(value).ok_or(CREDENTIAL_KEYS)?),
+        None => (!value.is_empty()).then(|| native_inserted_events(value)),
+    };
     let field = match click_field(
         client,
         control,
@@ -517,22 +534,23 @@ pub(crate) async fn native_fill(
             session_id,
             &native_key_chord_events("a", Some(2)),
             KEY_INTERVAL,
+            credential,
         )
         .await?;
-        if value.is_empty() {
+        if keys.is_none() {
             type_after_click(
                 control,
                 client,
                 session_id,
                 &native_key_chord_events("Backspace", None),
                 KEY_INTERVAL,
+                credential,
             )
             .await?;
         }
     }
-    if !value.is_empty() {
-        let events = native_inserted_events(value);
-        type_after_click(control, client, session_id, &events, KEY_INTERVAL).await?;
+    if let Some(keys) = keys {
+        type_after_click(control, client, session_id, &keys, KEY_INTERVAL, credential).await?;
     }
     let state = field_state(
         client,
@@ -552,7 +570,7 @@ pub(crate) async fn native_fill(
 /// travels to it and clicks it; with `clear`, a select-all chord and
 /// Backspace empty it, otherwise End (Control+End in a multi-line field)
 /// puts the caret after what it holds; then the text goes key by key, one
-/// key per `interval`.
+/// key per `interval` (a credential into fields of its origin only).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn native_type_into(
     client: &CdpClient,
@@ -561,11 +579,16 @@ pub(crate) async fn native_type_into(
     ref_map: &RefMap,
     selector_or_ref: &str,
     text: &str,
+    credential: Option<&Credential>,
     clear: bool,
     interval: std::time::Duration,
     iframe_sessions: &HashMap<String, String>,
 ) -> Result<ClickResult, CommandError> {
     use super::browser_control::motion::KEY_INTERVAL;
+    let keys = match credential {
+        Some(_) => native_credential_events(text).ok_or(CREDENTIAL_KEYS)?,
+        None => native_text_events(text),
+    };
     let field = match click_field(
         client,
         control,
@@ -588,6 +611,7 @@ pub(crate) async fn native_type_into(
                 session_id,
                 &native_key_chord_events("a", Some(2)),
                 KEY_INTERVAL,
+                credential,
             )
             .await?;
             type_after_click(
@@ -596,6 +620,7 @@ pub(crate) async fn native_type_into(
                 session_id,
                 &native_key_chord_events("Backspace", None),
                 KEY_INTERVAL,
+                credential,
             )
             .await?;
         } else {
@@ -606,20 +631,17 @@ pub(crate) async fn native_type_into(
                 session_id,
                 &native_key_chord_events("End", modifiers),
                 KEY_INTERVAL,
+                credential,
             )
             .await?;
         }
     }
-    type_after_click(
-        control,
-        client,
-        session_id,
-        &native_text_events(text),
-        interval,
-    )
-    .await?;
+    type_after_click(control, client, session_id, &keys, interval, credential).await?;
     Ok(ClickResult::default())
 }
+
+/// Why a credential cannot be typed: one of its characters takes a paste.
+const CREDENTIAL_KEYS: &str = "browser_effect_refused: A credential is typed key by key, so it holds only printable ASCII characters and spaces. Nothing was typed.";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn type_text(
@@ -835,6 +857,7 @@ pub(crate) async fn native_select_all(
         session_id,
         &native_key_chord_events("a", Some(2)),
         super::browser_control::motion::KEY_INTERVAL,
+        None,
     )
     .await?;
     if !field_state(client, &field.session_id, &field.object_id, "", |_| true)
@@ -1505,6 +1528,7 @@ pub(crate) async fn native_select_option(
                 session_id,
                 &native_key_chord_events("Home", Some(2)),
                 KEY_INTERVAL,
+                None,
             )
             .await?;
             let current = native_select_state(client, &element_session, &object_id).await?;
@@ -1519,6 +1543,7 @@ pub(crate) async fn native_select_option(
                         session_id,
                         &native_key_chord_events("ArrowDown", Some(2)),
                         KEY_INTERVAL,
+                        None,
                     )
                     .await?;
                 }
@@ -1529,6 +1554,7 @@ pub(crate) async fn native_select_option(
                         session_id,
                         &native_key_chord_events(" ", Some(2)),
                         KEY_INTERVAL,
+                        None,
                     )
                     .await?;
                 }
@@ -1545,7 +1571,7 @@ pub(crate) async fn native_select_option(
             if before.popup {
                 events.extend(native_key_chord_events("Enter", None));
             }
-            type_after_click(control, client, session_id, &events, KEY_INTERVAL).await?;
+            type_after_click(control, client, session_id, &events, KEY_INTERVAL, None).await?;
         }
     }
     let deadline = tokio::time::Instant::now() + FIELD_SETTLE;
@@ -2421,6 +2447,16 @@ pub(crate) fn native_inserted_events(text: &str) -> Vec<Value> {
     }
 }
 
+/// The keys that type a credential the person wrote, whatever its length,
+/// or `None` when it is empty or one of its characters is not a printable
+/// ASCII character or a space: a credential never goes in as a paste, which
+/// would leave it on the display's clipboard, and no key of it submits a
+/// form or moves focus.
+pub(crate) fn native_credential_events(text: &str) -> Option<Vec<Value>> {
+    (!text.is_empty() && text.chars().all(|ch| ch == ' ' || ch.is_ascii_graphic()))
+        .then(|| native_text_events(text))
+}
+
 /// The events of one visible paste of `text`, as a person pastes a value.
 pub(crate) fn native_paste_events(text: &str) -> Vec<Value> {
     vec![json!({ "type": "input_keyboard", "eventType": "insertText", "text": text })]
@@ -2544,6 +2580,26 @@ mod tests {
         );
         let accented = "é".repeat(9);
         assert_eq!(native_inserted_events(&accented), paste(&accented));
+    }
+
+    /// A credential goes in key by key whatever its length, never as a
+    /// paste: one with a character no key types, a control character that
+    /// would submit or move focus, or nothing at all has no keys.
+    #[test]
+    fn a_credential_is_keys_only() {
+        let long = "correct horse b@ttery staple 42!";
+        let keys = native_credential_events(long).unwrap();
+        assert_eq!(keys, native_text_events(long));
+        assert!(keys.iter().all(|event| event["eventType"] != "insertText"));
+        assert_eq!(
+            keys.iter()
+                .filter(|event| event["eventType"] == "keyDown")
+                .count(),
+            long.chars().count()
+        );
+        for text in ["", "pässwort", "€", "line\nbreak", "tab\tbed", "cr\r", "🔑"] {
+            assert_eq!(native_credential_events(text), None, "{text:?}");
+        }
     }
 
     /// The address bar takes a URL as a person enters one, whatever its

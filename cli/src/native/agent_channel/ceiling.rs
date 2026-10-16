@@ -2,9 +2,11 @@
 //! "Ceiling"): whether a step may act on its target under the ceiling its
 //! plan holds. The daemon judges targets, from what the target structurally
 //! is (`TargetFacts`, read through the DOM in an isolated world); the host
-//! judges operations and origins. The classifier is structural, so its
-//! coverage is a measured rate: JavaScript-driven links, `role=button`
-//! elements and routers that post through `fetch` are its known misses.
+//! judges operations and origins, and the daemon holds a credential the
+//! person wrote to the origin the host named for it. The classifier is
+//! structural, so its coverage is a measured rate: JavaScript-driven links,
+//! `role=button` elements and routers that post through `fetch` are its
+//! known misses.
 
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +108,36 @@ pub(crate) struct TargetFacts {
     /// A secret field: a password, a one-time code or a payment field.
     #[serde(default)]
     pub(crate) secret: bool,
+    /// The origin of the document it belongs to, as that document
+    /// serializes its own (`location.origin`).
+    #[serde(default)]
+    pub(crate) document_origin: Option<String>,
+}
+
+/// A credential the person wrote for one origin (C-BS1-1, D205): a step
+/// that types it puts it only into a field of that origin's documents, and
+/// it is the only typing a secret field takes. The step's text is its
+/// value; the precondition names only where it may go.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Credential {
+    pub(crate) origin: String,
+}
+
+impl Credential {
+    /// Whether its origin is exactly how a page serializes its own: http or
+    /// https, the host, and a port only when it is not the scheme's.
+    pub(crate) fn names_an_exact_origin(&self) -> bool {
+        url::Url::parse(&self.origin).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.origin().ascii_serialization() == self.origin
+        })
+    }
+
+    /// Whether `target` is a field of its origin's documents.
+    fn admits(&self, target: &TargetFacts) -> bool {
+        target.kind == Kind::Field && target.document_origin.as_deref() == Some(&self.origin)
+    }
 }
 
 impl TargetFacts {
@@ -128,19 +160,24 @@ impl TargetFacts {
     }
 }
 
-/// The weakest ceiling that admits `interaction` on `target`, or `None` when
-/// none does: nothing types into a secret field, under any ceiling.
-pub(crate) fn required(interaction: Interaction, target: &TargetFacts) -> Option<Ceiling> {
+/// The weakest ceiling that admits `interaction` on `target`, typing with
+/// `credential` when the step carries one, or `None` when none does: a
+/// secret field takes typing from nothing but a credential of its origin.
+pub(crate) fn required(
+    interaction: Interaction,
+    target: &TargetFacts,
+    credential: Option<&Credential>,
+) -> Option<Ceiling> {
     use Ceiling::{Commit, Fill, Read};
     Some(match interaction {
         Interaction::Rest | Interaction::Navigate => Read,
         Interaction::Transfer | Interaction::OtherKey => Commit,
-        Interaction::Type => return typing(target),
+        Interaction::Type => return typing(target, credential),
         Interaction::Enter if target.kind == Kind::Field && target.multiline => {
-            return typing(target)
+            return typing(target, credential)
         }
         Interaction::Space if target.kind == Kind::Field && !target.checkable() => {
-            return typing(target)
+            return typing(target, credential)
         }
         Interaction::Press | Interaction::Enter | Interaction::Space => match target.kind {
             Kind::Link | Kind::Disclosure | Kind::Tab => Read,
@@ -156,11 +193,15 @@ pub(crate) fn required(interaction: Interaction, target: &TargetFacts) -> Option
     })
 }
 
-/// Typing into `target`: its form's fields under a GET form are a search a
-/// plan may make while reading; any other field that is not secret needs
-/// `fill`; typing where no field has focus needs `commit`, since a page's
-/// key handlers may do anything.
-fn typing(target: &TargetFacts) -> Option<Ceiling> {
+/// Typing into `target`: a credential needs `fill` and a field of its
+/// origin, secret or not; without one, nothing types into a secret field,
+/// its form's fields under a GET form are a search a plan may make while
+/// reading, any other field needs `fill`, and typing where no field has
+/// focus needs `commit`, since a page's key handlers may do anything.
+fn typing(target: &TargetFacts, credential: Option<&Credential>) -> Option<Ceiling> {
+    if let Some(credential) = credential {
+        return credential.admits(target).then_some(Ceiling::Fill);
+    }
     if target.secret {
         return None;
     }
@@ -171,9 +212,15 @@ fn typing(target: &TargetFacts) -> Option<Ceiling> {
     })
 }
 
-/// Whether `ceiling` admits `interaction` on `target`.
-pub(crate) fn admits(ceiling: Ceiling, interaction: Interaction, target: &TargetFacts) -> bool {
-    required(interaction, target).is_some_and(|required| required <= ceiling)
+/// Whether `ceiling` admits `interaction` on `target`, typing with
+/// `credential` when the step carries one.
+pub(crate) fn admits(
+    ceiling: Ceiling,
+    interaction: Interaction,
+    target: &TargetFacts,
+    credential: Option<&Credential>,
+) -> bool {
+    required(interaction, target, credential).is_some_and(|required| required <= ceiling)
 }
 
 /// What a key does to the focused element: `key` as a step names it, with
@@ -214,8 +261,11 @@ mod tests {
             input_type: None,
             multiline: false,
             secret: false,
+            document_origin: Some(SHOP.into()),
         }
     }
+
+    const SHOP: &str = "https://shop.example";
 
     fn field(input_type: Option<&str>, method: Option<Method>) -> TargetFacts {
         TargetFacts {
@@ -228,7 +278,15 @@ mod tests {
     /// Exactly the ceilings that admit a step: the contract's table, one
     /// column per ceiling.
     fn admitted(interaction: Interaction, target: &TargetFacts) -> [bool; 3] {
-        [Read, Fill, Commit].map(|ceiling| admits(ceiling, interaction, target))
+        [Read, Fill, Commit].map(|ceiling| admits(ceiling, interaction, target, None))
+    }
+
+    /// The same table for a step typing a credential written for `origin`.
+    fn admitted_with(interaction: Interaction, target: &TargetFacts, origin: &str) -> [bool; 3] {
+        let credential = Credential {
+            origin: origin.into(),
+        };
+        [Read, Fill, Commit].map(|ceiling| admits(ceiling, interaction, target, Some(&credential)))
     }
 
     const ALL: [bool; 3] = [true, true, true];
@@ -377,7 +435,7 @@ mod tests {
             },
         ] {
             assert_eq!(admitted(Interaction::Type, &secret), NONE, "{secret:?}");
-            assert_eq!(required(Interaction::Type, &secret), None);
+            assert_eq!(required(Interaction::Type, &secret, None), None);
             // Space would type into it; Enter in a multiline one too.
             if !secret.checkable() {
                 assert_eq!(admitted(Interaction::Space, &secret), NONE);
@@ -394,6 +452,108 @@ mod tests {
             ..field(Some("password"), Some(Method::Post))
         };
         assert_eq!(admitted(Interaction::Enter, &password), COMMIT_ONLY);
+    }
+
+    /// A credential the person wrote goes only into a field of its origin,
+    /// secret or not, and only under `fill`: never into another origin's
+    /// field, a frame's document of another origin, a document whose origin
+    /// is unknown or opaque, or where no field has focus. What it does not
+    /// type is judged as without it.
+    #[test]
+    fn a_credential_types_only_into_a_field_of_its_origin_under_fill() {
+        let password = TargetFacts {
+            secret: true,
+            ..field(Some("password"), Some(Method::Post))
+        };
+        let code = TargetFacts {
+            secret: true,
+            input_type: Some("text".into()),
+            ..field(None, None)
+        };
+        let user = field(Some("text"), Some(Method::Post));
+        let search = field(Some("search"), Some(Method::Get));
+        for own in [&password, &code, &user, &search] {
+            assert_eq!(
+                admitted_with(Interaction::Type, own, SHOP),
+                FILL_UP,
+                "{own:?}"
+            );
+            assert_eq!(
+                admitted_with(Interaction::Space, own, SHOP),
+                FILL_UP,
+                "{own:?}"
+            );
+            for elsewhere in [
+                "https://evil.example",
+                "http://shop.example",
+                "https://shop.example:8443",
+                "https://login.shop.example",
+            ] {
+                assert_eq!(admitted_with(Interaction::Type, own, elsewhere), NONE);
+            }
+        }
+        for origin in [None, Some("null"), Some("https://evil.example")] {
+            let framed = TargetFacts {
+                document_origin: origin.map(str::to_owned),
+                ..password.clone()
+            };
+            assert_eq!(
+                admitted_with(Interaction::Type, &framed, SHOP),
+                NONE,
+                "{origin:?}"
+            );
+        }
+        for nowhere in [Kind::Other, Kind::Submit, Kind::Link] {
+            assert_eq!(
+                admitted_with(Interaction::Type, &target(nowhere), SHOP),
+                NONE
+            );
+        }
+        // Without its credential the same secret fields take nothing.
+        assert_eq!(admitted(Interaction::Type, &password), NONE);
+        assert_eq!(admitted(Interaction::Type, &code), NONE);
+        // Keys that do not type are judged as without a credential.
+        assert_eq!(admitted_with(Interaction::Navigate, &password, SHOP), ALL);
+        assert_eq!(
+            admitted_with(Interaction::Enter, &password, SHOP),
+            COMMIT_ONLY
+        );
+        assert_eq!(admitted_with(Interaction::Press, &password, SHOP), ALL);
+    }
+
+    #[test]
+    fn a_credential_names_an_origin_exactly_as_a_page_serializes_its_own() {
+        let exact = |origin: &str| {
+            Credential {
+                origin: origin.into(),
+            }
+            .names_an_exact_origin()
+        };
+        for origin in [
+            "https://shop.example",
+            "http://127.0.0.1:8443",
+            "http://[::1]:8080",
+            "https://xn--bcher-kva.example",
+        ] {
+            assert!(exact(origin), "{origin}");
+        }
+        for origin in [
+            "https://shop.example/",
+            "https://Shop.example",
+            "https://shop.example:443",
+            "http://shop.example:80",
+            "https://bücher.example",
+            "shop.example",
+            "https://user@shop.example",
+            "https://shop.example/login",
+            "https://shop.example?x=1",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "null",
+            "",
+        ] {
+            assert!(!exact(origin), "{origin}");
+        }
     }
 
     #[test]
