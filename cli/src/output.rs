@@ -1572,11 +1572,12 @@ With a URL, launches and navigates. If no protocol is provided, https://
 is automatically prepended. When the page registers WebMCP tools, successful
 navigation output tells you to run `agent-browser webmcp list`.
 
-In an owned window (AGENT_BROWSER_WINDOW_STREAM=1), navigation types
-in Chrome's address bar. Back, forward and reload use native shortcuts.
-Custody and interruption rules still apply; a busy or password-focused
-page does not block browser controls. Ordinary page typing retains its
-secret-field checks. Headless and external CDP use their existing adapter.
+In an owned window (AGENT_BROWSER_WINDOW_STREAM=1), navigation pastes
+the URL into Chrome's address bar. Back, forward and reload use native
+shortcuts. Custody and interruption rules still apply; a busy or
+password-focused page does not block browser controls. Ordinary page
+typing retains its secret-field checks. Headless and external CDP use
+their existing adapter.
 
 The `goto` and `navigate` aliases still require a URL.
 
@@ -1757,7 +1758,7 @@ This replaces any existing content in the field.
 
 In an owned window (AGENT_BROWSER_WINDOW_STREAM=1) the pointer travels
 to the field and clicks it, any text in it is selected, and the value
-is typed one key per 25 ms (over 64 characters, pasted at once). A
+is typed one key per 25 ms (over eight characters, pasted at once). A
 field whose own handlers left other text reports valueMatches: false
 with its value (never a password's); nothing rewrites it.
 
@@ -2044,7 +2045,7 @@ Subcommands:
   type <text>          Type text character-by-character with real
                        key events (keydown, keypress, keyup per char)
   inserttext <text>    Insert text without key events (like paste);
-                       in an owned window up to 64 characters are typed
+                       in an owned window up to eight characters are typed
                        with real keys and longer text is pasted
 
 Note: For key combos (Enter, Control+a), use the 'press' command

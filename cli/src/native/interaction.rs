@@ -2411,7 +2411,6 @@ pub(crate) fn native_text_events(text: &str) -> Vec<Value> {
     events
 }
 
-/// The events of one visible paste of `text`, as a person pastes a value.
 /// Text inserted as a person enters it: typed key by key, or one visible
 /// paste above `motion::PASTE_ABOVE_CHARS` characters.
 pub(crate) fn native_inserted_events(text: &str) -> Vec<Value> {
@@ -2422,19 +2421,18 @@ pub(crate) fn native_inserted_events(text: &str) -> Vec<Value> {
     }
 }
 
+/// The events of one visible paste of `text`, as a person pastes a value.
 pub(crate) fn native_paste_events(text: &str) -> Vec<Value> {
     vec![json!({ "type": "input_keyboard", "eventType": "insertText", "text": text })]
 }
 
-/// Chrome's address bar taking `url`: Control+L selects the address, the
-/// URL goes in, and Enter submits it. Chrome may select an inline history
-/// completion after the typed address. Delete removes that suffix; at the
-/// text's end with no completion it does nothing. Enter must submit the
-/// requested URL.
+/// Chrome's address bar taking `url` as a person enters one: Control+L
+/// selects the address, the whole URL arrives as one visible paste, and
+/// Enter submits it. Chrome never completes pasted text inline, so Enter
+/// submits exactly the requested URL.
 pub(crate) fn native_address_events(url: &str) -> Vec<Value> {
     let mut events = native_key_chord_events("l", Some(2));
-    events.extend(native_inserted_events(url));
-    events.extend(native_key_chord_events("Delete", None));
+    events.extend(native_paste_events(url));
     events.extend(native_key_chord_events("Enter", None));
     events
 }

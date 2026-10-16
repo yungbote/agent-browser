@@ -23,9 +23,13 @@ pub(crate) const REACHED_CSS_PX: f64 = 3.0;
 /// The time between two keys, far faster than a person types.
 pub(crate) const KEY_INTERVAL: Duration = Duration::from_millis(25);
 
-/// A fill value longer than this many characters arrives as one visible
-/// paste, the way a person enters it, instead of key by key.
-pub(crate) const PASTE_ABOVE_CHARS: usize = 64;
+/// A value longer than this many characters arrives as one visible paste,
+/// the way a person enters it, instead of key by key: a key costs 28.4 ms on
+/// the owned display (the interval plus the helper's acknowledgement,
+/// measured 2026-10-15), so eight keys (227 ms) stay within the longest
+/// travel (`LONGEST`) and nine would make typing the slowest visible motion,
+/// while a paste of any length costs about one key. A URL is always pasted.
+pub(crate) const PASTE_ABOVE_CHARS: usize = 8;
 
 /// One wheel notch in the helper's unit: it turns the X wheel one click per
 /// 100 of delta and keeps any remainder for the wheel's next event.
