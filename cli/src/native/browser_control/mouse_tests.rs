@@ -273,7 +273,8 @@ async fn lost_reset_receipt_retains_unknown_hold_and_fences_new_input() {
 /// page is shown at display (2x, 160 + 2y) for CSS point (x, y) in a
 /// 1280x640 viewport, and while its pointer realm is armed every native
 /// pointer event the helper performs over it comes back as the renderer's
-/// trusted report.
+/// trusted report. The browser's own popups (`Popup`) are windows of their
+/// own above it.
 #[cfg(target_os = "linux")]
 struct Fake {
     client: CdpClient,
@@ -281,6 +282,7 @@ struct Fake {
     page: Arc<StdMutex<Page>>,
     helper: Arc<StdMutex<Vec<(Instant, Value)>>>,
     window: Arc<StdMutex<Value>>,
+    popups: Arc<StdMutex<Vec<Popup>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -370,6 +372,28 @@ fn page_geometry() -> Value {
 fn window(x: i32) -> Value {
     json!({"id":1,"pid":1,"x":x,"y":0,"width":2560,"height":1440,"mapped":true,
         "focused":true,"overrideRedirect":false,"windowType":"normal"})
+}
+
+/// One of the browser's own popups, as the helper lists it: an
+/// override-redirect window above the browser's (a suggestion list, a menu,
+/// a tooltip). A suggestion list or a menu closes on Escape, which Chrome
+/// gives it before the page; `closes` false is one that stays.
+#[cfg(target_os = "linux")]
+struct Popup {
+    window: Value,
+    closes: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Popup {
+    /// A popup covering display pixels `(x, y)` to `(x + width, y + height)`.
+    fn at(x: i32, y: i32, width: u32, height: u32, closes: bool) -> Self {
+        Self {
+            window: json!({"id":40,"pid":1,"x":x,"y":y,"width":width,"height":height,"mapped":true,
+                "focused":false,"overrideRedirect":true,"windowType":"normal"}),
+            closes,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -555,8 +579,10 @@ impl Fake {
         let (display, peer, _frames) = DisplayClient::test_channel();
         let helper = Arc::new(StdMutex::new(Vec::new()));
         let window = Arc::new(StdMutex::new(self::window(0)));
+        let popups = Arc::new(StdMutex::new(Vec::<Popup>::new()));
         let helper_log = helper.clone();
         let helper_window = window.clone();
+        let helper_popups = popups.clone();
         let helper_page = page.clone();
         let helper_task = tokio::spawn(async move {
             let _frames = _frames;
@@ -570,10 +596,22 @@ impl Fake {
                     .unwrap()
                     .push((Instant::now(), request.clone()));
                 let data = match request["op"].as_str().unwrap() {
-                    "info" => json!({"width":2560,"height":1440,
-                        "windows":[helper_window.lock().unwrap().clone()]}),
+                    "info" => {
+                        let mut windows = vec![helper_window.lock().unwrap().clone()];
+                        windows.extend(
+                            helper_popups
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .map(|popup| popup.window.clone()),
+                        );
+                        json!({"width":2560,"height":1440,"windows":windows})
+                    }
                     "input" => {
                         for event in request["events"].as_array().unwrap() {
+                            if event["eventType"] == "keyDown" && event["key"] == "Escape" {
+                                helper_popups.lock().unwrap().retain(|popup| !popup.closes);
+                            }
                             if event["type"] == "input_mouse" {
                                 let _ = pointer_to.send((
                                     event["x"].as_f64().unwrap(),
@@ -608,6 +646,7 @@ impl Fake {
             page,
             helper,
             window,
+            popups,
             tasks: vec![browser, helper_task],
         }
     }
@@ -1028,6 +1067,112 @@ async fn a_press_is_refused_when_its_target_is_covered_at_the_end_of_travel() {
         .iter()
         .all(|(_, event)| event["eventType"] == "mouseMoved"));
     assert!(!control.needs_observation(), "nothing uncertain was sent");
+}
+
+/// The browser's own list left open over the press point (the suggestions
+/// Chrome shows under a field just typed into, over the field below it)
+/// would take the press instead of the page: it is closed with Escape once
+/// the pointer is there, and the button goes down on the page after. A
+/// popup elsewhere is left as it is, and no key is sent for it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_closes_the_browsers_own_list_over_its_point_before_the_button_goes_down() {
+    let fake = Fake::new().await;
+    let mut control = fake.control();
+    fake.place_pointer((100.0, 400.0)).await;
+    let keys = |fake: &Fake| {
+        fake.helper_inputs()
+            .into_iter()
+            .filter(|(_, event)| event["type"] == "input_keyboard")
+            .count()
+    };
+    fake.popups
+        .lock()
+        .unwrap()
+        .push(Popup::at(1600, 900, 400, 120, true));
+    assert!(!control
+        .agent_native_mouse(press(300.0, 200.0), &fake.client, "page", &["page"])
+        .await
+        .unwrap());
+    assert_eq!(keys(&fake), 0, "a list elsewhere takes no key");
+    assert_eq!(fake.popups.lock().unwrap().len(), 1);
+    control
+        .agent_native_mouse(
+            json!({"type":"mouseReleased","x":300.0,"y":200.0,"button":"left","buttons":0,"clickCount":1}),
+            &fake.client,
+            "page",
+            &["page"],
+        )
+        .await
+        .unwrap();
+
+    // Page point (600, 300) is display (1200, 760): under the list.
+    fake.popups.lock().unwrap()[0] = Popup::at(1000, 700, 400, 120, true);
+    fake.helper.lock().unwrap().clear();
+    assert!(!control
+        .agent_native_mouse(press(600.0, 300.0), &fake.client, "page", &["page"])
+        .await
+        .unwrap());
+    let inputs = fake.helper_inputs();
+    let escape = inputs
+        .iter()
+        .position(|(_, event)| event["eventType"] == "keyDown" && event["key"] == "Escape")
+        .expect("the list over the press point was closed with Escape");
+    assert_eq!(inputs[escape + 1].1["eventType"], "keyUp");
+    assert_eq!(inputs[escape + 1].1["key"], "Escape");
+    let pressed = inputs
+        .iter()
+        .position(|(_, event)| event["eventType"] == "mousePressed")
+        .expect("the button went down");
+    assert!(escape < pressed, "Escape before the press");
+    assert!(
+        inputs[..escape]
+            .iter()
+            .all(|(_, event)| event["eventType"] == "mouseMoved"),
+        "the pointer travelled there first"
+    );
+    assert_eq!(
+        (
+            inputs[pressed].1["x"].as_f64(),
+            inputs[pressed].1["y"].as_f64()
+        ),
+        (Some(1200.0), Some(760.0))
+    );
+    assert!(fake.popups.lock().unwrap().is_empty());
+    assert!(!control.needs_observation(), "nothing uncertain was sent");
+}
+
+/// A popup over the press point that does not close on Escape refuses the
+/// press as a page layer does: the button never goes down, and the refusal
+/// names the hit test.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_under_a_browser_window_that_stays_is_refused() {
+    let fake = Fake::new().await;
+    let mut control = fake.control();
+    fake.place_pointer((100.0, 400.0)).await;
+    fake.popups
+        .lock()
+        .unwrap()
+        .push(Popup::at(1000, 700, 400, 120, false));
+    let failure = control
+        .agent_native_mouse(press(600.0, 300.0), &fake.client, "page", &["page"])
+        .await
+        .unwrap_err();
+    assert!(
+        failure.error.starts_with("browser_observation_stale: "),
+        "{}",
+        failure.error
+    );
+    assert_eq!(
+        failure.data,
+        Some(json!({"precondition":"hitTest","observed":null}))
+    );
+    assert!(fake
+        .helper_inputs()
+        .iter()
+        .all(|(_, event)| event["eventType"] != "mousePressed"));
+    assert!(!control.native_mouse.needs_release(), "nothing is held");
 }
 
 /// The mapping is kept across commands while its page generation, window

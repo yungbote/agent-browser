@@ -17303,6 +17303,236 @@ async fn e2e_reused_launch_reconciles_theme_without_replacing_the_page() {
     assert_success(&control_test_command(&json!({"action":"close"}), &mut state).await);
 }
 
+/// The order form `e2e_native_fills_land_past_the_browsers_own_suggestion_lists`
+/// fills, stacked as most forms are (each field right under the one before),
+/// and the page it is sent to. The page records every key that reaches it.
+async fn start_suggestion_form_server() -> (String, tokio::task::JoinHandle<()>) {
+    const FORM: &str = r#"<!doctype html><title>Order</title><style>body{margin:0;font:16px sans-serif}form{padding:24px}label{display:block;margin-top:12px}input{display:block;width:280px;font-size:16px}</style><form method=post action=/sent><label>Name<input name=name></label><label>Email<input name=email type=email></label><label>Phone<input name=phone type=tel></label><label>Code<input id=nofocus name=code onmousedown="event.preventDefault()"></label><button>Send</button></form><script>window.keys=[];addEventListener('keydown',e=>keys.push(e.key),true)</script>"#;
+    const SENT: &str = "<!doctype html><title>Sent</title><p id=sent>Sent</p>";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                // The whole request, its form body included, before answering.
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some(end) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                let body = if request.starts_with(b"POST /sent ") {
+                    SENT
+                } else {
+                    FORM
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+/// Chrome lists the values a field was sent with under it while it is
+/// edited again, in a window of its own above the page, which it leaves open
+/// once the value is in. A person closes the list before clicking the field
+/// below it; a press there would otherwise reach Chrome's list (and put its
+/// value into the field above), and the field below would never take focus.
+/// Each of `AMBIT_E2E_FILL_REPS` (30) passes over a sent form fills its three
+/// fields, each right under a list the fill before it left open; every value
+/// lands in its own field and reads back, and the Escape that closes a list
+/// never reaches the page. A name typed short of the one Chrome lists keeps
+/// what was typed: closing the list accepts nothing. A field that refuses
+/// focus (its mousedown is cancelled) fails with a code the host can act on:
+/// it was clicked and nothing was typed. Prints `SUGGESTION_LISTS <json>` and writes it to
+/// `$AMBIT_FILL_EVIDENCE` when set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_native_fills_land_past_the_browsers_own_suggestion_lists() {
+    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY"]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    let (base, server) = start_suggestion_form_server().await;
+    let reps: usize = std::env::var("AMBIT_E2E_FILL_REPS")
+        .ok()
+        .and_then(|reps| reps.parse().ok())
+        .unwrap_or(30);
+    let fields = [
+        ("input[name=name]", "Ada Lovelace"),
+        ("input[name=email]", "ada@example.com"),
+        ("input[name=phone]", "555-0100"),
+    ];
+    let mut state = DaemonState::new();
+    async fn command(state: &mut DaemonState, command: Value) -> Value {
+        control_test_command(&command, state).await
+    }
+    // One sent form: Chrome keeps each field's value to list it later.
+    assert_success(&command(&mut state, json!({"action":"navigate","url":base})).await);
+    for (selector, value) in fields {
+        assert_success(
+            &command(
+                &mut state,
+                json!({"action":"fill","selector":selector,"value":value}),
+            )
+            .await,
+        );
+    }
+    assert_success(
+        &command(
+            &mut state,
+            json!({"action":"click","selector":"form button"}),
+        )
+        .await,
+    );
+    assert_success(&command(&mut state, json!({"action":"wait","selector":"#sent"})).await);
+    let display = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .display_client()
+        .expect("owned display");
+
+    let mut fills = Vec::new();
+    let mut lists_open = 0;
+    for rep in 0..reps {
+        assert_success(&command(&mut state, json!({"action":"navigate","url":base})).await);
+        for (index, (selector, value)) in fields.into_iter().enumerate() {
+            // The browser's own windows over the page before this fill.
+            let windows: Vec<Value> = display
+                .info()
+                .await
+                .unwrap()
+                .windows
+                .iter()
+                .filter(|window| window.mapped && window.override_redirect && window.width > 1)
+                .map(|window| {
+                    json!({"x":window.x,"y":window.y,"width":window.width,"height":window.height,
+                        "type":window.window_type})
+                })
+                .collect();
+            if index > 0 && !windows.is_empty() {
+                lists_open += 1;
+            }
+            let filled = command(
+                &mut state,
+                json!({"action":"fill","selector":selector,"value":value}),
+            )
+            .await;
+            fills.push(json!({"rep":rep,"selector":selector,"open":windows,
+                "success":filled["success"],"code":filled["code"],"error":filled["error"],
+                "valueMatches":filled["data"]["valueMatches"]}));
+        }
+        let landed = command(
+            &mut state,
+            json!({"action":"evaluate","script":"[...document.querySelectorAll('input[name=name],input[name=email],input[name=phone]')].map(field => field.value)"}),
+        )
+        .await;
+        fills.push(json!({"rep":rep,"landed":landed["data"]["result"]}));
+    }
+    // "Ada" lists "Ada Lovelace" over the email field.
+    assert_success(&command(&mut state, json!({"action":"navigate","url":base})).await);
+    let prefix_name = command(
+        &mut state,
+        json!({"action":"fill","selector":"input[name=name]","value":"Ada"}),
+    )
+    .await;
+    let prefix_lists = display
+        .info()
+        .await
+        .unwrap()
+        .windows
+        .iter()
+        .filter(|window| window.mapped && window.override_redirect && window.width > 1)
+        .count();
+    let prefix_email = command(
+        &mut state,
+        json!({"action":"fill","selector":"input[name=email]","value":"ada@example.com"}),
+    )
+    .await;
+    let prefix = command(
+        &mut state,
+        json!({"action":"evaluate","script":"[document.querySelector('input[name=name]').value, document.querySelector('input[name=email]').value]"}),
+    )
+    .await;
+    let keys = command(
+        &mut state,
+        json!({"action":"evaluate","script":"window.keys.filter(key => key === 'Escape').length"}),
+    )
+    .await;
+    let unfocused = command(
+        &mut state,
+        json!({"action":"fill","selector":"#nofocus","value":"1234"}),
+    )
+    .await;
+    let evidence = json!({"reps":reps,"listsOpenBeforeAFill":lists_open,
+        "escapesThePageSaw":keys["data"]["result"],"prefix":{"listsOpen":prefix_lists,
+        "fills":[prefix_name, prefix_email],"landed":prefix["data"]["result"]},"unfocused":unfocused,"fills":fills});
+    println!("SUGGESTION_LISTS {evidence}");
+    if let Ok(path) = std::env::var("AMBIT_FILL_EVIDENCE") {
+        std::fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+    }
+    let failed: Vec<&Value> = fills
+        .iter()
+        .filter(|fill| {
+            fill.get("selector").is_some()
+                && (fill["success"] != true || fill["valueMatches"] == false)
+        })
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} fills failed: {failed:#?}",
+        failed.len()
+    );
+    let expected = json!(fields.map(|(_, value)| value));
+    assert!(fills
+        .iter()
+        .filter_map(|fill| fill.get("landed"))
+        .all(|landed| *landed == expected));
+    assert!(
+        lists_open > 0,
+        "Chrome left no list open over a field: the case was not exercised"
+    );
+    assert_eq!(keys["data"]["result"], 0, "an Escape reached the page");
+    assert_eq!(
+        prefix["data"]["result"],
+        json!(["Ada", "ada@example.com"]),
+        "closing the list put none of its values in"
+    );
+    assert_error_code(&unfocused, "browser_operation_interrupted");
+    assert_eq!(
+        unfocused["data"],
+        json!({"executionStopped":true,"effectsMayHaveOccurred":true,"charactersTyped":0})
+    );
+    server.abort();
+}
+
 /// The motion lane's proof on a real Chrome, display helper and X server: a
 /// click, an eight-character fill typed key by key, a 20-character fill
 /// pasted, a drag and a scroll, then a person taking control during a
