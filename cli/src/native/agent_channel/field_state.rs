@@ -93,9 +93,12 @@ const READ: &str = r#"function(expected, request) {
     const own = get(Node.prototype, 'ownerDocument', this);
     if (own !== document || !get(Node.prototype, 'isConnected', this)) return {status:'unavailable', code:'field_identity_changed'};
     const tag = get(Element.prototype, 'localName', this);
-    if (request.kind === 'identity') return {status:'available', origin:globalThis.origin};
-    if (globalThis.origin !== expected.origin) return {status:'unavailable', code:'field_identity_changed'};
     if (typeof globalThis.__ambitSecret !== 'function') return {status:'unavailable', code:'field_recorder_unavailable'};
+    if (request.kind === 'identity') {
+        globalThis.__ambitSecret(this);
+        return {status:'available', origin:globalThis.origin};
+    }
+    if (globalThis.origin !== expected.origin) return {status:'unavailable', code:'field_identity_changed'};
     const credential = request.kind === 'credential';
     // Keep C-BS1-1's document URL-origin policy. Effective frame origin is
     // needed for ordinary srcdoc state, not authority to widen credentials.
@@ -700,6 +703,141 @@ mod tests {
         FieldExpectation::Text {
             value: value.into(),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires tool-owned sandboxed Chrome in the qualified workspace image"]
+    async fn e2e_shadow_field_sensitivity_mutations_stay_private() {
+        let site = Site::start().await;
+        let profile = tempfile::TempDir::new().unwrap();
+        let mut state = DaemonState::new();
+        let launched = execute_command(
+            &json!({"action":"launch", "headless":true,
+                "profile":profile.path().join("chrome").to_string_lossy()}),
+            &mut state,
+        )
+        .await;
+        assert_eq!(launched["success"], true);
+        let navigated =
+            execute_command(&json!({"action":"navigate", "url":site.origin}), &mut state).await;
+        assert_eq!(navigated["success"], true);
+        let recorders = Recorders::default();
+        let _plain = field(&state, &recorders, "#plain").await;
+        for (mode, attribute, sensitive, ordinary) in [
+            ("open", "type", "password", "text"),
+            ("closed", "type", "password", "text"),
+            ("open", "autocomplete", "one-time-code", "off"),
+            ("closed", "autocomplete", "one-time-code", "off"),
+        ] {
+            evaluate(&state, &format!("{{const host=document.createElement('div');document.body.append(host);const root=host.attachShadow({{mode:'{mode}'}});const input=document.createElement('input');root.append(input);globalThis.__nosecretShadowNode=input}}" )).await;
+            let browser = state.browser.as_ref().unwrap();
+            let page = browser.active_session_id().unwrap();
+            let resolved = browser
+                .client
+                .send_command(
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression":"globalThis.__nosecretShadowNode", "returnByValue":false,
+                    })),
+                    Some(page),
+                )
+                .await
+                .unwrap();
+            let described = browser
+                .client
+                .send_command(
+                    "DOM.describeNode",
+                    Some(json!({
+                        "objectId":resolved["result"]["objectId"],
+                    })),
+                    Some(page),
+                )
+                .await
+                .unwrap();
+            let identity = identify(
+                &state,
+                &recorders,
+                page,
+                described["node"]["backendNodeId"].as_i64().unwrap(),
+            )
+            .await
+            .unwrap();
+            let node = isolated_node(
+                &browser.client,
+                &recorders,
+                page,
+                &identity.frame_id,
+                identity.backend_node_id,
+            )
+            .await
+            .unwrap();
+            let response = browser.client.send_command("Runtime.callFunctionOn",Some(json!({
+                "objectId":node.object,
+                "functionDeclaration":format!("function(expected,request){{Element.prototype.setAttribute.call(this,'{attribute}','{sensitive}');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(this,request.value);Element.prototype.setAttribute.call(this,'{attribute}','{ordinary}');return ({READ}).call(this,expected,request)}}"),
+                "arguments":[{"value":identity},{"value":{"kind":"text","value":"nosecret-shadow-private"}}],
+                "returnByValue":true,
+            })),Some(page)).await.unwrap();
+            let result = &response["result"]["value"];
+            assert!(response.get("exceptionDetails").is_none());
+            eprintln!(
+                "D205_SHADOW_FIELD_PROOF {}",
+                json!({"mode":mode,"attribute":attribute,"status":result["status"],"kind":result["kind"],
+                    "hasRawValue":result.get("value").is_some(),
+                    "matchesPrivateFixture":result["value"] == "nosecret-shadow-private"})
+            );
+            assert_eq!(
+                result["code"], "field_sensitive",
+                "A {mode} shadow-root {attribute} mutation escaped sensitivity custody"
+            );
+            assert!(result.get("value").is_none());
+            // A fresh ordinary field in that same root remains readable,
+            // while the replaced private node cannot supply current proof.
+            let ordinary_value = format!(
+                "{}nosecret-shadow-end",
+                "x".repeat(2049 - "nosecret-shadow-end".len())
+            );
+            let replacement = browser.client.send_command("Runtime.callFunctionOn",Some(json!({
+                "objectId":node.object,
+                "functionDeclaration":"function(value){const input=Document.prototype.createElement.call(document,'input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,value);Element.prototype.replaceWith.call(this,input);return input}",
+                "arguments":[{"value":ordinary_value}],"returnByValue":false,
+            })),Some(page)).await.unwrap();
+            assert!(replacement.get("exceptionDetails").is_none());
+            let described = browser
+                .client
+                .send_command(
+                    "DOM.describeNode",
+                    Some(json!({
+                        "objectId":replacement["result"]["objectId"],
+                    })),
+                    Some(page),
+                )
+                .await
+                .unwrap();
+            let ordinary_field = identify(
+                &state,
+                &recorders,
+                page,
+                described["node"]["backendNodeId"].as_i64().unwrap(),
+            )
+            .await
+            .unwrap();
+            let ordinary_read =
+                read(&state, &recorders, &ordinary_field, &text(&ordinary_value)).await;
+            assert_eq!(ordinary_read["matches"], true);
+            assert_eq!(ordinary_read["value"], ordinary_value);
+            assert_eq!(
+                read(&state, &recorders, &identity, &text("nosecret")).await["status"],
+                "unavailable"
+            );
+            release(
+                &browser.client,
+                page,
+                replacement["result"]["objectId"].as_str().unwrap(),
+            )
+            .await;
+            release(&browser.client, page, &node.object).await;
+        }
+        close_current_browser(&mut state, crate::native::stream::ClosedReason::Closed).await;
     }
 
     #[tokio::test]

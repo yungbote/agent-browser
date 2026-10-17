@@ -54,11 +54,16 @@ const RECORDER: &str = r#"(() => {
             else for (const node of record.addedNodes) if (node.nodeType === 1) { note(node); scan(node); }
         }
     };
+    const options = { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['type', 'autocomplete'], attributeOldValue: true };
     const observer = new MutationObserver(consume);
-    observer.observe(document, { subtree: true, childList: true, attributes: true,
-        attributeFilter: ['type', 'autocomplete'], attributeOldValue: true });
+    observer.observe(document, options);
     globalThis.__ambitSecret = (el, mark = false) => {
         consume(observer.takeRecords());
+        // Document observers do not cross shadow boundaries. A closed root
+        // starts recording at its first native binding, not retroactively.
+        const root = Node.prototype.getRootNode.call(el);
+        if (root !== document) observer.observe(root, options);
         note(el);
         if (mark) seen.add(el);
         return seen.has(el);
