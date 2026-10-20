@@ -16921,6 +16921,64 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         );
     }
 
+    /// A fresh daemon launch makes its own empty profile, so every document
+    /// that profile will hold is known from its birth and a site's keys
+    /// settle; its relaunch keeps that knowledge. A profile with history
+    /// the launch never saw stays unknown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_daemon_launch_knows_every_document_of_its_new_profile() {
+        use super::super::cdp::chrome::launch_chrome;
+        use crate::native::site_sessions::storage::UNCLEARED;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Reports its endpoint as Chrome does, then waits to be stopped.
+        let chrome = dir.path().join("chrome");
+        fs::write(
+            &chrome,
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:9/devtools/browser/fixture' >&2\nexec sleep 60\n",
+        )
+        .unwrap();
+        fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).unwrap();
+        let site = "https://example.com";
+        let configuration = Arc::new(json!({}));
+        let launch = |profile: Option<String>| {
+            let mut options = LaunchOptions {
+                executable_path: Some(chrome.display().to_string()),
+                profile,
+                ..LaunchOptions::default()
+            };
+            DaemonState::new().prepare_private_profile(&mut options, &configuration, false);
+            options
+        };
+        let options = launch(None);
+        let prepared = options.site_profile.clone().unwrap();
+        let fresh = launch_chrome(options).await.unwrap();
+        assert!(Arc::ptr_eq(&fresh.site_profile(), &prepared));
+        assert_eq!(
+            fresh.site_profile().documents.settle_keys(site).await,
+            Ok(())
+        );
+        let relaunched = launch_chrome(fresh.relaunch_options().unwrap())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&relaunched.site_profile(), &prepared));
+        assert_eq!(
+            relaunched.site_profile().documents.settle_keys(site).await,
+            Ok(())
+        );
+        let history = dir.path().join("profile");
+        fs::create_dir(&history).unwrap();
+        let existing = launch_chrome(launch(Some(history.display().to_string())))
+            .await
+            .unwrap();
+        assert_eq!(
+            existing.site_profile().documents.settle_keys(site).await,
+            Err(UNCLEARED)
+        );
+    }
+
     #[test]
     fn test_effective_ca_cert_transitions_distinguish_omission_and_clear() {
         let mut state = DaemonState::new();
