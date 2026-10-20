@@ -2275,11 +2275,29 @@ fn commit_late_vault_value(scratch: &std::path::Path, store: &std::path::Path) -
         .arg(store)
         .output()
         .unwrap();
+    let result: Value = serde_json::from_slice(&committed.stdout)
+        .unwrap_or_else(|_| json!({"errorKind":"fixture_process_no_result"}));
     assert!(
         committed.status.success(),
-        "the synthetic runtime vault commit succeeded"
+        "synthetic runtime commit: {result}"
     );
-    serde_json::from_slice(&committed.stdout).unwrap()
+    result
+}
+
+fn vault_cli_profile(scratch: &std::path::Path) -> std::path::PathBuf {
+    scratch.join("cli-home/.agent-browser/namespaces/v/state/profile-host/profile")
+}
+
+#[test]
+fn vault_cli_profile_uses_the_native_namespace_state_root() {
+    let scratch = tempfile::tempdir().unwrap();
+    let env = EnvGuard::new(&["HOME", "AGENT_BROWSER_NAMESPACE"]);
+    env.set("HOME", scratch.path().join("cli-home").to_str().unwrap());
+    env.set("AGENT_BROWSER_NAMESPACE", "v");
+    assert_eq!(
+        vault_cli_profile(scratch.path()),
+        super::state::get_state_dir().join("profile-host/profile")
+    );
 }
 
 #[test]
@@ -2365,8 +2383,7 @@ async fn imported_vault_output_is_redacted(
         );
         let committed = commit_late_vault_value(
             scratch,
-            &scratch
-                .join("cli-home/.agent-browser/profile-host/profile")
+            &vault_cli_profile(scratch)
                 .join(profile_name)
                 .join("Login Data"),
         );
