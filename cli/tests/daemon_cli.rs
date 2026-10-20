@@ -403,9 +403,9 @@ fn a_batch_of_theme_changes_never_starts_a_daemon_or_sends_a_launch() {
     );
 }
 
-/// A profile command of the daemon for `fixture`, run as a browser host's
-/// private session runs it: the host role (or none), its own home.
-fn profile_command(fixture: &Fixture, host: bool, args: &[&str]) -> Output {
+/// A command of the daemon for `fixture` as a browser host's private
+/// session sends it: the host role (or none), its own home.
+fn host_command(fixture: &Fixture, host: bool, args: &[&str]) -> Command {
     let mut command = fixture.command(args);
     command.env("HOME", fixture.0.path().join("home"));
     if host {
@@ -413,7 +413,11 @@ fn profile_command(fixture: &Fixture, host: bool, args: &[&str]) -> Output {
     } else {
         command.env_remove("AMBIT_WORKSPACE_ROLE");
     }
-    Process(Some(command.spawn().unwrap())).finish()
+    command
+}
+
+fn profile_command(fixture: &Fixture, host: bool, args: &[&str]) -> Output {
+    Process(Some(host_command(fixture, host, args).spawn().unwrap())).finish()
 }
 
 /// What a browser host's adapter takes from a profile command (C-CD-P):
@@ -519,7 +523,18 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
         .expect("set AGENT_BROWSER_TEST_CHROME inside an isolated runtime");
     let host = Fixture::new();
     host.config(&serde_json::json!({ "executablePath": chrome }).to_string());
-    let run = |args: &[&str]| profile_command(&host, true, args);
+    // A host's browser runs in its owned window, as the managed profile
+    // requires; the daemon takes this environment from its first command.
+    let run = |args: &[&str]| {
+        let mut command = host_command(&host, true, args);
+        command
+            .env("AGENT_BROWSER_WINDOW_STREAM", "1")
+            .env("DISPLAY", "");
+        if let Ok(helper) = std::env::var("AGENT_BROWSER_DISPLAY_HELPER") {
+            command.env("AGENT_BROWSER_DISPLAY_HELPER", helper);
+        }
+        Process(Some(command.spawn().unwrap())).finish()
+    };
     let unit = host.0.path().join("unit.tar");
     let unit = unit.to_str().unwrap();
     let export = |args: &[&str]| -> Value {
