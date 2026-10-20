@@ -679,7 +679,7 @@ async fn credential_site() -> (
                     } else {
                         ""
                     };
-                    format!("{form}<script>window.credentialFixture={metadata};{script};{verify}</script>")
+                    format!("{form}<script>window.credentialFixture={metadata};window.vaultFixtureCanaries=['nosecret-acc','nosecret-prof'];{script};{verify}</script>")
                 } else {
                     String::new()
                 };
@@ -2125,13 +2125,47 @@ async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
 async fn imported_vault_output_is_redacted(
     scratch: &std::path::Path,
     unit: &std::path::Path,
+    profile_name: &str,
     url: &str,
     seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     std::fs::create_dir_all(scratch.join("cli-home")).unwrap();
     std::fs::create_dir_all(scratch.join("cli-sockets")).unwrap();
+    let source = scratch.join("source-profile");
+    std::fs::create_dir(&source).unwrap();
+    super::profile_host::unit::unpack(&mut std::fs::File::open(unit).unwrap(), &source, u32::MAX)
+        .unwrap();
+    if profile_name != "Default" {
+        std::fs::rename(source.join("Default"), source.join(profile_name)).unwrap();
+        let local_state = source.join("Local State");
+        let mut preferences: Value =
+            serde_json::from_slice(&std::fs::read(&local_state).unwrap()).unwrap();
+        preferences["profile"]["last_used"] = json!(profile_name);
+        preferences["profile"]["last_active_profiles"] = json!([profile_name]);
+        let cache = preferences["profile"]["info_cache"]
+            .as_object_mut()
+            .unwrap();
+        let profile = cache.remove("Default").unwrap();
+        cache.insert(profile_name.into(), profile);
+        std::fs::write(local_state, serde_json::to_vec(&preferences).unwrap()).unwrap();
+    }
+    // SQLite's own backup preserves Chrome's real schema and committed WAL.
+    // Only test setup invokes Python; the driver never starts a decrypt process.
+    let script = scratch.join("vault-stores.py");
+    std::fs::write(&script, include_str!("test_fixtures/vault-stores.py")).unwrap();
+    let prepared = std::process::Command::new("python3")
+        .arg(script)
+        .arg(&source)
+        .arg(profile_name)
+        .output()
+        .unwrap();
+    assert!(
+        prepared.status.success(),
+        "the synthetic stores were prepared"
+    );
     let imported = scratch.join("cli-unit.tar");
-    std::fs::copy(unit, &imported).unwrap();
+    super::profile_host::unit::pack(&source, &mut std::fs::File::create(&imported).unwrap())
+        .unwrap();
     vault_cli(
         scratch,
         &["profile", "import", "--archive", imported.to_str().unwrap()],
@@ -2145,10 +2179,13 @@ async fn imported_vault_output_is_redacted(
         r#"(async () => {{
       const field = document.forms[0].password;
       const password = field.value;
-      await fetch('/vault-observed?password=' + new URLSearchParams({{p:password}}).toString().slice(2));
-      return {{filled:password === {}, autofilled:field.matches(':autofill'), forms:[
-        password, encodeURIComponent(password), new URLSearchParams({{p:password}}).toString().slice(2),
-        Array.from(password, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(password)]}};
+      const passwords = [password, ...window.vaultFixtureCanaries];
+      for (const [i, value] of passwords.entries()) {{
+        await fetch('/vault-observed?' + new URLSearchParams({{i,password:value}}));
+      }}
+      return {{filled:password === {}, autofilled:field.matches(':autofill'), forms:passwords.flatMap(value => [
+        value, encodeURIComponent(value), new URLSearchParams({{p:value}}).toString().slice(2),
+        Array.from(value, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(value)])}};
     }})()"#,
         serde_json::to_string(VAULT_PASSWORD).unwrap()
     );
@@ -2161,14 +2198,25 @@ async fn imported_vault_output_is_redacted(
     vault_cli(scratch, &["close"]).await;
 
     let site_received = tokio::time::timeout(Duration::from_secs(8), async {
+        let expected = [VAULT_PASSWORD, "nosecret-acc", "nosecret-prof"];
+        let mut received = [false; 3];
         while let Some(path) = seen.recv().await {
             if let Some(query) = path.strip_prefix("/vault-observed?") {
                 let values: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
                     .into_owned()
                     .collect();
-                return values
-                    .get("password")
-                    .is_some_and(|value| value == VAULT_PASSWORD);
+                if let Some(index) = values
+                    .get("i")
+                    .and_then(|index| index.parse::<usize>().ok())
+                {
+                    if let Some(wanted) = expected.get(index) {
+                        received[index] =
+                            values.get("password").is_some_and(|value| value == wanted);
+                    }
+                }
+                if received.iter().all(|received| *received) {
+                    return true;
+                }
             }
         }
         false
@@ -2178,12 +2226,14 @@ async fn imported_vault_output_is_redacted(
     let marker = "[redacted credential]";
     let forms = evaluated["result"]["forms"].as_array();
     let eval_redacted = forms.is_some_and(|forms| {
-        forms.len() == 5
-            && forms[..4].iter().all(|value| value == marker)
-            && forms[4] == serde_json::to_string(marker).unwrap()
+        forms.len() == 15
+            && forms.chunks_exact(5).all(|forms| {
+                forms[..4].iter().all(|value| value == marker)
+                    && forms[4] == serde_json::to_string(marker).unwrap()
+            })
     });
     let network_redacted = requests["requests"].as_array().is_some_and(|requests| {
-        !requests.is_empty()
+        requests.len() == 3
             && requests.iter().all(|request| {
                 request["url"]
                     .as_str()
@@ -2192,7 +2242,8 @@ async fn imported_vault_output_is_redacted(
     });
     println!(
         "VAULT_OUTPUT {}",
-        json!({"freshProcess":true,"siteReceived":site_received,
+        json!({"profile":profile_name,"stores":3,"syntheticAccountStore":true,
+        "freshProcess":true,"siteReceived":site_received,
         "filled":evaluated["result"]["filled"],"autofilled":evaluated["result"]["autofilled"],
         "evalRedacted":eval_redacted,"networkRedacted":network_redacted})
     );
@@ -2343,7 +2394,16 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     );
     drop(state);
     std::fs::remove_dir_all(&first_home).unwrap();
-    imported_vault_output_is_redacted(&scratch, &unit, &url, &mut seen).await;
+    for (directory, profile) in [("d", "Default"), ("p", "Profile 1")] {
+        imported_vault_output_is_redacted(
+            &scratch.join(directory),
+            &unit,
+            profile,
+            &url,
+            &mut seen,
+        )
+        .await;
+    }
 
     // A fresh host: the unit carries the password store, and Chrome fills
     // the site's form from it for the person.
