@@ -74,9 +74,14 @@ impl Redaction {
         }
     }
 
+    /// An output no registered value can occur in, in any form, is left
+    /// as it is.
     pub(crate) fn scrub(&self, value: &mut Value) {
         let values = self.0.read().unwrap_or_else(|error| error.into_inner());
-        scrub(value, &forms_for_output(&values, longest_value(value)));
+        let forms = forms_for_output(&values, longest_value(value));
+        if !forms.is_empty() {
+            scrub(value, &forms);
+        }
     }
 
     /// A native response's envelope is protocol: its id, its outcome and its
@@ -442,9 +447,6 @@ fn longest_value(value: &Value) -> usize {
 /// position is examined, inside an earlier match too, and overlapping
 /// matches are masked as one span.
 fn text(value: &str, forms: &[Form<'_>]) -> String {
-    if forms.is_empty() {
-        return value.to_owned();
-    }
     // With no escape introducer, every spelling is its literal bytes.
     let literal = !value.contains(ESCAPES);
     if forms.iter().any(|form| {
