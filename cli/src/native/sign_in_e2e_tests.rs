@@ -2276,7 +2276,7 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path, password: &st
 // nosecret: a public synthetic value absent from all launch stores.
 const LATE_VAULT_PASSWORD: &str = "nosecret-late-native-store-17";
 
-async fn change_owned_chromes_password(scratch: &std::path::Path) -> Value {
+async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: &str) -> Value {
     // This profile was created by vault_cli in this fixture's private HOME.
     // The setup connection never goes through the daemon or its registry.
     let active = std::fs::read_to_string(vault_cli_profile(scratch).join("DevToolsActivePort"))
@@ -2293,7 +2293,7 @@ async fn change_owned_chromes_password(scratch: &std::path::Path) -> Value {
     let target = client
         .send_command(
             "Target.createTarget",
-            Some(json!({"url":"chrome://password-manager/passwords"})),
+            Some(json!({"url":"chrome://password-manager/passwords","hidden":true,"background":true})),
             None,
         )
         .await
@@ -2316,14 +2316,19 @@ async fn change_owned_chromes_password(scratch: &std::path::Path) -> Value {
           if (!api) return {{available:false}};
           const entries = (await api.getSavedPasswordList()).filter(entry => entry.username === 'fixture');
           if (entries.length !== 1) return {{available:true, entries:entries.length, changed:false}};
+          const expected = {};
           const changed = await new Promise(resolve => {{
             const finish = changed => {{ clearTimeout(deadline); api.onSavedPasswordsListChanged.removeListener(listener); resolve(changed); }};
             const listener = () => finish(true);
             const deadline = setTimeout(() => finish(false), 8000);
             api.onSavedPasswordsListChanged.addListener(listener);
-            api.changeCredential({{...entries[0],password:{}}}).catch(() => finish(false));
+            api.changeCredential({{...entries[0],password:expected}}).catch(() => finish(false));
           }});
-          return {{available:true, entries:entries.length, changed}};
+          const started = performance.now();
+          const details = await api.requestCredentialsDetails([entries[0].id]);
+          return {{available:true, entries:entries.length, changed,
+            nativeReadMatches:details.length === 1 && details[0].password === expected,
+            nativeReadMillis:performance.now() - started}};
         }})()"#,
         serde_json::to_string(LATE_VAULT_PASSWORD).unwrap()
     );
@@ -2340,7 +2345,30 @@ async fn change_owned_chromes_password(scratch: &std::path::Path) -> Value {
         .send_command("Target.closeTarget", Some(json!({"targetId":target})), None)
         .await
         .unwrap();
-    assert_eq!(result, json!({"available":true,"entries":1,"changed":true}));
+    let started = Instant::now();
+    let rows = super::profile_host::sqlite::rows(
+        &vault_cli_profile(scratch)
+            .join(profile_name)
+            .join("Login Data"),
+        "SELECT password_value FROM logins",
+    );
+    // nosecret: independently encoded basic-store ciphertext for the fixture.
+    let expected = b"v10\x84\xec\xcf\x4f\x08\x80\x5d\xeb\x91\xdf\xf1\xb6\xd7\xff\x15\x89\xa0\xc3\xc2\x34\x9b\x1f\xe4\x8c\x6d\x53\x6f\xd1\x26\x70\x88\xe2";
+    let has_expected = rows.as_ref().is_ok_and(|rows| {
+        rows.iter().any(|row| {
+            matches!(row.as_slice(), [super::profile_host::sqlite::Column::Blob(value)] if value.as_slice() == expected)
+        })
+    });
+    println!(
+        "VAULT_RUNTIME_FILE_READ {}",
+        json!({"readable":rows.is_ok(),"newValuePresent":has_expected,
+            "rows":rows.as_ref().ok().map(Vec::len),"readMicros":started.elapsed().as_micros()})
+    );
+    println!("VAULT_RUNTIME_NATIVE_READ {}", result);
+    assert_eq!(result["available"], true);
+    assert_eq!(result["entries"], 1);
+    assert_eq!(result["changed"], true);
+    assert_eq!(result["nativeReadMatches"], true);
     result
 }
 
@@ -2421,7 +2449,7 @@ async fn imported_vault_output_is_redacted(
             before["result"], true,
             "Chrome autofilled before the new store commit"
         );
-        let committed = change_owned_chromes_password(scratch).await;
+        let committed = change_owned_chromes_password(scratch, profile_name).await;
         println!("VAULT_RUNTIME_COMMIT {}", committed);
         println!("VAULT_RUNTIME_STAGE reopen_blank");
         vault_cli(scratch, &["open", "about:blank"]).await;
@@ -2516,7 +2544,9 @@ async fn imported_vault_output_is_redacted(
         "evalRedacted":eval_redacted,"agentRedacted":agent_redacted,"networkRedacted":network_redacted})
     );
     assert!(
-        site_received && evaluated["result"]["filled"] == true,
+        site_received
+            && evaluated["result"]["filled"] == true
+            && evaluated["result"]["autofilled"] == true,
         "the fresh daemon's Chrome autofilled the imported vault password"
     );
     assert!(
