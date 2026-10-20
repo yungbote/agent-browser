@@ -2997,6 +2997,87 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn managed_vault_registry_survives_site_custody_binding_and_private_program_connections()
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::json;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = socket.next().await {
+                        let command: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if let Some(id) = command.get("id") {
+                            let _ = socket
+                                .send(Message::Text(json!({"id":id,"result":{}}).to_string()))
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        let custody = crate::native::site_sessions::custody::Custody::new();
+        custody.conceal("nosecret-before-launch");
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("Default/Login Data");
+        std::fs::create_dir(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            store,
+            include_bytes!("../test_fixtures/profile-logins.sqlite"),
+        )
+        .unwrap();
+        let profile = RetainedChromeProfile::kept(directory.path().into());
+        crate::native::profile_host::vault::register_profile(
+            directory.path(),
+            &profile.disposition.values,
+        )
+        .unwrap();
+        let client = Arc::new(
+            super::super::client::CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap(),
+        );
+        client.bind_site_profile(profile.disposition.clone());
+        let mut before = json!("nosecret");
+        client.site_context().values.scrub(&mut before);
+        assert_eq!(
+            before, "[redacted credential]",
+            "the prelaunch vault was admitted"
+        );
+        custody
+            .browser_ready(client.clone(), Vec::new())
+            .await
+            .unwrap();
+        let mut output = json!(["nosecret", "nosecret-before-launch"]);
+        custody.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!(["[redacted credential]", "[redacted credential]"]),
+            "custody binding must retain both credential sources"
+        );
+        let mut cli = json!(["nosecret", "nosecret-before-launch"]);
+        client.site_context().values.scrub(&mut cli);
+        assert_eq!(cli, output, "CLI output has the same owner as the agent");
+        let operation = super::super::client::CdpClient::connect(&format!("ws://{address}"))
+            .await
+            .unwrap();
+        operation.publish_activity_as(&client);
+        let mut program = json!(["nosecret", "nosecret-before-launch"]);
+        operation.site_context().values.scrub(&mut program);
+        assert_eq!(
+            program, output,
+            "the private Program connection shares that owner"
+        );
+        operation.disconnect();
+        client.disconnect();
+        server.abort();
+    }
+
     fn retained_profile() -> RetainedChromeProfile {
         let path = std::env::temp_dir().join(format!(
             "agent-browser-retained-test-{}",
