@@ -1290,7 +1290,7 @@ async fn e2e_hand_back_quits_past_an_open_dialog_and_a_beforeunload_guard() {
         std::fs::read_to_string(logs.path().join(format!("{}.log", state.session_id)))
             .unwrap_or_default();
     assert!(
-        !session_log.contains("did not quit in time"),
+        !session_log.contains("did not quit on its own"),
         "{session_log}"
     );
 
@@ -1630,7 +1630,7 @@ async fn e2e_hand_back_with_a_busy_restored_tab_keeps_the_browser_and_its_tabs()
         "automation did not come back: {session_log}"
     );
     assert!(
-        !session_log.contains("did not quit in time"),
+        !session_log.contains("did not quit on its own"),
         "{session_log}"
     );
     // The restored form's own request carries the cookies the site set

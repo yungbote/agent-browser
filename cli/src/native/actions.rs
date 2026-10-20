@@ -1351,7 +1351,7 @@ impl DaemonState {
         match stop {
             Stop::Forced => session_log(
                 &self.session_id,
-                "the browser did not quit in time and was stopped; a recent sign-in may not be kept",
+                "the browser did not quit on its own; a recent sign-in may not be kept",
             ),
             Stop::Quit => profile_commands::after_graceful_stop(&self.session_id).await,
         }

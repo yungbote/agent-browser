@@ -77,7 +77,7 @@ impl Refusal {
                 "This driver removes no single site from a profile, so nothing was changed; retire the whole profile instead.".into()
             }
             Self::StopForced => {
-                "The browser did not quit in time and was stopped; its profile may be torn and was not exported."
+                "The browser did not quit on its own; its profile may be torn and was not exported."
                     .into()
             }
             Self::Failed(reason) => format!("The profile could not be kept: {reason}."),

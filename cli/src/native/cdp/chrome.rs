@@ -338,7 +338,7 @@ impl ChromeProcess {
     ///
     /// What has not exited by `deadline` is killed with its process group.
     /// Answers how the browser ended: only a browser whose every process
-    /// exited on its own has a whole profile (`Stop`).
+    /// exited on its own, its own with success, has a whole profile (`Stop`).
     pub(crate) async fn quit(mut self, deadline: tokio::time::Instant) -> Stop {
         // The window's end is this owner's choice, not a display failure.
         #[cfg(target_os = "linux")]
@@ -365,19 +365,20 @@ impl ChromeProcess {
     /// Wait up to `timeout` for the browser and every process of its tree to
     /// exit, then kill what remains. Chrome's main process can exit while
     /// its helpers (the network service, which writes cookies, among them)
-    /// still finish, so the quit is whole only once the whole group is gone.
-    /// Blocking.
+    /// still finish, so the quit is whole only once the whole group is gone,
+    /// and only when the browser itself exited with success: a browser a
+    /// signal or a failure ended may have left its profile torn. Blocking.
     fn wait_or_kill(&mut self, timeout: Duration) -> Stop {
         self.discontinue_audio();
         let start = std::time::Instant::now();
         loop {
             let exited = match self.child.try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
+                Ok(Some(status)) => Some(status.success()),
+                Ok(None) => None,
                 Err(_) => break,
             };
-            if exited && !self.tree_runs() {
-                return Stop::Quit;
+            if let Some(succeeded) = exited.filter(|_| !self.tree_runs()) {
+                return if succeeded { Stop::Quit } else { Stop::Forced };
             }
             if start.elapsed() >= timeout {
                 break;
@@ -444,11 +445,13 @@ impl ChromeProcess {
 /// How an owned browser ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// Every process of the browser exited on its own: its profile is whole.
+    /// Every process of the browser exited on its own, the browser's own
+    /// with success: its profile is whole.
     Quit,
     /// The browser, or a process of its tree, still ran at the deadline and
-    /// was killed: recent writes to its profile, such as a sign-in's cookies,
-    /// may be lost.
+    /// was killed, or a signal (a kill, a crash) or a failure ended it:
+    /// recent writes to its profile, such as a sign-in's cookies, may be
+    /// lost.
     Forced,
 }
 
