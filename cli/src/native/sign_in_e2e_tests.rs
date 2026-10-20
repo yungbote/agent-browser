@@ -2119,12 +2119,22 @@ async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
         .await
         .expect("the vault CLI command finished")
         .expect("the matching vault CLI runs");
-    assert!(output.status.success(), "the vault CLI command succeeded");
     let response: Value =
         serde_json::from_slice(&output.stdout).expect("the vault CLI answered one JSON envelope");
+    let code = response["code"]
+        .as_str()
+        .filter(|code| {
+            code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        })
+        .unwrap_or("no_native_code");
     assert!(
-        response["success"] == true,
-        "the vault CLI answered success"
+        output.status.success() && response["success"] == true,
+        "the vault CLI action {} answered {code} with exit {:?}",
+        args[0],
+        output.status.code()
     );
     response["data"].clone()
 }
@@ -2413,7 +2423,9 @@ async fn imported_vault_output_is_redacted(
         );
         let committed = change_owned_chromes_password(scratch).await;
         println!("VAULT_RUNTIME_COMMIT {}", committed);
+        println!("VAULT_RUNTIME_STAGE reopen_blank");
         vault_cli(scratch, &["open", "about:blank"]).await;
+        println!("VAULT_RUNTIME_STAGE reopen_form");
         vault_cli(scratch, &["open", &format!("{url}?runtime")]).await;
         LATE_VAULT_PASSWORD
     } else {
