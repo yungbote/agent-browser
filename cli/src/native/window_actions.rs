@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 /// Explicit browser and tab management, which addresses no implicit active
-/// page: the window observation does not run for it.
+/// page: the window observation does not run for it. A browser host's
+/// profile custody is such management: it acts on the profile, and on the
+/// browser only to stop it.
 pub(super) fn explicit_browser_action(command: &Value) -> bool {
     matches!(
         command["action"].as_str(),
@@ -24,6 +26,9 @@ pub(super) fn explicit_browser_action(command: &Value) -> bool {
                 | "dialog"
         )
     ) || command["action"] == crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION
+        || command["action"]
+            .as_str()
+            .is_some_and(|action| super::profile_commands::ACTIONS.contains(&action))
 }
 
 /// A snapshot or screenshot is itself the observation every gate asks for.
