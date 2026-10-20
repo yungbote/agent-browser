@@ -2092,7 +2092,7 @@ async fn person_accepts_chromes_save_offer(
 /// conversation's profile, which the driver makes for one browser and
 /// throws away, refuses to save the same sign-in. The role is fixed per
 /// process, so each runs in its own, with a throwaway home.
-const VAULT_PASSWORD: &str = "nosecret café <&\" + 🚀";
+const VAULT_PASSWORD: &str = "nosecret café <&\" + \u{1f680}";
 
 /// The real CLI starts a fresh daemon with only the imported unit as its
 /// credential source. Its replies cross the same output boundary as MCP.

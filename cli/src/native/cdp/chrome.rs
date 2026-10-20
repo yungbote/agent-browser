@@ -2926,7 +2926,7 @@ mod tests {
         )
         .unwrap();
         launch.register_vault().unwrap();
-        let mut saved = serde_json::json!("nosecret café <&\" + 🚀");
+        let mut saved = serde_json::json!("nosecret café <&\" + \u{1f680}");
         values.scrub(&mut saved);
         assert_eq!(saved, "[redacted credential]");
     }

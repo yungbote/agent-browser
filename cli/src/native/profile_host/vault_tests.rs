@@ -15,7 +15,10 @@ fn vault_redaction_decodes_chromiums_basic_store_without_a_new_crypto_owner() {
     let ascii = record("c4a7bfae08f20ed052ae67b44537e583");
     let unicode = record("92b8ff0e2758750866bea4c61619567406dfeeeea2bc89725ec298eaf8e9cf5c");
     assert_eq!(vault::decode(&ascii).unwrap(), "nosecret");
-    assert_eq!(vault::decode(&unicode).unwrap(), "nosecret café <&\" + 🚀");
+    assert_eq!(
+        vault::decode(&unicode).unwrap(),
+        "nosecret café <&\" + \u{1f680}"
+    );
     assert_eq!(vault::decode(&[]).unwrap(), "");
 }
 
@@ -45,7 +48,7 @@ fn vault_redaction_registers_every_password_before_publishing_any_output() {
         record("92b8ff0e2758750866bea4c61619567406dfeeeea2bc89725ec298eaf8e9cf5c"),
     ];
     vault::register(records.iter().map(Vec::as_slice), &registry).unwrap();
-    let mut output = json!({"network": "password=nosecret+caf%C3%A9+%3C%26%22+%2B+%F0%9F%9A%80", "eval": "nosecret café <&\" + 🚀"});
+    let mut output = json!({"network": "password=nosecret+caf%C3%A9+%3C%26%22+%2B+%F0%9F%9A%80", "eval": "nosecret café <&\" + \u{1f680}"});
     registry.scrub(&mut output);
     let encoded = output.to_string();
     assert!(!encoded.contains("nosecret"));
@@ -82,7 +85,7 @@ fn vault_redaction_reads_committed_wal_blobs_without_changing_the_database() {
     .unwrap();
     let registry = Redaction::default();
     vault::register_profile(profile.path(), &registry).unwrap();
-    let mut values = json!(["nosecret", "nosecret café <&\" + 🚀"]);
+    let mut values = json!(["nosecret", "nosecret café <&\" + \u{1f680}"]);
     registry.scrub(&mut values);
     assert_eq!(
         values,
