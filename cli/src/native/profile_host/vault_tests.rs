@@ -128,3 +128,166 @@ fn vault_redaction_refuses_a_bad_database_or_symlink_and_accepts_an_empty_new_pr
         );
     }
 }
+
+/// Replaces the public one-block canary in the independent SQLite fixture.
+/// The replacement ciphertexts below were produced by OpenSSL, not the decoder.
+fn write_store(path: &std::path::Path, encrypted: &[u8]) {
+    let mut database = include_bytes!("../test_fixtures/profile-logins.sqlite").to_vec();
+    let original = record("c4a7bfae08f20ed052ae67b44537e583");
+    assert_eq!(encrypted.len(), original.len());
+    let at = database
+        .windows(original.len())
+        .position(|bytes| bytes == original)
+        .unwrap();
+    database[at..at + original.len()].copy_from_slice(encrypted);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, database).unwrap();
+}
+
+#[test]
+fn vault_redaction_admits_profile_and_account_stores_in_every_owned_profile() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, ciphertext, plaintext) in [
+        (
+            "Default/Login Data",
+            "c4a7bfae08f20ed052ae67b44537e583",
+            "nosecret",
+        ),
+        (
+            "Default/Login Data For Account",
+            "3e20baf9ba1ce721ce03a1383dc8082c",
+            "nosecret-acc",
+        ),
+        (
+            "Profile 1/Login Data",
+            "f6e214542bb2b0881cfbf2c26d49ddf1",
+            "nosecret-prof",
+        ),
+        (
+            "Personal vault/Login Data For Account",
+            "8fff212803b0c2173389025e08a8563a",
+            "nosecret-other",
+        ),
+    ] {
+        let encrypted = record(ciphertext);
+        assert_eq!(vault::decode(&encrypted).unwrap(), plaintext);
+        write_store(&root.path().join(path), &encrypted);
+    }
+    let registry = Redaction::default();
+    vault::register_profile(root.path(), &registry).unwrap();
+    let mut output = json!([
+        "nosecret",
+        "nosecret-acc",
+        "nosecret-prof",
+        "nosecret-other"
+    ]);
+    registry.scrub(&mut output);
+    assert_eq!(output, json!(vec!["[redacted credential]"; 4]));
+}
+
+#[test]
+fn vault_redaction_combines_committed_account_wal_with_other_profiles() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("Profile 7/Login Data For Account");
+    write_store(&store, &record("c4a7bfae08f20ed052ae67b44537e583"));
+    std::fs::write(
+        store.with_file_name("Login Data For Account-wal"),
+        include_bytes!("../test_fixtures/profile-logins.sqlite-wal"),
+    )
+    .unwrap();
+    let registry = Redaction::default();
+    vault::register_profile(root.path(), &registry).unwrap();
+    let mut output = json!(["nosecret", "nosecret café <&\" + \u{1f680}"]);
+    registry.scrub(&mut output);
+    assert_eq!(
+        output,
+        json!(["[redacted credential]", "[redacted credential]"])
+    );
+}
+
+#[test]
+fn vault_redaction_refuses_all_profiles_atomically_when_one_store_is_bad() {
+    for invalid_record in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        write_store(
+            &root.path().join("Default/Login Data"),
+            &record("c4a7bfae08f20ed052ae67b44537e583"),
+        );
+        let bad = root.path().join("Profile 9/Login Data For Account");
+        let mut encrypted = record("3e20baf9ba1ce721ce03a1383dc8082c");
+        encrypted[2] = b'1';
+        write_store(&bad, &encrypted);
+        if !invalid_record {
+            std::fs::write(&bad, b"nosecret corrupt account database").unwrap();
+        }
+        let registry = Redaction::default();
+        registry.register("nosecret-existing");
+        assert_eq!(
+            vault::register_profile(root.path(), &registry),
+            Err(vault::UNREADABLE)
+        );
+        let mut unchanged = json!(["nosecret", "nosecret-acc", "nosecret-existing"]);
+        registry.scrub(&mut unchanged);
+        assert_eq!(
+            unchanged,
+            json!(["nosecret", "nosecret-acc", "[redacted credential]"])
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_redaction_refuses_profile_store_and_sidecar_path_indirection() {
+    use std::os::unix::fs::symlink;
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_store(
+        &elsewhere.path().join("Login Data"),
+        &record("c4a7bfae08f20ed052ae67b44537e583"),
+    );
+    let parent = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), parent.path().join("linked-root")).unwrap();
+    assert_eq!(
+        vault::register_profile(&parent.path().join("linked-root"), &Redaction::default()),
+        Err(vault::UNREADABLE)
+    );
+    let root = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), root.path().join("Profile 2")).unwrap();
+    assert_eq!(
+        vault::register_profile(root.path(), &Redaction::default()),
+        Err(vault::UNREADABLE)
+    );
+    for basename in ["Login Data", "Login Data For Account"] {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let root = tempfile::tempdir().unwrap();
+            let store = root.path().join("Default").join(basename);
+            write_store(&store, &record("c4a7bfae08f20ed052ae67b44537e583"));
+            let linked = store.with_file_name(format!("{basename}{suffix}"));
+            if suffix.is_empty() {
+                std::fs::remove_file(&linked).unwrap();
+            }
+            symlink(elsewhere.path().join("Login Data"), &linked).unwrap();
+            assert_eq!(
+                vault::register_profile(root.path(), &Redaction::default()),
+                Err(vault::UNREADABLE),
+                "unsafe {basename}{suffix}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vault_redaction_preserves_chromes_runtime_singleton_links_and_unrelated_files() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        std::os::unix::fs::symlink("absent-runtime-target", root.path().join(name)).unwrap();
+    }
+    std::fs::write(root.path().join("Local State"), b"{}").unwrap();
+    std::fs::write(root.path().join("Last Version"), b"155.0.8059.84").unwrap();
+    std::fs::create_dir(root.path().join("ShaderCache")).unwrap();
+    write_store(
+        &root.path().join("Default/Login Data"),
+        &record("c4a7bfae08f20ed052ae67b44537e583"),
+    );
+    vault::register_profile(root.path(), &Redaction::default()).unwrap();
+}

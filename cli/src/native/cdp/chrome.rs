@@ -2956,6 +2956,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unreadable_secondary_or_account_vault_refuses_the_whole_managed_launch() {
+        for relative in [
+            "Default/Login Data For Account",
+            "Profile 1/Login Data",
+            "Profile 1/Login Data For Account",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let valid = directory.path().join("Default/Login Data");
+            std::fs::create_dir_all(valid.parent().unwrap()).unwrap();
+            let database = include_bytes!("../test_fixtures/profile-logins.sqlite");
+            std::fs::write(&valid, database).unwrap();
+            let store = directory.path().join(relative);
+            std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+            let mut unsupported = database.to_vec();
+            let at = unsupported
+                .windows(3)
+                .position(|bytes| bytes == b"v10")
+                .unwrap();
+            unsupported[at + 2] = b'1';
+            std::fs::write(store, unsupported).unwrap();
+            let profile = RetainedChromeProfile::kept(directory.path().into());
+            let values = profile.disposition.values.clone();
+            let launch = LaunchOptions {
+                executable_path: Some(directory.path().join("not-a-browser").display().to_string()),
+                retained_profile: Some(profile),
+                ..LaunchOptions::default()
+            };
+            assert_eq!(
+                launch_chrome_blocking(&launch, &AtomicBool::new(false))
+                    .err()
+                    .unwrap(),
+                "The managed browser vault cannot be read safely.",
+                "the whole launch refuses {relative} before executable discovery"
+            );
+            let mut output = serde_json::json!("nosecret");
+            values.scrub(&mut output);
+            assert_eq!(output, "nosecret", "no partial profile was admitted");
+        }
+    }
+
     fn retained_profile() -> RetainedChromeProfile {
         let path = std::env::temp_dir().join(format!(
             "agent-browser-retained-test-{}",
