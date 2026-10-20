@@ -241,15 +241,20 @@ fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<Form
                     let next = encoding.encode(previous);
                     (next != *previous && next.len() <= longest).then_some(next)
                 })
+                .map(move |encoded| (encoding, encoded))
             })
-            .filter(|encoded| encoded.len() <= longest && encoded != raw);
+            .filter(|(_, encoded)| encoded.len() <= longest && encoded != raw);
         // Values are distinct, so their texts are. Their encodings may
         // coincide (hex in either case of digits always does): each is
-        // matched once.
-        for encoded in encodings {
+        // kept once under each masking rule it falls under.
+        for (encoding, encoded) in encodings {
+            let credential = credential && encoding.spells_text();
             let digest: [u8; 32] = Sha256::digest(encoded.as_bytes()).into();
-            if unique.insert((encoded.len(), digest)) {
-                forms.push(Form::Encoded(encoded));
+            if unique.insert((credential, encoded.len(), digest)) {
+                forms.push(Form::Encoded {
+                    encoded,
+                    credential,
+                });
             }
         }
     }
@@ -261,17 +266,17 @@ fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<Form
 /// form-encoded.
 const ESCAPES: [char; 3] = ['%', '&', '+'];
 
-/// One form a registered value may take in an output.
+/// One form a registered value may take in an output. `credential` when it
+/// spells the text of a value the source knows is a credential.
 enum Form<'a> {
     /// Its text with each character as itself, percent-encoded (its UTF-8
     /// bytes, hex in either case) or an HTML character reference (decimal,
     /// hexadecimal or named), and each space also as `+`, mixed freely: as
     /// a URL, a form submission or a page writes it, and as the backend
-    /// masks it (`withoutBrowserSecrets`). `credential` when the source
-    /// knows the value is a credential.
+    /// masks it (`withoutBrowserSecrets`).
     Text { raw: &'a str, credential: bool },
     /// One whole-value encoding of it.
-    Encoded(String),
+    Encoded { encoded: String, credential: bool },
 }
 
 impl Form<'_> {
@@ -279,16 +284,18 @@ impl Form<'_> {
     fn shortest(&self) -> &str {
         match self {
             Self::Text { raw, .. } => raw,
-            Self::Encoded(encoded) => encoded,
+            Self::Encoded { encoded, .. } => encoded,
         }
     }
 
     /// Whether a match of this form `bytes` long inside longer text is the
-    /// value: a known credential's text at any length, any other form from
-    /// eight bytes. A shorter generic value, or any value's shorter
-    /// encoding, occurs by chance in prose, numbers and encoded payloads.
+    /// value: a known credential's text, however spelled, at any length;
+    /// any other form from eight bytes. A shorter generic value, or any
+    /// value's bytes written short as base64 or hex, occurs by chance in
+    /// prose, numbers and encoded payloads.
     fn masks_within(&self, bytes: usize) -> bool {
-        bytes >= 8 || matches!(self, Self::Text { credential, .. } if *credential)
+        let (Self::Text { credential, .. } | Self::Encoded { credential, .. }) = self;
+        bytes >= 8 || *credential
     }
 
     /// Where this form ends when it starts at `at` in `output`: its longest
@@ -296,7 +303,7 @@ impl Form<'_> {
     fn ends_at(&self, output: &str, at: usize) -> Option<usize> {
         match self {
             Self::Text { raw, .. } => spelled_at(output, at, raw),
-            Self::Encoded(encoded) => output[at..]
+            Self::Encoded { encoded, .. } => output[at..]
                 .starts_with(encoded.as_str())
                 .then(|| at + encoded.len()),
         }
@@ -318,6 +325,13 @@ enum Encoding {
 
 impl Encoding {
     const ALL: [Self; 4] = [Self::Base64, Self::Hex, Self::UpperHex, Self::Json];
+
+    /// Whether this encoding spells the value's text, escaping only some
+    /// characters (JSON), rather than writing its bytes in a dense alphabet
+    /// where a short run occurs by chance (base64, hex).
+    fn spells_text(self) -> bool {
+        matches!(self, Self::Json)
+    }
 
     fn encode(self, value: &str) -> String {
         match self {
@@ -441,9 +455,9 @@ fn longest_value(value: &Value) -> usize {
 
 /// `value` with each matching original span replaced by the marker: the whole
 /// value as soon as a form matches; within longer text as its form allows
-/// (`Form::masks_within`). Small generic storage settings and short
-/// encodings retain whole-value matching so they do not erase ordinary
-/// prose, numbers or encoded payloads. Every
+/// (`Form::masks_within`). Small generic storage settings and short base64
+/// or hex retain whole-value matching so they do not erase ordinary prose,
+/// numbers or encoded payloads. Every
 /// position is examined, inside an earlier match too, and overlapping
 /// matches are masked as one span.
 fn text(value: &str, forms: &[Form<'_>]) -> String {
@@ -981,7 +995,7 @@ mod tests {
     }
 
     /// A known credential's own text is masked at any length, spelled
-    /// literally or escaped. Its encodings follow every value's rule:
+    /// literally or escaped. Its base64 and hex follow every value's rule:
     /// masked whole, and inside longer text from eight bytes. The hex or
     /// base64 of a short credential is a few characters that occur by
     /// chance in numbers and in encoded payloads, such as a screenshot a
