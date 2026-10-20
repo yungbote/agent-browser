@@ -58,7 +58,8 @@ impl Refusal {
                 "Profile custody runs only on a browser host (AMBIT_WORKSPACE_ROLE=browser_host).".into()
             }
             Self::BrowserRunning => {
-                "A browser is running on this host's profile; it was not replaced.".into()
+                "A browser is running on this host's profile; nothing was replaced or exported."
+                    .into()
             }
             Self::Busy => "A person is signing in; the browser was left as it is.".into(),
             Self::ArchiveUnavailable => {

@@ -67,6 +67,11 @@ async fn export(cmd: &Value, state: &mut DaemonState) -> Result<Value, Refusal> 
         if close_current_browser(state, ClosedReason::Closed).await == Some(Stop::Forced) {
             return Err(Refusal::StopForced);
         }
+        // A Chrome this daemon does not run (another daemon's) still holds
+        // the profile: the stop left it running, so no checkpoint of it exists.
+        if host.held_by_chrome() {
+            return Err(Refusal::BrowserRunning);
+        }
     }
     let answer = tokio::task::spawn_blocking(move || host.export(&target))
         .await
