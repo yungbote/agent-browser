@@ -83,14 +83,16 @@ async fn export(cmd: &Value, state: &mut DaemonState) -> Result<Value, Refusal> 
 /// and whether that launch restores its last session: an installed unit
 /// carries no session, so the first launch restores only what Chrome keeps
 /// beside it, the session cookies, and no tab returns.
-pub(super) fn managed_profile() -> Option<(RetainedChromeProfile, bool)> {
+pub(super) fn managed_profile(
+    values: crate::native::site_sessions::redaction::Redaction,
+) -> Option<(RetainedChromeProfile, bool)> {
     let host = ProfileHost::of_this_host().ok()?;
     if !host.installed() {
         return None;
     }
     let profile = host.profile();
     let restore = !profile.join("Default").join("Sessions").exists();
-    Some((RetainedChromeProfile::kept(profile), restore))
+    Some((RetainedChromeProfile::kept(profile, values), restore))
 }
 
 /// After a graceful stop of the view's browser: packs the managed profile

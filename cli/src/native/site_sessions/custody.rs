@@ -114,6 +114,9 @@ impl Custody {
     pub(crate) fn files(&self) -> crate::native::playwright::files::StagedFiles {
         self.context.files.clone()
     }
+    pub(crate) fn values(&self) -> super::redaction::Redaction {
+        self.context.values.clone()
+    }
     pub(crate) fn new() -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
         Arc::new(Self {

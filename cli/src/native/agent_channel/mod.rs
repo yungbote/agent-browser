@@ -279,10 +279,11 @@ impl AgentChannels {
         session: &str,
         namespace: DaemonNamespace,
         state: Arc<tokio::sync::Mutex<crate::native::actions::DaemonState>>,
+        custody: Arc<crate::native::site_sessions::custody::Custody>,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint: Endpoint::new(Identity::of_daemon(session, namespace)),
-            browser: dispatch::DaemonBrowser::new(state),
+            browser: dispatch::DaemonBrowser::new(state, custody),
         })
     }
 

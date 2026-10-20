@@ -25,6 +25,12 @@ pub(crate) struct SiteProfileDisposition {
     uncleared: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 impl SiteProfileDisposition {
+    pub(crate) fn with_values(values: crate::native::site_sessions::redaction::Redaction) -> Self {
+        Self {
+            values,
+            ..Self::default()
+        }
+    }
     pub(crate) fn mark_uncleared(&self, site: &str) {
         self.uncleared
             .lock()
@@ -153,10 +159,13 @@ pub(crate) struct RetainedChromeProfile {
 
 impl RetainedChromeProfile {
     /// A browser host's managed profile, kept when its last owner drops it,
-    /// with a site custody of its own.
-    pub(crate) fn kept(path: PathBuf) -> Self {
+    /// sharing its daemon's output-value owner before vault admission.
+    pub(crate) fn kept(
+        path: PathBuf,
+        values: crate::native::site_sessions::redaction::Redaction,
+    ) -> Self {
         Self {
-            disposition: Arc::default(),
+            disposition: Arc::new(SiteProfileDisposition::with_values(values)),
             directory: Arc::new(BrowserDirectory {
                 path,
                 temporary: false,
@@ -2889,7 +2898,10 @@ mod tests {
         std::fs::write(&store, b"nosecret database still being initialized").unwrap();
         let launch = LaunchOptions {
             window_stream: true,
-            retained_profile: Some(RetainedChromeProfile::kept(directory.path().into())),
+            retained_profile: Some(RetainedChromeProfile::kept(
+                directory.path().into(),
+                Default::default(),
+            )),
             ..LaunchOptions::default()
         };
         assert!(
@@ -2908,7 +2920,7 @@ mod tests {
             include_bytes!("../test_fixtures/profile-logins.sqlite"),
         )
         .unwrap();
-        let profile = RetainedChromeProfile::kept(directory.path().into());
+        let profile = RetainedChromeProfile::kept(directory.path().into(), Default::default());
         let values = profile.disposition.values.clone();
         let launch = LaunchOptions {
             window_stream: true,
@@ -2945,7 +2957,10 @@ mod tests {
         std::fs::write(&store, database).unwrap();
         let launch = LaunchOptions {
             executable_path: Some(directory.path().join("not-a-browser").display().to_string()),
-            retained_profile: Some(RetainedChromeProfile::kept(directory.path().into())),
+            retained_profile: Some(RetainedChromeProfile::kept(
+                directory.path().into(),
+                Default::default(),
+            )),
             ..LaunchOptions::default()
         };
         assert_eq!(
@@ -2977,7 +2992,7 @@ mod tests {
                 .unwrap();
             unsupported[at + 2] = b'1';
             std::fs::write(store, unsupported).unwrap();
-            let profile = RetainedChromeProfile::kept(directory.path().into());
+            let profile = RetainedChromeProfile::kept(directory.path().into(), Default::default());
             let values = profile.disposition.values.clone();
             let launch = LaunchOptions {
                 executable_path: Some(directory.path().join("not-a-browser").display().to_string()),
@@ -3021,7 +3036,8 @@ mod tests {
                 });
             }
         });
-        let custody = crate::native::site_sessions::custody::Custody::new();
+        let state = crate::native::actions::DaemonState::new();
+        let custody = state.site_custody.clone();
         custody.conceal("nosecret-before-launch");
         let directory = tempfile::tempdir().unwrap();
         let store = directory.path().join("Default/Login Data");
@@ -3031,7 +3047,7 @@ mod tests {
             include_bytes!("../test_fixtures/profile-logins.sqlite"),
         )
         .unwrap();
-        let profile = RetainedChromeProfile::kept(directory.path().into());
+        let profile = RetainedChromeProfile::kept(directory.path().into(), custody.values());
         crate::native::profile_host::vault::register_profile(
             directory.path(),
             &profile.disposition.values,

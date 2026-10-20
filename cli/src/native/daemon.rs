@@ -243,16 +243,17 @@ async fn run_socket_server(
             stream_server,
             idle_activity.clone(),
         )));
-    let (playwright_operations, browser_control, namespace) = {
+    let (playwright_operations, browser_control, namespace, custody) = {
         let state = state.lock().await;
         (
             state.playwright_operations.clone(),
             state.browser_control.clone(),
             state.namespace.clone(),
+            state.site_custody.clone(),
         )
     };
     namespace.lives_in(home.clone());
-    let agents = AgentChannels::new(session, namespace.clone(), state.clone());
+    let agents = AgentChannels::new(session, namespace.clone(), state.clone(), custody);
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -963,7 +964,12 @@ mod tests {
             None,
             Arc::new(Notify::new()),
             operations,
-            AgentChannels::new("default", held.namespace.clone(), state.clone()),
+            AgentChannels::new(
+                "default",
+                held.namespace.clone(),
+                state.clone(),
+                held.site_custody.clone(),
+            ),
         ));
         client
             .write_all(
@@ -997,6 +1003,7 @@ mod tests {
             "default",
             crate::native::daemon_namespace::DaemonNamespace::default(),
             state.clone(),
+            crate::native::site_sessions::custody::Custody::new(),
         );
         let task = tokio::spawn(handle_connection(
             server,

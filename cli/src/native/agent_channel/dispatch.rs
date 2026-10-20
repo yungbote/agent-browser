@@ -62,9 +62,12 @@ impl DaemonBrowser {
             .await
     }
 
-    pub(crate) fn new(state: Arc<Mutex<DaemonState>>) -> Self {
+    pub(crate) fn new(
+        state: Arc<Mutex<DaemonState>>,
+        custody: Arc<crate::native::site_sessions::custody::Custody>,
+    ) -> Self {
         Self {
-            custody: crate::native::site_sessions::custody::Custody::new(),
+            custody,
             programs: crate::native::playwright::remote::Programs::default(),
             state,
             recorders: Recorders::default(),

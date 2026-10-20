@@ -382,7 +382,9 @@ impl DaemonState {
         // A browser host with an installed profile keeps it as its private
         // profile instead of a temporary one (`profile_commands`).
         if eligible && self.retained_profile.is_none() {
-            if let Some((profile, restore)) = profile_commands::managed_profile() {
+            if let Some((profile, restore)) =
+                profile_commands::managed_profile(self.site_custody.values())
+            {
                 self.retained_profile = Some((configuration.clone(), profile));
                 options.restore_last_session |= restore;
             }
@@ -391,6 +393,11 @@ impl DaemonState {
             .retained_profile
             .as_ref()
             .map(|(_, profile)| profile.clone());
+        if options.retained_profile.is_none() && options.site_profile.is_none() {
+            options.site_profile = Some(Arc::new(
+                super::cdp::chrome::SiteProfileDisposition::with_values(self.site_custody.values()),
+            ));
+        }
     }
 
     fn retain_private_profile(&mut self, configuration: Arc<Value>, eligible: bool) {
@@ -716,6 +723,9 @@ pub struct DaemonState {
     /// existing outer mutex. Never broadcast controller credentials.
     pub(crate) browser_control: Arc<tokio::sync::Mutex<BrowserControl>>,
     pub(crate) playwright_operations: super::playwright::Operations,
+    /// One output-value owner for managed profiles, channels and connections,
+    /// retained across Chrome close/relaunch because pages may copy a value.
+    pub(crate) site_custody: Arc<super::site_sessions::custody::Custody>,
     /// The current host sequence's existing Action owner, under command
     /// custody only. It is never accepted from a model command or serialized.
     pub(crate) native_action_owner:
@@ -929,6 +939,7 @@ impl DaemonState {
             idle_activity: Arc::new(IdleActivity::new()),
             browser_control: Arc::new(tokio::sync::Mutex::new(browser_control)),
             playwright_operations,
+            site_custody: super::site_sessions::custody::Custody::new(),
             native_action_owner: Arc::default(),
             launch_configuration: None,
             retained_profile: None,
@@ -16877,6 +16888,36 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
                 "local",
                 None
             )
+        );
+    }
+
+    #[test]
+    fn fresh_daemon_profiles_keep_output_knowledge_across_relaunch_without_sharing_documents() {
+        let mut state = DaemonState::new();
+        let configuration = Arc::new(json!({}));
+        state.site_custody.conceal("nosecret-before-launch");
+        let mut first = LaunchOptions::default();
+        state.prepare_private_profile(&mut first, &configuration, false);
+        let first = first.site_profile.unwrap();
+        let mut before = json!("nosecret-before-launch");
+        first.values.scrub(&mut before);
+        assert_eq!(before, "[redacted credential]");
+        state.site_custody.conceal("nosecret-after-close");
+        let mut next = LaunchOptions::default();
+        state.prepare_private_profile(&mut next, &configuration, false);
+        let next = next.site_profile.unwrap();
+        let mut after = json!(["nosecret-before-launch", "nosecret-after-close"]);
+        next.values.scrub(&mut after);
+        assert_eq!(
+            after,
+            json!(["[redacted credential]", "[redacted credential]"])
+        );
+        let mut still_known = json!("nosecret-after-close");
+        first.values.scrub(&mut still_known);
+        assert_eq!(still_known, "[redacted credential]");
+        assert!(
+            !Arc::ptr_eq(&first.documents, &next.documents),
+            "separate profiles retain separate document authority"
         );
     }
 

@@ -528,7 +528,8 @@ fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_bounded
         let state = Arc::new(tokio::sync::Mutex::new(
             crate::native::actions::DaemonState::new(),
         ));
-        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+        let custody = state.lock().await.site_custody.clone();
+        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone(), custody));
         let endpoint = endpoint_role(true);
         let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
@@ -661,7 +662,8 @@ fn e2e_a_plan_step_is_refused_on_chrome_error_pages() {
         let state = Arc::new(tokio::sync::Mutex::new(
             crate::native::actions::DaemonState::new(),
         ));
-        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+        let custody = state.lock().await.site_custody.clone();
+        let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone(), custody));
         let endpoint = endpoint_role(true);
         let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
@@ -1114,10 +1116,12 @@ impl Devtools {
         );
         let mut state = crate::native::actions::DaemonState::new();
         state.browser = Some(manager);
+        let custody = state.site_custody.clone();
         Self {
-            browser: Arc::new(dispatch::DaemonBrowser::new(Arc::new(
-                tokio::sync::Mutex::new(state),
-            ))),
+            browser: Arc::new(dispatch::DaemonBrowser::new(
+                Arc::new(tokio::sync::Mutex::new(state)),
+                custody,
+            )),
             identities,
             server,
         }
