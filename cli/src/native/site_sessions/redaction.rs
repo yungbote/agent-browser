@@ -67,28 +67,7 @@ impl Redaction {
 
     pub(crate) fn scrub(&self, value: &mut Value) {
         let values = self.0.read().unwrap_or_else(|error| error.into_inner());
-        let longest = longest_value(value);
-        let mut unique = BTreeSet::new();
-        let mut forms = Vec::new();
-        // A value's shortest form is its own text: a value longer than every
-        // output leaf cannot occur in that output in any form.
-        for raw in values.iter().filter(|raw| raw.len() <= longest) {
-            let encoded = Encoding::ALL
-                .map(|encoding| encoding.encode(raw))
-                .into_iter()
-                .filter(|encoded| encoded.len() <= longest)
-                .map(Form::Encoded);
-            for form in std::iter::once(Form::Text(raw)).chain(encoded) {
-                let digest: [u8; 32] = Sha256::digest(form.shortest().as_bytes()).into();
-                if unique.insert((form.shortest().len(), digest)) {
-                    forms.push(form);
-                }
-            }
-        }
-        // Keep the existing longest-first rule without retaining every
-        // expanded encoding beside the full browser state.
-        forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.shortest().len()));
-        for form in &forms {
+        for form in &forms_for_output(&values, longest_value(value)) {
             scrub(value, form);
         }
     }
@@ -228,6 +207,41 @@ impl Redaction {
             _ => {}
         }
     }
+}
+
+/// Matching forms are transient work bounded by the output being scrubbed.
+fn forms_for_output(values: &BTreeSet<String>, longest: usize) -> Vec<Form<'_>> {
+    let mut unique = BTreeSet::new();
+    let mut forms = Vec::new();
+    // A value's shortest form is its own text: a value longer than every
+    // output leaf cannot occur in that output in any form.
+    for raw in values.iter().filter(|raw| raw.len() <= longest) {
+        let encoded = Encoding::ALL
+            .into_iter()
+            .flat_map(|encoding| {
+                let first = encoding.encode(raw);
+                let repeat = matches!(encoding, Encoding::Json) && first != raw.as_str();
+                std::iter::successors(Some(first), move |previous| {
+                    if !repeat || previous.len() >= longest {
+                        return None;
+                    }
+                    let next = encoding.encode(previous);
+                    (next != *previous && next.len() <= longest).then_some(next)
+                })
+            })
+            .filter(|encoded| encoded.len() <= longest)
+            .map(Form::Encoded);
+        for form in std::iter::once(Form::Text(raw)).chain(encoded) {
+            let digest: [u8; 32] = Sha256::digest(form.shortest().as_bytes()).into();
+            if unique.insert((form.shortest().len(), digest)) {
+                forms.push(form);
+            }
+        }
+    }
+    // Keep the existing longest-first rule without retaining every expanded
+    // encoding beside the full browser state.
+    forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.shortest().len()));
+    forms
 }
 
 /// The characters a spelling of a character other than itself starts
@@ -741,6 +755,50 @@ mod tests {
             decoded,
             json!([MARKER, serde_json::to_string(MARKER).unwrap()])
         );
+    }
+
+    #[test]
+    fn json_escaping_masks_every_observed_depth_without_reformatting_control_data() {
+        for password in ["nosecret ordinary", "nosecret café <&\" \\\n\0"] {
+            let registry = Redaction::default();
+            registry.register(password);
+            for depth in 0..10 {
+                let mut value = json!({"credential":password,"safe":"Ordinary control data"});
+                let mut control = json!({"safe":"quote \" backslash \\ newline\n café"});
+                for _ in 0..depth {
+                    value = json!(value.to_string());
+                    control = json!(control.to_string());
+                }
+                let unchanged = control.clone();
+                registry.scrub(&mut value);
+                registry.scrub(&mut control);
+                assert_eq!(control, unchanged, "ordinary data keeps its exact bytes");
+                for _ in 0..depth {
+                    value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+                }
+                assert_eq!(
+                    value,
+                    json!({"credential":MARKER,"safe":"Ordinary control data"}),
+                    "depth {depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_form_generation_stops_at_the_output_bound_and_fixed_point_without_duplicates() {
+        for password in ["nosecret ordinary", "\"\\\n\0café"] {
+            let values = BTreeSet::from([password.to_owned()]);
+            for longest in 0..256 {
+                let forms = forms_for_output(&values, longest);
+                assert!(forms.iter().all(|form| form.shortest().len() <= longest));
+                let unique: BTreeSet<_> = forms.iter().map(Form::shortest).collect();
+                assert_eq!(unique.len(), forms.len());
+            }
+        }
+        let values = BTreeSet::from(["nosecret".to_owned()]);
+        let forms = forms_for_output(&values, 1024);
+        assert_eq!(forms.len(), 4, "stable JSON spelling adds no repeated form");
     }
 
     #[test]
