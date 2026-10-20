@@ -217,13 +217,14 @@ impl Redaction {
 }
 
 /// Matching forms are transient work bounded by the output being scrubbed.
-fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<(Form<'_>, bool)> {
-    let mut unique: BTreeMap<_, usize> = BTreeMap::new();
-    let mut forms: Vec<(Form<'_>, bool)> = Vec::new();
+fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<Form<'_>> {
+    let mut unique = BTreeSet::new();
+    let mut forms = Vec::new();
     // A value's shortest form is its own text: a value longer than every
     // output leaf cannot occur in that output in any form.
-    for (raw, credential) in values.iter().filter(|(raw, _)| raw.len() <= longest) {
-        let encoded = Encoding::ALL
+    for (raw, &credential) in values.iter().filter(|(raw, _)| raw.len() <= longest) {
+        forms.push(Form::Text { raw, credential });
+        let encodings = Encoding::ALL
             .into_iter()
             .flat_map(|encoding| {
                 let first = encoding.encode(raw);
@@ -236,18 +237,14 @@ fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<(For
                     (next != *previous && next.len() <= longest).then_some(next)
                 })
             })
-            .filter(|encoded| encoded.len() <= longest && encoded != raw)
-            .map(Form::Encoded);
-        for form in std::iter::once(Form::Text(raw)).chain(encoded) {
-            let digest: [u8; 32] = Sha256::digest(form.shortest().as_bytes()).into();
-            // Text also matches percent/form/HTML spellings. A narrower
-            // encoded form cannot replace it merely by sharing literal bytes.
-            let key = (matches!(form, Form::Text(_)), form.shortest().len(), digest);
-            if let Some(&index) = unique.get(&key) {
-                forms[index].1 |= *credential;
-            } else {
-                unique.insert(key, forms.len());
-                forms.push((form, *credential));
+            .filter(|encoded| encoded.len() <= longest && encoded != raw);
+        // Values are distinct, so their texts are. Their encodings may
+        // coincide (hex in either case of digits always does): each is
+        // matched once.
+        for encoded in encodings {
+            let digest: [u8; 32] = Sha256::digest(encoded.as_bytes()).into();
+            if unique.insert((encoded.len(), digest)) {
+                forms.push(Form::Encoded(encoded));
             }
         }
     }
@@ -265,8 +262,9 @@ enum Form<'a> {
     /// bytes, hex in either case) or an HTML character reference (decimal,
     /// hexadecimal or named), and each space also as `+`, mixed freely: as
     /// a URL, a form submission or a page writes it, and as the backend
-    /// masks it (`withoutBrowserSecrets`).
-    Text(&'a str),
+    /// masks it (`withoutBrowserSecrets`). `credential` when the source
+    /// knows the value is a credential.
+    Text { raw: &'a str, credential: bool },
     /// One whole-value encoding of it.
     Encoded(String),
 }
@@ -275,16 +273,24 @@ impl Form<'_> {
     /// Its shortest spelling.
     fn shortest(&self) -> &str {
         match self {
-            Self::Text(raw) => raw,
+            Self::Text { raw, .. } => raw,
             Self::Encoded(encoded) => encoded,
         }
+    }
+
+    /// Whether a match of this form `bytes` long inside longer text is the
+    /// value: a known credential's text at any length, any other form from
+    /// eight bytes. A shorter generic value, or any value's shorter
+    /// encoding, occurs by chance in prose, numbers and encoded payloads.
+    fn masks_within(&self, bytes: usize) -> bool {
+        bytes >= 8 || matches!(self, Self::Text { credential, .. } if *credential)
     }
 
     /// Where this form ends when it starts at `at` in `output`: its longest
     /// spelling there.
     fn ends_at(&self, output: &str, at: usize) -> Option<usize> {
         match self {
-            Self::Text(raw) => spelled_at(output, at, raw),
+            Self::Text { raw, .. } => spelled_at(output, at, raw),
             Self::Encoded(encoded) => output[at..]
                 .starts_with(encoded.as_str())
                 .then(|| at + encoded.len()),
@@ -429,18 +435,19 @@ fn longest_value(value: &Value) -> usize {
 }
 
 /// `value` with each matching original span replaced by the marker: the whole
-/// value as soon as a form matches; within longer text any known credential
-/// or an occurrence of eight bytes or more. Small generic storage settings
-/// retain whole-value matching so they do not erase ordinary prose. Every
+/// value as soon as a form matches; within longer text as its form allows
+/// (`Form::masks_within`). Small generic storage settings and short
+/// encodings retain whole-value matching so they do not erase ordinary
+/// prose, numbers or encoded payloads. Every
 /// position is examined, inside an earlier match too, and overlapping
 /// matches are masked as one span.
-fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
+fn text(value: &str, forms: &[Form<'_>]) -> String {
     if forms.is_empty() {
         return value.to_owned();
     }
     // With no escape introducer, every spelling is its literal bytes.
     let literal = !value.contains(ESCAPES);
-    if forms.iter().any(|(form, _)| {
+    if forms.iter().any(|form| {
         if literal {
             form.shortest() == value
         } else {
@@ -462,7 +469,7 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
     let mut marker_at = 0;
     let first: BTreeSet<_> = forms
         .iter()
-        .filter_map(|(form, _)| form.shortest().chars().next())
+        .filter_map(|form| form.shortest().chars().next())
         .collect();
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut at = 0;
@@ -479,7 +486,7 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
         // not rewrite the inside of a longer percent or HTML spelling first.
         let end = forms
             .iter()
-            .filter_map(|(form, credential)| {
+            .filter_map(|form| {
                 let end = if literal {
                     let shortest = form.shortest();
                     value[start..]
@@ -488,7 +495,7 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
                 } else {
                     form.ends_at(value, start)
                 };
-                end.filter(|end| *credential || end - start >= 8)
+                end.filter(|end| form.masks_within(end - start))
             })
             .filter(|end| {
                 !markers
@@ -514,12 +521,12 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
     result
 }
 
-fn scrub(value: &mut Value, forms: &[(Form<'_>, bool)]) {
+fn scrub(value: &mut Value, forms: &[Form<'_>]) {
     match value {
         Value::String(text_value) => *text_value = text(text_value, forms),
         Value::Number(_) | Value::Bool(_) => {
             let scalar = value.to_string();
-            if forms.iter().any(|(form, _)| form.is_whole(&scalar)) {
+            if forms.iter().any(|form| form.is_whole(&scalar)) {
                 *value = Value::String(MARKER.into());
             }
         }
@@ -877,12 +884,10 @@ mod tests {
             let values = BTreeMap::from([(password.to_owned(), false)]);
             for longest in 0..256 {
                 let forms = forms_for_output(&values, longest);
-                assert!(forms
-                    .iter()
-                    .all(|(form, _)| form.shortest().len() <= longest));
+                assert!(forms.iter().all(|form| form.shortest().len() <= longest));
                 let unique: BTreeSet<_> = forms
                     .iter()
-                    .map(|(form, _)| (matches!(form, Form::Text(_)), form.shortest()))
+                    .map(|form| (matches!(form, Form::Text { .. }), form.shortest()))
                     .collect();
                 assert_eq!(unique.len(), forms.len());
             }
@@ -1004,24 +1009,6 @@ mod tests {
                 MARKER,
             ])
         );
-    }
-
-    #[test]
-    fn duplicate_encoded_forms_retain_credential_knowledge() {
-        let values = BTreeMap::from([("aa".to_owned(), true), ("AA".to_owned(), false)]);
-        let forms = forms_for_output(&values, 64);
-        let matching: Vec<_> = forms
-            .iter()
-            .filter(|(form, _)| matches!(form, Form::Encoded(_)) && form.shortest() == "4141")
-            .collect();
-        assert_eq!(matching.len(), 1);
-        assert!(!matching[0].1);
-        let matching: Vec<_> = forms
-            .iter()
-            .filter(|(form, _)| matches!(form, Form::Encoded(_)) && form.shortest() == "6161")
-            .collect();
-        assert_eq!(matching.len(), 1);
-        assert!(matching[0].1);
     }
 
     #[test]
