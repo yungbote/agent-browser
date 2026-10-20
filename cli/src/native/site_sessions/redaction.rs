@@ -1,7 +1,6 @@
 //! Exact attached/captured values at the model output boundary. The registry
 //! survives detach: a value already copied by a page must remain redacted.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
@@ -70,24 +69,27 @@ impl Redaction {
         let values = self.0.read().unwrap_or_else(|error| error.into_inner());
         let longest = longest_value(value);
         let mut unique = BTreeSet::new();
-        let mut variants = Vec::new();
+        let mut forms = Vec::new();
+        // A value's shortest form is its own text: a value longer than every
+        // output leaf cannot occur in that output in any form.
         for raw in values.iter().filter(|raw| raw.len() <= longest) {
-            for encoding in Encoding::ALL {
-                let encoded = encoding.encode(raw);
-                if encoded.len() <= longest {
-                    let digest: [u8; 32] = Sha256::digest(encoded.as_bytes()).into();
-                    if unique.insert((encoded.len(), digest)) {
-                        variants.push((encoded.len(), raw.as_str(), encoding));
-                    }
+            let encoded = Encoding::ALL
+                .map(|encoding| encoding.encode(raw))
+                .into_iter()
+                .filter(|encoded| encoded.len() <= longest)
+                .map(Form::Encoded);
+            for form in std::iter::once(Form::Text(raw)).chain(encoded) {
+                let digest: [u8; 32] = Sha256::digest(form.shortest().as_bytes()).into();
+                if unique.insert((form.shortest().len(), digest)) {
+                    forms.push(form);
                 }
             }
         }
         // Keep the existing longest-first rule without retaining every
-        // expanded encoding beside the full browser state. A value larger
-        // than every output leaf cannot occur in that output in any encoding.
-        variants.sort_unstable_by_key(|(bytes, _, _)| std::cmp::Reverse(*bytes));
-        for (_, raw, encoding) in variants {
-            scrub(value, &[encoding.encode(raw).as_ref()]);
+        // expanded encoding beside the full browser state.
+        forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.shortest().len()));
+        for form in &forms {
+            scrub(value, form);
         }
     }
 
@@ -228,10 +230,45 @@ impl Redaction {
     }
 }
 
+/// One form a registered value may take in an output.
+enum Form<'a> {
+    /// Its text with each character as itself, percent-encoded (its UTF-8
+    /// bytes, hex in either case) or an HTML character reference (decimal,
+    /// hexadecimal or named), mixed freely: as a URL or a page writes it,
+    /// and as the backend masks it (`withoutBrowserSecrets`).
+    Text(&'a str),
+    /// One whole-value encoding of it.
+    Encoded(String),
+}
+
+impl Form<'_> {
+    /// Its shortest spelling.
+    fn shortest(&self) -> &str {
+        match self {
+            Self::Text(raw) => raw,
+            Self::Encoded(encoded) => encoded,
+        }
+    }
+
+    /// Where this form ends when it starts at `at` in `output`: its longest
+    /// spelling there.
+    fn ends_at(&self, output: &str, at: usize) -> Option<usize> {
+        match self {
+            Self::Text(raw) => spelled_at(output, at, raw),
+            Self::Encoded(encoded) => output[at..]
+                .starts_with(encoded.as_str())
+                .then(|| at + encoded.len()),
+        }
+    }
+
+    /// Whether the whole of `output` is this form.
+    fn is_whole(&self, output: &str) -> bool {
+        self.ends_at(output, 0) == Some(output.len())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Encoding {
-    Plain,
-    Url,
     Base64,
     Hex,
     UpperHex,
@@ -239,30 +276,109 @@ enum Encoding {
 }
 
 impl Encoding {
-    const ALL: [Self; 6] = [
-        Self::Plain,
-        Self::Url,
-        Self::Base64,
-        Self::Hex,
-        Self::UpperHex,
-        Self::Json,
-    ];
+    const ALL: [Self; 4] = [Self::Base64, Self::Hex, Self::UpperHex, Self::Json];
 
-    fn encode(self, value: &str) -> Cow<'_, str> {
+    fn encode(self, value: &str) -> String {
         match self {
-            Self::Plain => Cow::Borrowed(value),
-            Self::Url => urlencoding::encode(value),
-            Self::Base64 => Cow::Owned(STANDARD.encode(value.as_bytes())),
-            Self::Hex => Cow::Owned(hex::encode(value.as_bytes())),
-            Self::UpperHex => Cow::Owned(hex::encode_upper(value.as_bytes())),
+            Self::Base64 => STANDARD.encode(value.as_bytes()),
+            Self::Hex => hex::encode(value.as_bytes()),
+            Self::UpperHex => hex::encode_upper(value.as_bytes()),
             Self::Json => {
                 let mut escaped = serde_json::to_string(value).expect("a string is JSON encodable");
                 escaped.pop();
                 escaped.remove(0);
-                Cow::Owned(escaped)
+                escaped
             }
         }
     }
+}
+
+/// Where `raw` spelled as text (`Form::Text`) from `at` in `output` ends,
+/// its longest spelling there: every way each character may be written is
+/// followed, so a character reference to `&` and a literal `&` both stay
+/// open until the next character decides.
+fn spelled_at(output: &str, at: usize, raw: &str) -> Option<usize> {
+    let mut ends = vec![at];
+    for character in raw.chars() {
+        let mut next = Vec::new();
+        for &from in &ends {
+            for end in character_forms(output.as_bytes(), from, character)
+                .into_iter()
+                .flatten()
+            {
+                if !next.contains(&end) {
+                    next.push(end);
+                }
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        ends = next;
+    }
+    ends.into_iter().max()
+}
+
+/// The ends of each way `character` may be written from `from`: as itself,
+/// as its percent-encoded UTF-8 bytes, as an HTML character reference.
+fn character_forms(output: &[u8], from: usize, character: char) -> [Option<usize>; 3] {
+    let mut utf8 = [0u8; 4];
+    let bytes = character.encode_utf8(&mut utf8).as_bytes();
+    let rest = &output[from..];
+    [
+        rest.starts_with(bytes).then_some(bytes.len()),
+        percent_encoded(rest, bytes),
+        character_reference(rest, character),
+    ]
+    .map(|length| length.map(|length| from + length))
+}
+
+/// The length of `bytes` percent-encoded at the start of `rest`.
+fn percent_encoded(rest: &[u8], bytes: &[u8]) -> Option<usize> {
+    for (index, &byte) in bytes.iter().enumerate() {
+        let &[b'%', high, low] = rest.get(index * 3..index * 3 + 3)? else {
+            return None;
+        };
+        let digit = |digit: u8| char::from(digit).to_digit(16);
+        if digit(high)? * 16 + digit(low)? != u32::from(byte) {
+            return None;
+        }
+    }
+    Some(bytes.len() * 3)
+}
+
+/// The length of an HTML character reference to `character` at the start
+/// of `rest`: `&#` and decimal digits, `&#x` or `&#X` and hexadecimal
+/// digits, or the named reference of `& < > " ' #`, then `;`.
+fn character_reference(rest: &[u8], character: char) -> Option<usize> {
+    let after = rest.strip_prefix(b"&")?;
+    let Some(numeric) = after.strip_prefix(b"#") else {
+        let name: &[u8] = match character {
+            '&' => b"amp",
+            '<' => b"lt",
+            '>' => b"gt",
+            '"' => b"quot",
+            '\'' => b"apos",
+            '#' => b"num",
+            _ => return None,
+        };
+        return (after.strip_prefix(name)?.first() == Some(&b';')).then_some(name.len() + 2);
+    };
+    let (radix, digits, prefix) = match numeric.first() {
+        Some(b'x' | b'X') => (16, &numeric[1..], 3),
+        _ => (10, numeric, 2),
+    };
+    let count = digits
+        .iter()
+        .take_while(|digit| char::from(**digit).is_digit(radix))
+        .count();
+    let point = digits[..count].iter().try_fold(0u32, |point, digit| {
+        point
+            .checked_mul(radix)?
+            .checked_add(char::from(*digit).to_digit(radix)?)
+    })?;
+    (count > 0 && digits.get(count) == Some(&b';') && point == u32::from(character))
+        .then_some(prefix + count + 1)
 }
 
 fn longest_value(value: &Value) -> usize {
@@ -279,35 +395,59 @@ fn longest_value(value: &Value) -> usize {
     }
 }
 
-fn text(value: &str, values: &[&str]) -> String {
-    if values.contains(&value) {
+/// `value` with each occurrence of `form` replaced by the marker: the whole
+/// value as soon as it is the form; within longer text only an occurrence of
+/// eight bytes or more. Small settings such as `1`, `a` or `true` are
+/// protected as whole scalar values; substring replacement would erase
+/// ordinary prose.
+fn text(value: &str, form: &Form<'_>) -> String {
+    if form.is_whole(value) {
         return MARKER.into();
     }
-    let mut result = value.to_owned();
-    for value in values {
-        // Small settings such as `1`, `a` or `true` are protected as whole
-        // scalar values. Substring replacement would erase ordinary prose.
-        if value.len() >= 8 && result.contains(value) {
-            result = result.replace(value, MARKER);
+    let shortest = form.shortest();
+    // Without an encoding in it, text holds a form only as its plain text.
+    if matches!(form, Form::Encoded(_)) || !value.contains(['%', '&']) {
+        return if shortest.len() >= 8 && value.contains(shortest) {
+            value.replace(shortest, MARKER)
+        } else {
+            value.to_owned()
+        };
+    }
+    let first = shortest.chars().next();
+    let mut result = String::with_capacity(value.len());
+    let (mut copied, mut at) = (0, 0);
+    while let Some((offset, character)) = value[at..]
+        .char_indices()
+        .find(|(_, character)| Some(*character) == first || matches!(character, '%' | '&'))
+    {
+        let start = at + offset;
+        match form.ends_at(value, start).filter(|end| end - start >= 8) {
+            Some(end) => {
+                result.push_str(&value[copied..start]);
+                result.push_str(MARKER);
+                (copied, at) = (end, end);
+            }
+            None => at = start + character.len_utf8(),
         }
     }
+    result.push_str(&value[copied..]);
     result
 }
 
-fn scrub(value: &mut Value, values: &[&str]) {
+fn scrub(value: &mut Value, form: &Form<'_>) {
     match value {
-        Value::String(value) => *value = text(value, values),
+        Value::String(text_value) => *text_value = text(text_value, form),
         Value::Number(_) | Value::Bool(_) => {
-            if values.contains(&value.to_string().as_str()) {
+            if form.is_whole(&value.to_string()) {
                 *value = Value::String(MARKER.into());
             }
         }
-        Value::Array(values_in) => values_in.iter_mut().for_each(|value| scrub(value, values)),
-        Value::Object(values_in) => {
-            let original = std::mem::take(values_in);
+        Value::Array(values) => values.iter_mut().for_each(|value| scrub(value, form)),
+        Value::Object(values) => {
+            let original = std::mem::take(values);
             for (key, mut value) in original {
-                scrub(&mut value, values);
-                values_in.insert(text(&key, values), value);
+                scrub(&mut value, form);
+                values.insert(text(&key, form), value);
             }
         }
         Value::Null => {}
