@@ -28,7 +28,7 @@ pub(crate) enum Refusal {
     DigestMismatch,
     ChromeNewer { unit: u32, host: u32 },
     ChromeUnavailable,
-    ForgetUnavailable,
+    ForgetUnsupported,
     StopForced,
     Failed(String),
 }
@@ -45,7 +45,7 @@ impl Refusal {
             Self::DigestMismatch => "profile_digest_mismatch",
             Self::ChromeNewer { .. } => "profile_chrome_newer",
             Self::ChromeUnavailable => "profile_chrome_unavailable",
-            Self::ForgetUnavailable => "profile_forget_unavailable",
+            Self::ForgetUnsupported => "profile_forget_unsupported",
             Self::StopForced => "profile_stop_forced",
             Self::Failed(_) => "profile_failed",
         }
@@ -73,8 +73,8 @@ impl Refusal {
                 "The profile was last used by Chrome {unit}, newer than this host's Chrome {host}."
             ),
             Self::ChromeUnavailable => "This host's Chrome version could not be read.".into(),
-            Self::ForgetUnavailable => {
-                "This driver cannot yet remove a site from a profile; nothing was changed.".into()
+            Self::ForgetUnsupported => {
+                "This driver removes no single site from a profile, so nothing was changed; retire the whole profile instead.".into()
             }
             Self::StopForced => {
                 "The browser did not quit in time and was stopped; its profile may be torn and was not exported."

@@ -3711,12 +3711,14 @@ one is installed.
   export   Writes the unit of the browser's last graceful stop into a new
            0600 file and answers its size, sha256, manifest and the origins
            it holds. --stop quits the browser first; a forced stop refuses.
-  forget   Removes sites from the running browser (not yet available).
+  forget   Refused (profile_forget_unsupported), as is import's
+           --forget-site: no single site is removed from a profile; the
+           whole profile is retired instead.
 
 Refusals carry a code: profile_not_a_browser_host, profile_browser_running,
 profile_busy, profile_archive_unavailable, profile_unit_too_large,
 profile_unit_invalid, profile_digest_mismatch, profile_chrome_newer,
-profile_chrome_unavailable, profile_forget_unavailable, profile_stop_forced,
+profile_chrome_unavailable, profile_forget_unsupported, profile_stop_forced,
 profile_failed.
 
 Global Options:

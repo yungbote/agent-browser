@@ -77,7 +77,7 @@ When re-running a shared-tab script such as the repro from #1530, add `--pin-tab
 
 An Ambit BrowserHost keeps a whole branded Chrome profile outside agent programs. The host operator uses `profile import (--archive <file> | --fresh)` before launch and `profile export --archive <file>` to copy the last verified graceful-stop checkpoint. `profile export --archive <file> --stop` explicitly stops first; ordinary export never flushes a live browser. A successful wrapped reply contains `data`, and `data.none: true` means no checkpoint exists. Typed refusals use exit 1 and a `profile_*` code. These commands are intentionally absent from MCP and the model's agent channel.
 
-The profile unit preserves account state and Chrome preferences while excluding tabs, sessionStorage and caches. It is a whole-profile boundary, not a per-site security guarantee. Current native `profile forget` refuses with `profile_forget_unavailable`; do not record a successful selective sign-out or assume an index lists every origin with state. Agent-authored programs stay outside the Host and use the scoped remote program bridge rather than its profile files or raw debugger.
+The profile unit preserves account state and Chrome preferences while excluding tabs, sessionStorage and caches. It is a whole-profile boundary, not a per-site security guarantee. `profile forget` and `import --forget-site` refuse with `profile_forget_unsupported`: no single site is removed from a profile, so forgetting retires the whole profile; do not record a selective sign-out or assume an index lists every origin with state. Agent-authored programs stay outside the Host and use the scoped remote program bridge rather than its profile files or raw debugger.
 
 ### Automatic Restore
 

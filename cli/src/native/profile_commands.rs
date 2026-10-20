@@ -18,7 +18,7 @@ pub(super) async fn run(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let answer = match cmd["action"].as_str() {
         Some("profile_import") => import(cmd, state).await,
         Some("profile_export") => export(cmd, state).await,
-        _ => ProfileHost::of_this_host().and(Err(Refusal::ForgetUnavailable)),
+        _ => ProfileHost::of_this_host().and(Err(Refusal::ForgetUnsupported)),
     };
     answer.map_err(|refusal| refusal.message())
 }
@@ -35,7 +35,7 @@ async fn import(cmd: &Value, state: &mut DaemonState) -> Result<Value, Refusal> 
         .as_array()
         .is_some_and(|sites| !sites.is_empty())
     {
-        return Err(Refusal::ForgetUnavailable);
+        return Err(Refusal::ForgetUnsupported);
     }
     if state.browser.is_some() || state.sign_in.is_some() {
         return Err(Refusal::BrowserRunning);
