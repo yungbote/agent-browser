@@ -230,12 +230,18 @@ impl Redaction {
     }
 }
 
+/// The characters a spelling of a character other than itself starts
+/// with: a percent-encoded byte, an HTML character reference and a space
+/// form-encoded.
+const ESCAPES: [char; 3] = ['%', '&', '+'];
+
 /// One form a registered value may take in an output.
 enum Form<'a> {
     /// Its text with each character as itself, percent-encoded (its UTF-8
     /// bytes, hex in either case) or an HTML character reference (decimal,
-    /// hexadecimal or named), mixed freely: as a URL or a page writes it,
-    /// and as the backend masks it (`withoutBrowserSecrets`).
+    /// hexadecimal or named), and each space also as `+`, mixed freely: as
+    /// a URL, a form submission or a page writes it, and as the backend
+    /// masks it (`withoutBrowserSecrets`).
     Text(&'a str),
     /// One whole-value encoding of it.
     Encoded(String),
@@ -320,8 +326,10 @@ fn spelled_at(output: &str, at: usize, raw: &str) -> Option<usize> {
 }
 
 /// The ends of each way `character` may be written from `from`: as itself,
-/// as its percent-encoded UTF-8 bytes, as an HTML character reference.
-fn character_forms(output: &[u8], from: usize, character: char) -> [Option<usize>; 3] {
+/// as its percent-encoded UTF-8 bytes, as an HTML character reference, and
+/// a space as `+`, as a form encodes it
+/// (`application/x-www-form-urlencoded`).
+fn character_forms(output: &[u8], from: usize, character: char) -> [Option<usize>; 4] {
     let mut utf8 = [0u8; 4];
     let bytes = character.encode_utf8(&mut utf8).as_bytes();
     let rest = &output[from..];
@@ -329,6 +337,7 @@ fn character_forms(output: &[u8], from: usize, character: char) -> [Option<usize
         rest.starts_with(bytes).then_some(bytes.len()),
         percent_encoded(rest, bytes),
         character_reference(rest, character),
+        (character == ' ' && rest.first() == Some(&b'+')).then_some(1),
     ]
     .map(|length| length.map(|length| from + length))
 }
@@ -405,8 +414,8 @@ fn text(value: &str, form: &Form<'_>) -> String {
         return MARKER.into();
     }
     let shortest = form.shortest();
-    // Without an encoding in it, text holds a form only as its plain text.
-    if matches!(form, Form::Encoded(_)) || !value.contains(['%', '&']) {
+    // Without an escape in it, text holds a form only as its plain text.
+    if matches!(form, Form::Encoded(_)) || !value.contains(ESCAPES) {
         return if shortest.len() >= 8 && value.contains(shortest) {
             value.replace(shortest, MARKER)
         } else {
@@ -418,7 +427,7 @@ fn text(value: &str, form: &Form<'_>) -> String {
     let (mut copied, mut at) = (0, 0);
     while let Some((offset, character)) = value[at..]
         .char_indices()
-        .find(|(_, character)| Some(*character) == first || matches!(character, '%' | '&'))
+        .find(|(_, character)| Some(*character) == first || ESCAPES.contains(character))
     {
         let start = at + offset;
         match form.ends_at(value, start).filter(|end| end - start >= 8) {
