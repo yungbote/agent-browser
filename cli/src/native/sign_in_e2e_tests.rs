@@ -2092,7 +2092,13 @@ async fn person_accepts_chromes_save_offer(
 /// conversation's profile, which the driver makes for one browser and
 /// throws away, refuses to save the same sign-in. The role is fixed per
 /// process, so each runs in its own, with a throwaway home.
-const VAULT_PASSWORD: &str = "nosecret café <&\" + \u{1f680}";
+fn vault_password() -> &'static str {
+    if std::env::var_os("AMBIT_VAULT_SHORT_CREDENTIAL").is_some() {
+        "qwer" // Deliberate public nosecret fixture, accepted by Chrome unchanged.
+    } else {
+        "nosecret café <&\" + \u{1f680}"
+    }
+}
 
 /// The real CLI starts a fresh daemon with only the imported unit as its
 /// credential source. Its replies cross the same output boundary as MCP.
@@ -2147,9 +2153,10 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
                 "channel":uuid::Uuid::new_v4().to_string(),"actionId":action,"ownerGeneration":"1",
                 "binding":{"version":1,"namespace":"v","session":"v","requireSandbox":true,"browserHost":true}}),
             json!({"action":"ambit_browser_agent","type":"site_sessions.offer","id":2,"sites":[]}),
-            json!({"action":"ambit_browser_agent","type":"sequence","id":3,"actionId":action,
+            json!({"action":"ambit_browser_agent","type":"sequence","id":"qwer","actionId":action,
                 "ownerGeneration":"1","directory":directory,"steps":[{"op":"agent_browser_eval","arguments":{
-                    "script":"JSON.stringify([document.forms[0].password.value,...window.vaultFixtureCanaries].flatMap(value=>[value,encodeURIComponent(value),new URLSearchParams({p:value}).toString().slice(2),Array.from(value,c=>'&#'+c.codePointAt(0)+';').join(''),JSON.stringify(value)]))"}}]}),
+                    "script":"JSON.stringify([document.forms[0].password.value,...window.vaultFixtureCanaries].flatMap(value=>[value,encodeURIComponent(value),new URLSearchParams({p:value}).toString().slice(2),Array.from(value,c=>'&#'+c.codePointAt(0)+';').join(''),JSON.stringify(value)]))"}},
+                    {"op":"agent_browser_eval","arguments":{"script":"'Ordinary control data'"}}]}),
         ];
         let mut response = Value::Null;
         for frame in frames {
@@ -2177,7 +2184,10 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
             .and_then(Value::as_str)
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
         let forms = values.as_ref().and_then(Value::as_array);
-        let originals: Vec<String> = [VAULT_PASSWORD, "nosecret-acc", "nosecret-prof"]
+        let ordinary_unchanged = response
+            .pointer("/steps/1/result/structuredContent/response/data/result")
+            .is_some_and(|value| value == "Ordinary control data");
+        let originals: Vec<String> = [vault_password(), "nosecret-acc", "nosecret-prof"]
             .into_iter()
             .flat_map(|password| {
                 let form = url::form_urlencoded::Serializer::new(String::new())
@@ -2206,23 +2216,27 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
                 "nativeCode":native.map(|native|native["code"].clone()),
                 "resultKind":result.map(|value|match value {Value::Null=>"null",Value::Bool(_)=>"boolean",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"}),
                 "forms":forms.map(Vec::len),
+                "ordinaryUnchanged":ordinary_unchanged,
+                "credentialIdentityPreserved":response["id"] == "qwer",
                 "originalsPresent":forms.map(|forms|forms.iter().zip(&originals).map(|(value,original)|value.as_str().is_some_and(|value|value.contains(original))).collect::<Vec<_>>()),
                 "markersPresent":forms.map(|forms|forms.iter().map(|value|value.as_str().is_some_and(|value|value.contains("[redacted credential]"))).collect::<Vec<_>>()),
                 "anyCanaryText":response.to_string().contains("nosecret")
             })
         );
-        values
-            .as_ref()
-            .and_then(Value::as_array)
-            .is_some_and(|forms| {
-                forms.len() == 15
-                    && forms.chunks_exact(5).all(|forms| {
-                        forms[..4]
-                            .iter()
-                            .all(|value| value == "[redacted credential]")
-                            && forms[4] == serde_json::to_string("[redacted credential]").unwrap()
-                    })
-            })
+        ordinary_unchanged
+            && values
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|forms| {
+                    forms.len() == 15
+                        && forms.chunks_exact(5).all(|forms| {
+                            forms[..4]
+                                .iter()
+                                .all(|value| value == "[redacted credential]")
+                                && forms[4]
+                                    == serde_json::to_string("[redacted credential]").unwrap()
+                        })
+                })
     }
 }
 
@@ -2287,11 +2301,12 @@ async fn imported_vault_output_is_redacted(
       for (const [i, value] of passwords.entries()) {{
         await fetch('/vault-observed?' + new URLSearchParams({{i,password:value}}));
       }}
-      return {{filled:password === {}, autofilled:field.matches(':autofill'), forms:passwords.flatMap(value => [
+      return {{filled:password === {}, autofilled:field.matches(':autofill'),
+        embedded:'credential=' + password + ';done', control:'Ordinary control data', forms:passwords.flatMap(value => [
         value, encodeURIComponent(value), new URLSearchParams({{p:value}}).toString().slice(2),
         Array.from(value, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(value)])}};
     }})()"#,
-        serde_json::to_string(VAULT_PASSWORD).unwrap()
+        serde_json::to_string(vault_password()).unwrap()
     );
     let evaluated = vault_cli(scratch, &["eval", &script]).await;
     let agent_redacted = vault_agent_output_is_redacted(scratch).await;
@@ -2309,7 +2324,7 @@ async fn imported_vault_output_is_redacted(
     );
 
     let site_received = tokio::time::timeout(Duration::from_secs(8), async {
-        let expected = [VAULT_PASSWORD, "nosecret-acc", "nosecret-prof"];
+        let expected = [vault_password(), "nosecret-acc", "nosecret-prof"];
         let mut received = [false; 3];
         while let Some(path) = seen.recv().await {
             if let Some(query) = path.strip_prefix("/vault-observed?") {
@@ -2335,6 +2350,8 @@ async fn imported_vault_output_is_redacted(
     .await
     .unwrap_or(false);
     let marker = "[redacted credential]";
+    let embedded_redacted = evaluated["result"]["embedded"] == format!("credential={marker};done");
+    let ordinary_unchanged = evaluated["result"]["control"] == "Ordinary control data";
     let forms = evaluated["result"]["forms"].as_array();
     let eval_redacted = forms.is_some_and(|forms| {
         forms.len() == 15
@@ -2346,9 +2363,11 @@ async fn imported_vault_output_is_redacted(
     let network_redacted = requests["requests"].as_array().is_some_and(|requests| {
         requests.len() == 3
             && requests.iter().all(|request| {
-                request["url"]
-                    .as_str()
-                    .is_some_and(|url| url.contains(marker) && !url.contains("nosecret"))
+                request["url"].as_str().is_some_and(|url| {
+                    url.contains(marker)
+                        && !url.contains("nosecret")
+                        && !url.contains(vault_password())
+                })
             })
     });
     println!(
@@ -2356,11 +2375,21 @@ async fn imported_vault_output_is_redacted(
         json!({"profile":profile_name,"stores":3,"syntheticAccountStore":true,
         "freshProcess":true,"siteReceived":site_received,
         "filled":evaluated["result"]["filled"],"autofilled":evaluated["result"]["autofilled"],
+        "shortCredential":vault_password().len() < 8,"evalEmbeddedRedacted":embedded_redacted,
+        "ordinaryUnchanged":ordinary_unchanged,
         "evalRedacted":eval_redacted,"agentRedacted":agent_redacted,"networkRedacted":network_redacted})
     );
     assert!(
         site_received && evaluated["result"]["filled"] == true,
         "the fresh daemon's Chrome autofilled the imported vault password"
+    );
+    assert!(
+        embedded_redacted && ordinary_unchanged,
+        "the saved vault password is masked inside eval data while ordinary data is unchanged"
+    );
+    assert!(
+        network_redacted,
+        "the saved vault password escaped network output"
     );
     assert!(
         eval_redacted,
@@ -2370,16 +2399,24 @@ async fn imported_vault_output_is_redacted(
         agent_redacted,
         "the agent did not confirm masked saved-vault output after handoff"
     );
-    assert!(
-        network_redacted,
-        "the saved vault password escaped network output"
-    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_short_password_chrome_saved_on_a_host_stays_redacted() {
+    let env = EnvGuard::new(&["AMBIT_VAULT_SHORT_CREDENTIAL"]);
+    env.set("AMBIT_VAULT_SHORT_CREDENTIAL", "1");
+    vault_journey().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none()
 {
+    vault_journey().await;
+}
+
+async fn vault_journey() {
     const CHILD: &str = "AMBIT_VAULT_JOURNEY_SCRATCH";
     let Some(scratch) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
         let failed: Vec<_> = ["browser_host", "code"]
@@ -2468,7 +2505,7 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
         &mut seen,
         &person,
         sequence,
-        VAULT_PASSWORD,
+        vault_password(),
     )
     .await;
     let (_, offered) =
@@ -2573,7 +2610,7 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
             let values: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
                 .collect();
-            if values.get("password").map(String::as_str) == Some(VAULT_PASSWORD) {
+            if values.get("password").map(String::as_str) == Some(vault_password()) {
                 return values;
             }
         }

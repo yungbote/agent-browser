@@ -251,9 +251,6 @@ fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<(For
             }
         }
     }
-    // Keep the existing longest-first rule without retaining every expanded
-    // encoding beside the full browser state.
-    forms.sort_unstable_by_key(|(form, _)| std::cmp::Reverse(form.shortest().len()));
     forms
 }
 
@@ -431,16 +428,24 @@ fn longest_value(value: &Value) -> usize {
     }
 }
 
-/// `value` with each occurrence of `form` replaced by the marker: the whole
-/// value as soon as it is the form; within longer text any known credential
+/// `value` with each matching original span replaced by the marker: the whole
+/// value as soon as a form matches; within longer text any known credential
 /// or an occurrence of eight bytes or more. Small generic storage settings
 /// retain whole-value matching so they do not erase ordinary prose.
 fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
-    if forms.iter().any(|(form, _)| form.is_whole(value)) {
-        return MARKER.into();
-    }
     if forms.is_empty() {
         return value.to_owned();
+    }
+    // With no escape introducer, every spelling is its literal bytes.
+    let literal = !value.contains(ESCAPES);
+    if forms.iter().any(|(form, _)| {
+        if literal {
+            form.shortest() == value
+        } else {
+            form.is_whole(value)
+        }
+    }) {
+        return MARKER.into();
     }
     // Public marker spans are already concealed. A larger original
     // credential crossing a marker still matches before this exemption.
@@ -472,8 +477,15 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
         let end = forms
             .iter()
             .filter_map(|(form, credential)| {
-                form.ends_at(value, start)
-                    .filter(|end| *credential || end - start >= 8)
+                let end = if literal {
+                    let shortest = form.shortest();
+                    value[start..]
+                        .starts_with(shortest)
+                        .then(|| start + shortest.len())
+                } else {
+                    form.ends_at(value, start)
+                };
+                end.filter(|end| *credential || end - start >= 8)
             })
             .filter(|end| {
                 !markers
@@ -978,5 +990,35 @@ mod tests {
         let once = output.clone();
         registry.scrub(&mut output);
         assert_eq!(output, once);
+    }
+
+    #[test]
+    fn native_redaction_cost_receipt_preserves_bounded_ordinary_and_credential_data() {
+        let registry = Redaction::default();
+        let observed: Vec<_> = (0..64)
+            .map(|index| {
+                let password = format!("nosecret-cost-{index:03}-café");
+                registry.register_credential(&password);
+                format!("prefix {password} suffix")
+            })
+            .collect();
+        let ordinary = "Ordinary control data. ".repeat(1500);
+        let input = json!({"ordinary":ordinary,"observed":observed});
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            let mut output = input.clone();
+            registry.scrub(&mut output);
+            assert_eq!(output["ordinary"], ordinary);
+            assert_eq!(
+                output["observed"],
+                json!(vec![format!("prefix {MARKER} suffix"); 64])
+            );
+        }
+        println!(
+            "redaction_cost_receipt={}",
+            json!({"registeredValues":64,"inputBytes":input.to_string().len(),
+                "ordinaryBytes":ordinary.len(),"repetitions":3,
+                "totalUs":started.elapsed().as_micros()})
+        );
     }
 }
