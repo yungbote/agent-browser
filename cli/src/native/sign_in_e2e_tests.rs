@@ -2354,6 +2354,10 @@ async fn imported_vault_output_is_redacted(
     vault_cli(scratch, &["open", &format!("{url}?verify")]).await;
     let late = std::env::var_os("AMBIT_VAULT_LATE_STORE_PROBE").is_some();
     let password = if late {
+        // Chrome exposes saved values to the page after actual user input,
+        // as in the ordinary imported-vault journey below.
+        vault_cli(scratch, &["snapshot"]).await;
+        vault_cli(scratch, &["press", "Tab"]).await;
         let before = vault_cli(scratch, &["eval", "Boolean(document.forms[0].password.value) && document.forms[0].password.matches(':autofill')"]).await;
         assert_eq!(
             before["result"], true,
