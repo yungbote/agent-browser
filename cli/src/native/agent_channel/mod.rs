@@ -54,9 +54,16 @@ pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 
 /// What this daemon adds to the operations it runs: the motion layer's
 /// glide, key cadence, per-sample interruption and end-of-travel hit test;
-/// and a fill or type step's `credential` precondition (C-BS1-1), which a
-/// daemon without it refuses with the whole frame.
+/// a fill or type step's `credential` precondition (C-BS1-1), which a
+/// daemon without it refuses with the whole frame; and fenced native field
+/// reads (`fieldState`).
 pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState"];
+
+/// What a browser host's daemon serves beside those, and no other: the
+/// host's whole profile in custody (`profile import|export|forget`, C-CD-P)
+/// and the private Program transport. A host sends either only to a daemon
+/// whose hello lists it.
+const HOST_FEATURES: &[&str] = &["profile", "browser-program-relay-v1"];
 
 /// Frames written and unanswered that the toolbox allows.
 const MAX_IN_FLIGHT: usize = 4;
@@ -89,6 +96,13 @@ impl Identity {
             browser_host: crate::native::workspace_role::current()
                 .is_ok_and(|role| role.is_browser_host()),
         }
+    }
+
+    /// What this daemon's hello lists: `FEATURES`, and on a browser host
+    /// `HOST_FEATURES` too.
+    fn features(&self) -> Vec<&'static str> {
+        let host: &[&str] = if self.browser_host { HOST_FEATURES } else { &[] };
+        FEATURES.iter().chain(host).copied().collect()
     }
 }
 
@@ -728,7 +742,7 @@ impl Endpoint {
             "protocol": frame::PROTOCOL,
             "catalog": catalog_identity(),
             "driverArtifactDigest": digest,
-            "features": FEATURES,
+            "features": self.identity.features(),
             "sessionCustody": site_protocol::VERSION,
             "excludedOps": EXCLUDED_OPS,
             "limits": {
