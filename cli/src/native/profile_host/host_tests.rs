@@ -2,6 +2,8 @@ use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
 const COOKIES: &[u8] = include_bytes!("../test_fixtures/profile-cookies.sqlite");
+/// Bytes standing for Chrome's password store; never a real credential.
+const LOGINS: &[u8] = b"nosecret fixture password store";
 
 fn write(root: &Path, relative: &str, bytes: &[u8]) {
     let path = root.join(relative);
@@ -17,6 +19,7 @@ fn stopped_host(scratch: &Path, name: &str) -> ProfileHost {
     write(&profile, "Last Version", b"154.0.8037.57");
     write(&profile, "Local State", b"{}");
     write(&profile, "Default/Cookies", COOKIES);
+    write(&profile, "Default/Login Data", LOGINS);
     write(
         &profile,
         "Default/IndexedDB/https_idb.test_0.indexeddb.leveldb/CURRENT",
@@ -88,6 +91,11 @@ fn a_unit_moves_from_one_host_to_another_and_exports_unchanged() {
     assert_eq!(
         std::fs::read(second.profile().join("Default/Cookies")).unwrap(),
         COOKIES
+    );
+    assert_eq!(
+        std::fs::read(second.profile().join("Default/Login Data")).unwrap(),
+        LOGINS,
+        "the passwords Chrome saved move with the unit"
     );
     assert!(!second.profile().join("Default/Sessions").exists());
     assert_eq!(
@@ -289,5 +297,22 @@ fn nothing_unsealed_is_written_outside_the_private_directory_or_the_callers_file
         names,
         ["profile", "unit.tar"],
         "no copy, partial or index file is left"
+    );
+}
+
+/// A fresh profile on a browser host is the vault (PLAN O4): its install
+/// writes no preference, so Chrome's password manager stays on and offers
+/// to save what a person signs in with.
+#[test]
+fn a_fresh_host_profile_keeps_chromes_password_manager() {
+    let scratch = tempfile::tempdir().unwrap();
+    let host = ProfileHost::at(scratch.path().join("profile-host"));
+    host.install(None, || unreachable!("a fresh profile reads no Chrome version"))
+        .unwrap();
+    assert!(host.installed());
+    assert_eq!(
+        std::fs::read_dir(host.profile()).unwrap().count(),
+        0,
+        "an empty profile: Chrome writes its own defaults at the first launch"
     );
 }

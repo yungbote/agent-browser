@@ -643,19 +643,19 @@ fn credential_click_receipt_requires_observed_username_focus() {
     );
 }
 
-/// A synthetic password form submitted through human sign-in mode. The
-/// fixture contains no real credential; its body is never read or logged.
-/// Run in separate processes with role=code and role=browser_host to inspect
-/// the native Save prompt and prove the fresh-profile preference boundary.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
-    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY"]);
-    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
-    env.set("DISPLAY", "");
+/// A synthetic sign-in form and its success page. The fixture holds no real
+/// credential; its body is never logged. The form reports a trusted pointer
+/// and the press that focuses its username; on `?verify` it also reports
+/// what its fields hold whenever they change or it is submitted. Every
+/// request's target arrives on the receiver, a submission as `submitted`.
+async fn credential_site() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (sent, seen) = tokio::sync::mpsc::unbounded_channel::<String>();
     let loads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let server = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
@@ -670,11 +670,16 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
                 let submitted = first.starts_with("POST /signed-in ");
                 let body = if submitted {
                     "<!doctype html><title>Fixture signed in</title><body style='background:#f0fff0'><h1>Signed in</h1><script>requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/settled')))</script>".to_string()
-                } else if target == "/" {
+                } else if target == "/" || target == "/?verify" {
                     let metadata = json!({"page":uuid::Uuid::new_v4().to_string(),"load":loads.fetch_add(1,std::sync::atomic::Ordering::SeqCst)+1});
                     let form = "<!doctype html><title>Fixture sign in</title><style>body{font:20px sans-serif}input{display:block;width:400px;height:40px;margin:12px}button{margin:12px}</style><form method=post action=/signed-in><label>Username<input name=username autocomplete=username autofocus></label><label>Password<input name=password type=password autocomplete=current-password></label><button>Sign in</button></form>";
                     let script = "const report=(kind,event,extra={})=>fetch('/'+kind+'?'+new URLSearchParams({...credentialFixture,webdriver:String(navigator.webdriver),trusted:String(event.isTrusted),...extra}));addEventListener('pointermove',event=>report('pointer',event),{once:true});addEventListener('pointerdown',event=>requestAnimationFrame(()=>report('pointerdown',event,{usernameFocused:String(document.activeElement===document.querySelector('[name=username]'))})),{once:true})";
-                    format!("{form}<script>window.credentialFixture={metadata};{script}</script>")
+                    let verify = if target == "/?verify" {
+                        "const fields=document.forms[0];const values=why=>fetch('/values?'+new URLSearchParams({why,username:fields.username.value,password:fields.password.value,autofilled:String(fields.password.matches(':autofill'))}));for(const name of ['username','password'])for(const type of ['input','change'])fields[name].addEventListener(type,()=>values(type));fields.addEventListener('submit',event=>{event.preventDefault();values('submit')})"
+                    } else {
+                        ""
+                    };
+                    format!("{form}<script>window.credentialFixture={metadata};{script};{verify}</script>")
                 } else {
                     String::new()
                 };
@@ -688,55 +693,46 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
             });
         }
     });
-    let mut state = DaemonState::new();
-    assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
-    let automation = ChromeMain::observe(&state).await;
-    let profile = automation.user_data_dir().to_string();
-    let preferences = std::fs::read(std::path::Path::new(&profile).join("Default/Preferences"))
-        .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap())
-        .unwrap_or_else(|error| {
-            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
-            json!({})
-        });
-    let host = super::workspace_role::current().unwrap().is_browser_host();
-    if host {
-        assert_eq!(preferences["credentials_enable_service"], false);
-    } else {
-        assert_ne!(preferences["credentials_enable_service"], false);
-    }
-    assert!(
-        preferences
-            .get("signin")
-            .is_none_or(|signin| signin.get("allowed").is_none()),
-        "no Chrome-account sign-in policy is added"
-    );
-    let automated_page = evaluate(&mut state, "window.credentialFixture").await;
-    assert!(automated_page["page"].is_string());
-    assert!(automated_page["load"].is_u64());
-    let automated_page = (
-        automated_page["page"].as_str().unwrap().to_string(),
-        automated_page["load"].as_u64().unwrap(),
-    );
-    let (x, y, _) = window_point(&state, 100.0, 70.0).await;
-    while seen.try_recv().is_ok() {}
-    let controller = acquire(&mut state).await;
-    assert_success(&sign_in(&mut state, &controller, 1, 600_000).await.0);
-    let person = ChromeMain::observe(&state).await;
-    person.assert_without_automation();
-    assert_eq!(person.user_data_dir(), profile);
+    (url, seen, server)
+}
+
+/// The page the automation browser shows the form on, which a fresh page of
+/// the sign-in browser must not be mistaken for.
+async fn automated_form_page(state: &mut DaemonState) -> (String, u64) {
+    let page = evaluate(state, "window.credentialFixture").await;
+    assert!(page["page"].is_string(), "{page}");
+    assert!(page["load"].is_u64(), "{page}");
+    (
+        page["page"].as_str().unwrap().to_string(),
+        page["load"].as_u64().unwrap(),
+    )
+}
+
+/// A person's first press on a fresh page of the sign-in browser: the
+/// pointer moves at `(x, y)`, the form's username, until a page loaded after
+/// the automated page reports it as trusted, then presses there until that
+/// page reports the press with its username focused. Answers the next input
+/// sequence after `sequence`.
+async fn person_presses_the_username(
+    state: &mut DaemonState,
+    controller: &str,
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    automated: &(String, u64),
+    (x, y): (f64, f64),
+    mut sequence: u64,
+) -> u64 {
     // Accept only a fresh human page's trusted pointer, never a delayed
     // report from the automated page used for coordinate calibration.
-    let mut sequence = 2;
     let human_page = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let mut input = control("input", &controller);
+            let mut input = control("input", controller);
             input["sequence"] = json!(sequence);
             input["expectedSurfaceGeneration"] = json!(state.window_display().unwrap().surface().generation);
             input["events"] = json!([{"type":"input_mouse","eventType":"mouseMoved","x":x + f64::from((sequence % 2) as u32)*4.0,"y":y,"button":"none","buttons":0}]);
-            assert_eq!(assert_success(&command(&input,&mut state).await)["status"], "applied");
+            assert_eq!(assert_success(&command(&input,state).await)["status"], "applied");
             sequence += 1;
             if let Ok(Some(path)) = tokio::time::timeout(Duration::from_millis(250),seen.recv()).await {
-                if let Some(page) = credential_page_receipt(&path, "pointer", &automated_page) {
+                if let Some(page) = credential_page_receipt(&path, "pointer", automated) {
                     break page;
                 }
             }
@@ -745,29 +741,28 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     if human_page.is_err() {
         eprintln!(
             "credential_failure_window={}",
-            dump_window(&state, "credential-fresh-page-failed")
+            dump_window(state, "credential-fresh-page-failed")
                 .await
                 .display()
         );
     }
     let human_page = human_page.expect("fresh human sign-in page accepted a real pointer");
-    let mut input = control("input", &controller);
+    let mut input = control("input", controller);
     input["sequence"] = json!(sequence);
     input["expectedSurfaceGeneration"] =
         json!(state.window_display().unwrap().surface().generation);
-    let click = vec![
-        json!({"type":"input_mouse","eventType":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1}),
-        json!({"type":"input_mouse","eventType":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1}),
-    ];
-    input["events"] = json!(click);
+    input["events"] = json!([
+        {"type":"input_mouse","eventType":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1},
+        {"type":"input_mouse","eventType":"mouseReleased","x":x,"y":y,"button":"left","buttons":0,"clickCount":1},
+    ]);
     assert_eq!(
-        assert_success(&command(&input, &mut state).await)["status"],
+        assert_success(&command(&input, state).await)["status"],
         "applied"
     );
     sequence += 1;
     let clicked = tokio::time::timeout(Duration::from_secs(8), async {
         while let Some(path) = seen.recv().await {
-            if credential_page_receipt(&path, "pointerdown", &automated_page).as_ref()
+            if credential_page_receipt(&path, "pointerdown", automated).as_ref()
                 == Some(&human_page)
             {
                 return;
@@ -779,12 +774,43 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     if clicked.is_err() {
         eprintln!(
             "credential_failure_window={}",
-            dump_window(&state, "credential-fresh-focus-failed")
+            dump_window(state, "credential-fresh-focus-failed")
                 .await
                 .display()
         );
     }
     clicked.expect("fresh human page received the trusted click and focused username");
+    sequence
+}
+
+/// Native keys a person presses in the sign-in browser, as one input line.
+async fn person_presses(
+    state: &mut DaemonState,
+    controller: &str,
+    sequence: u64,
+    events: Vec<Value>,
+) -> u64 {
+    let mut input = control("input", controller);
+    input["sequence"] = json!(sequence);
+    input["expectedSurfaceGeneration"] =
+        json!(state.window_display().unwrap().surface().generation);
+    input["events"] = json!(events);
+    assert_eq!(
+        assert_success(&command(&input, state).await)["status"],
+        "applied"
+    );
+    sequence + 1
+}
+
+/// With the username focused, the person types the fixture's username and
+/// password and submits; answers once the success page rendered.
+async fn person_signs_in_on_the_form(
+    state: &mut DaemonState,
+    controller: &str,
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    person: &ChromeMain,
+    sequence: u64,
+) -> u64 {
     let focused = state.window_display().unwrap().info().await.unwrap();
     assert!(
         focused
@@ -793,18 +819,13 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
             .any(|window| window.mapped && window.focused && window.pid == Some(person.pid)),
         "the owned human Chrome window has native focus before keys"
     );
-    input["sequence"] = json!(sequence);
     let mut events = Vec::new();
     events.extend(super::interaction::native_inserted_events("fixture"));
     events.extend(super::interaction::native_key_chord_events("Tab", None));
     // Deliberate nosecret test fixture only.
     events.extend(super::interaction::native_inserted_events("nosecret"));
     events.extend(super::interaction::native_key_chord_events("Enter", None));
-    input["events"] = json!(events);
-    assert_eq!(
-        assert_success(&command(&input, &mut state).await)["status"],
-        "applied"
-    );
+    let sequence = person_presses(state, controller, sequence, events).await;
     let submitted = tokio::time::timeout(Duration::from_secs(8), async {
         while let Some(path) = seen.recv().await {
             if path == "/settled" {
@@ -815,10 +836,56 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     })
     .await;
     if submitted.is_err() {
-        let path = dump_window(&state, "credential-submit-failed").await;
+        let path = dump_window(state, "credential-submit-failed").await;
         eprintln!("credential_failure_window={}", path.display());
     }
     submitted.expect("human sign-in submitted and rendered success");
+    sequence
+}
+
+/// A synthetic password form submitted through human sign-in mode, in a
+/// fresh profile the driver made for this browser and throws away: in any
+/// role, Chrome's offer to save new passwords starts off and the person's
+/// sign-in itself is untouched. A caller-selected profile is never
+/// rewritten. A browser host's managed profile, the vault, keeps the offer
+/// (the vault journey below).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
+    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY"]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    let (url, mut seen, server) = credential_site().await;
+    let mut state = DaemonState::new();
+    assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
+    let automation = ChromeMain::observe(&state).await;
+    let profile = automation.user_data_dir().to_string();
+    let preferences = |profile: &str| -> Value {
+        serde_json::from_slice(
+            &std::fs::read(std::path::Path::new(profile).join("Default/Preferences")).unwrap(),
+        )
+        .unwrap()
+    };
+    let launched = preferences(&profile);
+    assert_eq!(launched["credentials_enable_service"], false);
+    assert!(
+        launched
+            .get("signin")
+            .is_none_or(|signin| signin.get("allowed").is_none()),
+        "no Chrome-account sign-in policy is added"
+    );
+    let automated_page = automated_form_page(&mut state).await;
+    let (x, y, _) = window_point(&state, 100.0, 70.0).await;
+    while seen.try_recv().is_ok() {}
+    let controller = acquire(&mut state).await;
+    assert_success(&sign_in(&mut state, &controller, 1, 600_000).await.0);
+    let person = ChromeMain::observe(&state).await;
+    person.assert_without_automation();
+    assert_eq!(person.user_data_dir(), profile);
+    let sequence =
+        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
+            .await;
+    person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
     let display = state.window_display().unwrap();
     let screenshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -850,6 +917,7 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     .await
     .expect("native pixels show the rendered success page");
     if let Some(directory) = std::env::var_os("AMBIT_HOST_SAVE_EVIDENCE") {
+        let host = super::workspace_role::current().unwrap().is_browser_host();
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             std::path::PathBuf::from(directory).join(if host { "host.jpeg" } else { "code.jpeg" }),
@@ -857,54 +925,15 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
         )
         .unwrap();
     }
-    if !host {
-        // Fixture's fixed 1280px Chrome toolbar: the baseline shows its key
-        // icon; open the actual Save prompt without saving the test value.
-        let surface = display.surface();
-        let (key_x, key_y) = (f64::from(surface.width) - 278.0, 125.0);
-        let mut clicked = control("input", &controller);
-        clicked["sequence"] = json!(sequence + 1);
-        clicked["expectedSurfaceGeneration"] = json!(surface.generation);
-        clicked["events"] = json!([{"type":"input_mouse","eventType":"mouseMoved","x":key_x,"y":key_y,"button":"none","buttons":0},{"type":"input_mouse","eventType":"mousePressed","x":key_x,"y":key_y,"button":"left","buttons":1,"clickCount":1},{"type":"input_mouse","eventType":"mouseReleased","x":key_x,"y":key_y,"button":"left","buttons":0,"clickCount":1}]);
-        assert_success(&command(&clicked, &mut state).await);
-        let captured = display
-            .capture(super::display::CaptureRequest {
-                patches: false,
-                cursor: true,
-                wait_ms: 250,
-                budget_bytes: 4 * 1024 * 1024,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        if let (Some((capture, _)), Some(directory)) =
-            (captured.frame, std::env::var_os("AMBIT_HOST_SAVE_EVIDENCE"))
-        {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(capture.data.unwrap())
-                .unwrap();
-            std::fs::write(
-                std::path::PathBuf::from(directory).join("code-save-prompt.jpeg"),
-                bytes,
-            )
-            .unwrap();
-        }
-    }
     assert_success(&command(&control("release", &controller), &mut state).await);
-    if host {
-        let persisted: Value = serde_json::from_slice(
-            &std::fs::read(std::path::Path::new(&profile).join("Default/Preferences")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            persisted["credentials_enable_service"], false,
-            "human hand-back keeps the profile preference"
-        );
-    }
+    assert_eq!(
+        preferences(&profile)["credentials_enable_service"],
+        false,
+        "human hand-back keeps the profile preference"
+    );
     assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
     assert_success(&command(&json!({"action":"close"}), &mut state).await);
-    // A caller-selected fixture profile is never rewritten by host defaults.
+    // A caller-selected fixture profile is never rewritten by these defaults.
     let selected = tempfile::tempdir().unwrap();
     std::fs::create_dir(selected.path().join("Default")).unwrap();
     let selected_preferences = selected.path().join("Default/Preferences");
@@ -1971,4 +2000,238 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
         })
     );
     assert_success(&command(&json!({ "action": "close" }), &mut state).await);
+}
+
+/// The usernames Chrome saved for `realm` in `profile`'s password store
+/// (`Default/Login Data`); a site the person told Chrome never to save for
+/// is not one.
+fn saved_usernames(profile: &std::path::Path, realm: &str) -> Vec<String> {
+    let store = profile.join("Default/Login Data");
+    if !store.exists() {
+        return Vec::new();
+    }
+    super::profile_host::sqlite::rows(
+        &store,
+        &format!(
+            "SELECT username_value FROM logins WHERE signon_realm = '{realm}' AND blacklisted_by_user = 0"
+        ),
+    )
+    .expect("Chrome's password store reads")
+    .into_iter()
+    .filter_map(|row| match row.into_iter().next() {
+        Some(super::profile_host::sqlite::Column::Text(username)) => Some(username),
+        _ => None,
+    })
+    .collect()
+}
+
+/// After a successful sign-in, the person accepts Chrome's own offer to save
+/// the password, as the offer's announcement tells them: Alt+Shift+A focuses
+/// the offer Chrome showed without focus, Enter presses its default button,
+/// Save. Answers the next input sequence and the windows Chrome showed
+/// beside its own, for the evidence.
+async fn person_accepts_chromes_save_offer(
+    state: &mut DaemonState,
+    controller: &str,
+    person: &ChromeMain,
+    sequence: u64,
+) -> (u64, Vec<Value>) {
+    let display = state.window_display().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let windows = loop {
+        let windows: Vec<Value> = display
+            .info()
+            .await
+            .unwrap()
+            .windows
+            .iter()
+            .filter(|window| window.mapped && window.pid == Some(person.pid))
+            .map(|window| json!({"x":window.x,"y":window.y,"width":window.width,
+                "height":window.height,"type":window.window_type}))
+            .collect();
+        if windows.len() > 1 || Instant::now() >= deadline {
+            break windows;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let mut events = super::interaction::native_key_chord_events("a", Some(1 | 8));
+    events.extend(super::interaction::native_key_chord_events("Enter", None));
+    let sequence = person_presses(state, controller, sequence, events).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eprintln!(
+        "vault_offer_window={}",
+        dump_window(state, "vault-offer").await.display()
+    );
+    (sequence, windows)
+}
+
+/// The sealed profile is the vault (PLAN O4). On a browser host whose Chrome
+/// runs with `--password-store=basic` (no OS keyring), a person signs in on
+/// the site through the private sign-in path and accepts Chrome's own offer
+/// to save the password; the hand-back's graceful stop packs it into the
+/// unit, `export --stop` hands that over and the host is wiped. A fresh host
+/// imports the unit: its `Login Data` holds the password before Chrome first
+/// starts, and Chrome fills the site's form from it for the person. A
+/// conversation's profile, which the driver makes for one browser and
+/// throws away, refuses to save the same sign-in. The role is fixed per
+/// process, so each runs in its own, with a throwaway home.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none()
+{
+    const CHILD: &str = "AMBIT_VAULT_JOURNEY_SCRATCH";
+    let Some(scratch) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        for role in ["browser_host", "code"] {
+            let scratch = tempfile::Builder::new()
+                .prefix("ab-vault-journey-")
+                .tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
+                .unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "native::sign_in_e2e_tests::e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, scratch.path())
+                .env(crate::native::workspace_role::VARIABLE, role)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the {role} journey's process failed: {status}");
+        }
+        return;
+    };
+    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY", "HOME", "AGENT_BROWSER_NAMESPACE"]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    env.remove("AGENT_BROWSER_NAMESPACE");
+    let host = super::workspace_role::current().unwrap().is_browser_host();
+    let (first_home, second_home) = (scratch.join("first"), scratch.join("second"));
+    std::fs::create_dir_all(&first_home).unwrap();
+    std::fs::create_dir_all(&second_home).unwrap();
+    let (url, mut seen, server) = credential_site().await;
+    let unit = scratch.join("handed.tar");
+
+    // A person signs in through the private sign-in path and accepts
+    // Chrome's offer to save the password.
+    env.set("HOME", first_home.to_str().unwrap());
+    let mut state = DaemonState::new();
+    if host {
+        let installed = command(&json!({"action":"profile_import","fresh":true}), &mut state).await;
+        assert_eq!(assert_success(&installed)["installed"], true, "{installed}");
+    }
+    assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
+    let profile = std::path::PathBuf::from(ChromeMain::observe(&state).await.user_data_dir());
+    if host {
+        assert_eq!(profile, first_home.join(".agent-browser/profile-host/profile"));
+    }
+    let automated_page = automated_form_page(&mut state).await;
+    let (x, y, _) = window_point(&state, 100.0, 70.0).await;
+    while seen.try_recv().is_ok() {}
+    let controller = acquire(&mut state).await;
+    assert_success(&sign_in(&mut state, &controller, 1, 600_000).await.0);
+    let person = ChromeMain::observe(&state).await;
+    person.assert_without_automation();
+    assert!(person.has("--password-store=basic"), "no OS keyring holds the password");
+    let sequence =
+        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
+            .await;
+    let sequence =
+        person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
+    let (_, offered) = person_accepts_chromes_save_offer(&mut state, &controller, &person, sequence).await;
+    assert_eq!(
+        assert_success(&command(&control("release", &controller), &mut state).await)["status"],
+        "released"
+    );
+    let saved = saved_usernames(&profile, &url);
+    if !host {
+        assert_eq!(saved, Vec::<String>::new(), "a conversation's profile saves no password; Chrome showed {offered:?}");
+        println!("VAULT {}", json!({"role":"code","offered":offered,"saved":saved}));
+        assert_success(&command(&json!({"action":"close"}), &mut state).await);
+        server.abort();
+        return;
+    }
+    let exported = command(
+        &json!({"action":"profile_export","archive":unit.to_str().unwrap(),"stop":true}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(
+        assert_success(&exported)["manifest"]["format"],
+        "ambit.browser-profile.v1",
+        "{exported}"
+    );
+    assert_eq!(saved_usernames(&profile, &url), ["fixture"], "Chrome saved the password in the host's profile; Chrome showed {offered:?}");
+    drop(state);
+    std::fs::remove_dir_all(&first_home).unwrap();
+
+    // A fresh host: the unit carries the password store, and Chrome fills
+    // the site's form from it for the person.
+    env.set("HOME", second_home.to_str().unwrap());
+    let mut state = DaemonState::new();
+    let installed = command(
+        &json!({"action":"profile_import","archive":unit.to_str().unwrap()}),
+        &mut state,
+    )
+    .await;
+    assert_eq!(assert_success(&installed)["installed"], true, "{installed}");
+    let imported = second_home.join(".agent-browser/profile-host/profile");
+    assert_eq!(
+        saved_usernames(&imported, &url),
+        ["fixture"],
+        "the imported profile's Login Data holds the password before Chrome starts"
+    );
+    let verify = format!("{url}?verify");
+    assert_success(&command(&json!({"action":"navigate","url":verify}), &mut state).await);
+    let automated_page = automated_form_page(&mut state).await;
+    let (x, y, _) = window_point(&state, 100.0, 70.0).await;
+    while seen.try_recv().is_ok() {}
+    let controller = acquire(&mut state).await;
+    assert_success(&sign_in(&mut state, &controller, 1, 600_000).await.0);
+    let person = ChromeMain::observe(&state).await;
+    person.assert_without_automation();
+    assert_eq!(person.user_data_dir(), imported.to_str().unwrap());
+    // The press on the username opens Chrome's list of saved sign-ins; the
+    // person takes the first. A form Chrome filled when it loaded shows its
+    // values to the page after that first press too.
+    let sequence =
+        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
+            .await;
+    let mut events = super::interaction::native_key_chord_events("ArrowDown", None);
+    events.extend(super::interaction::native_key_chord_events("Enter", None));
+    person_presses(&mut state, &controller, sequence, events).await;
+    let filled = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(path) = seen.recv().await {
+            let Some(query) = path.strip_prefix("/values?") else {
+                continue;
+            };
+            let values: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect();
+            if values.get("password").map(String::as_str) == Some("nosecret") {
+                return values;
+            }
+        }
+        panic!("fixture server stopped");
+    })
+    .await;
+    if filled.is_err() {
+        eprintln!(
+            "vault_fill_window={}",
+            dump_window(&state, "vault-fill-failed").await.display()
+        );
+    }
+    let filled = filled.expect("Chrome filled the site's form from the imported profile");
+    assert_eq!(filled["username"], "fixture", "{filled:?}");
+    assert_eq!(
+        assert_success(&command(&control("release", &controller), &mut state).await)["status"],
+        "released"
+    );
+    println!(
+        "VAULT {}",
+        json!({"role":"browser_host","offered":offered,"filled":{"why":filled["why"],"autofilled":filled["autofilled"]}})
+    );
+    assert_success(&command(&json!({"action":"close"}), &mut state).await);
+    server.abort();
 }

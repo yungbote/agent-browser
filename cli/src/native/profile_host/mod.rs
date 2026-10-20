@@ -7,7 +7,7 @@
 //! writes only the caller's new file.
 
 pub(crate) mod index;
-mod sqlite;
+pub(crate) mod sqlite;
 pub(crate) mod unit;
 
 use serde_json::{json, Value};
