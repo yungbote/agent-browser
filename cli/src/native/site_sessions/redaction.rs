@@ -457,9 +457,8 @@ fn longest_value(value: &Value) -> usize {
 /// value as soon as a form matches; within longer text as its form allows
 /// (`Form::masks_within`). Small generic storage settings and short base64
 /// or hex retain whole-value matching so they do not erase ordinary prose,
-/// numbers or encoded payloads. Every
-/// position is examined, inside an earlier match too, and overlapping
-/// matches are masked as one span.
+/// numbers or encoded payloads. Every position is examined, inside an
+/// earlier match too, and overlapping matches are masked as one span.
 fn text(value: &str, forms: &[Form<'_>]) -> String {
     // With no escape introducer, every spelling is its literal bytes.
     let literal = !value.contains(ESCAPES);
