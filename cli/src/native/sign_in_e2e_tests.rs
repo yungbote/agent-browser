@@ -2094,7 +2094,7 @@ async fn person_accepts_chromes_save_offer(
 /// process, so each runs in its own, with a throwaway home.
 fn vault_password() -> &'static str {
     if std::env::var_os("AMBIT_VAULT_SHORT_CREDENTIAL").is_some() {
-        "qwer" // Deliberate public nosecret fixture, accepted by Chrome unchanged.
+        "1234" // Deliberate public nosecret fixture.
     } else {
         "nosecret café <&\" + \u{1f680}"
     }
@@ -2129,8 +2129,36 @@ async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
     response["data"].clone()
 }
 
+fn vault_agent_frames(action: &str, directory: &std::path::Path) -> [Value; 3] {
+    [
+        json!({"action":"ambit_browser_agent","type":"hello","id":1,"protocol":1,
+            "channel":uuid::Uuid::new_v4().to_string(),"actionId":action,"ownerGeneration":"1",
+            "binding":{"version":1,"namespace":"v","session":"v","requireSandbox":true,"browserHost":true}}),
+        json!({"action":"ambit_browser_agent","type":"site_sessions.offer","id":2,"sites":[]}),
+        json!({"action":"ambit_browser_agent","type":"sequence","id":1234,"actionId":action,
+            "ownerGeneration":"1","directory":directory,"steps":[{"op":"agent_browser_eval","arguments":{
+                "script":"JSON.stringify([document.forms[0].password.value,...window.vaultFixtureCanaries].flatMap(value=>[value,encodeURIComponent(value),new URLSearchParams({p:value}).toString().slice(2),Array.from(value,c=>'&#'+c.codePointAt(0)+';').join(''),JSON.stringify(value)]))"}},
+                {"op":"agent_browser_eval","arguments":{"script":"'Ordinary control data'"}}]}),
+    ]
+}
+
+#[test]
+fn vault_agent_fixture_frames_follow_the_native_protocol() {
+    let frames = vault_agent_frames(
+        &uuid::Uuid::new_v4().to_string(),
+        std::path::Path::new("/vault-fixture"),
+    );
+    for frame in frames {
+        assert!(
+            super::agent_channel::frame::Frame::parse(&frame).is_ok(),
+            "the vault fixture sends a valid native frame"
+        );
+    }
+}
+
 /// The host hands the same real daemon to an agent channel before the CLI
-/// observes its network again. No canary is supplied in any agent frame.
+/// observes its network again. The short fixture also equals a protocol id;
+/// no credential input supplies it to the registry.
 async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
     #[cfg(not(unix))]
     {
@@ -2148,26 +2176,21 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
         let action = uuid::Uuid::new_v4().to_string();
         let directory = scratch.join("a");
         std::fs::create_dir(&directory).unwrap();
-        let frames = [
-            json!({"action":"ambit_browser_agent","type":"hello","id":1,"protocol":1,
-                "channel":uuid::Uuid::new_v4().to_string(),"actionId":action,"ownerGeneration":"1",
-                "binding":{"version":1,"namespace":"v","session":"v","requireSandbox":true,"browserHost":true}}),
-            json!({"action":"ambit_browser_agent","type":"site_sessions.offer","id":2,"sites":[]}),
-            json!({"action":"ambit_browser_agent","type":"sequence","id":"qwer","actionId":action,
-                "ownerGeneration":"1","directory":directory,"steps":[{"op":"agent_browser_eval","arguments":{
-                    "script":"JSON.stringify([document.forms[0].password.value,...window.vaultFixtureCanaries].flatMap(value=>[value,encodeURIComponent(value),new URLSearchParams({p:value}).toString().slice(2),Array.from(value,c=>'&#'+c.codePointAt(0)+';').join(''),JSON.stringify(value)]))"}},
-                    {"op":"agent_browser_eval","arguments":{"script":"'Ordinary control data'"}}]}),
-        ];
+        let frames = vault_agent_frames(&action, &directory);
         let mut response = Value::Null;
         for frame in frames {
             let mut bytes = serde_json::to_vec(&frame).unwrap();
             bytes.push(b'\n');
             writer.write_all(&bytes).await.unwrap();
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(45), reader.read_line(&mut line))
+            let read = tokio::time::timeout(Duration::from_secs(45), reader.read_line(&mut line))
                 .await
                 .unwrap()
                 .unwrap();
+            assert_ne!(
+                read, 0,
+                "the native agent replied before closing its socket"
+            );
             response = serde_json::from_str(&line).unwrap();
             assert_eq!(
                 response["id"], frame["id"],
@@ -2217,7 +2240,7 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
                 "resultKind":result.map(|value|match value {Value::Null=>"null",Value::Bool(_)=>"boolean",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"}),
                 "forms":forms.map(Vec::len),
                 "ordinaryUnchanged":ordinary_unchanged,
-                "credentialIdentityPreserved":response["id"] == "qwer",
+                "credentialIdentityPreserved":response["id"] == 1234,
                 "originalsPresent":forms.map(|forms|forms.iter().zip(&originals).map(|(value,original)|value.as_str().is_some_and(|value|value.contains(original))).collect::<Vec<_>>()),
                 "markersPresent":forms.map(|forms|forms.iter().map(|value|value.as_str().is_some_and(|value|value.contains("[redacted credential]"))).collect::<Vec<_>>()),
                 "anyCanaryText":response.to_string().contains("nosecret")
