@@ -17,7 +17,10 @@ try:
         database = sqlite3.connect(target)
         source.backup(database)
         database.execute(
-            "UPDATE logins SET password_value = ? WHERE length(password_value) > 0",
+            "UPDATE logins SET password_value = ?, username_value = 'synthetic-other', "
+            "signon_realm = 'https://vault-fixture.invalid/', "
+            "origin_url = 'https://vault-fixture.invalid/', "
+            "action_url = 'https://vault-fixture.invalid/' WHERE length(password_value) > 0",
             (b"v10" + bytes.fromhex(ciphertext),),
         )
         database.commit()
