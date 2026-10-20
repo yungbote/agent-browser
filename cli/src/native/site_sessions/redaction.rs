@@ -298,6 +298,20 @@ impl Form<'_> {
         bytes >= 8 || *credential
     }
 
+    /// The characters a spelling of this form can begin with: its first
+    /// character, and for its text also `%` and `&`, which begin an escaped
+    /// first character, and `+` when its first character is a space.
+    fn initials(&self) -> Vec<char> {
+        let Some(first) = self.shortest().chars().next() else {
+            return Vec::new();
+        };
+        match self {
+            Self::Text { .. } if first == ' ' => vec![first, '%', '&', '+'],
+            Self::Text { .. } => vec![first, '%', '&'],
+            Self::Encoded { .. } => vec![first],
+        }
+    }
+
     /// Where this form ends when it starts at `at` in `output`: its longest
     /// spelling there.
     fn ends_at(&self, output: &str, at: usize) -> Option<usize> {
@@ -482,24 +496,31 @@ fn text(value: &str, forms: &[Form<'_>]) -> String {
         }
     }
     let mut marker_at = 0;
-    let first: BTreeSet<_> = forms
-        .iter()
-        .filter_map(|form| form.shortest().chars().next())
-        .collect();
+    // A position is tried against each form a spelling of which can begin
+    // with its character (`Form::initials`): every form is still tried
+    // wherever it can start, and only there.
+    let mut starting: BTreeMap<char, Vec<&Form<'_>>> = BTreeMap::new();
+    for form in forms {
+        for initial in form.initials() {
+            starting.entry(initial).or_default().push(form);
+        }
+    }
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut at = 0;
-    while let Some((offset, character)) = value[at..]
-        .char_indices()
-        .find(|(_, character)| first.contains(character) || ESCAPES.contains(character))
+    while let Some((start, character, candidates)) =
+        value[at..].char_indices().find_map(|(offset, character)| {
+            starting
+                .get(&character)
+                .map(|candidates| (at + offset, character, candidates))
+        })
     {
-        let start = at + offset;
         at = start + character.len_utf8();
         while markers.get(marker_at).is_some_and(|span| span.end <= start) {
             marker_at += 1;
         }
         // Match the original bytes once. A shorter literal encoding must
         // not rewrite the inside of a longer percent or HTML spelling first.
-        let end = forms
+        let end = candidates
             .iter()
             .filter_map(|form| {
                 let end = if literal {
