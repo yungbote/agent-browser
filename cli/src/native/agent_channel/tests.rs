@@ -1056,6 +1056,197 @@ async fn a_host_only_reply_keeps_its_data_on_an_idle_channel_as_beside_a_sequenc
     assert_eq!(idle["data"], beside["data"], "{idle}");
 }
 
+/// The daemon's own browser over a DevTools connection that answers what
+/// an observation reads of a page whose main frame holds `fields` text
+/// fields, and counts the native field identity reads it is asked for:
+/// each call carrying the identity request, by the nodes it covers.
+struct Devtools {
+    browser: Arc<dispatch::DaemonBrowser>,
+    identities: Arc<StdMutex<Vec<usize>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Devtools {
+    async fn start(fields: usize) -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let identities = Arc::new(StdMutex::new(Vec::new()));
+        let counted = identities.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let attached = json!({"method":"Target.attachedToTarget","params":{"sessionId":"S1",
+                "waitingForDebugger":false,"targetInfo":{"targetId":"T1","type":"page",
+                "url":"https://example.test/"}}});
+            socket
+                .send(Message::Text(attached.to_string()))
+                .await
+                .unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let result = observed_page(&command, fields, &counted);
+                let reply = json!({ "id": command["id"], "result": result });
+                if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut manager =
+            crate::native::browser::tests::test_manager(vec![crate::native::browser::PageInfo {
+                tab_id: 1,
+                label: None,
+                target_id: "T1".into(),
+                session_id: "S1".into(),
+                url: "https://example.test/".into(),
+                title: "Fields".into(),
+                target_type: "page".into(),
+            }])
+            .await;
+        manager.client = Arc::new(
+            crate::native::cdp::client::CdpClient::connect(&format!("ws://{address}"))
+                .await
+                .unwrap(),
+        );
+        let mut state = crate::native::actions::DaemonState::new();
+        state.browser = Some(manager);
+        Self {
+            browser: Arc::new(dispatch::DaemonBrowser::new(Arc::new(
+                tokio::sync::Mutex::new(state),
+            ))),
+            identities,
+            server,
+        }
+    }
+}
+
+impl Drop for Devtools {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+/// What the page answers `command`: its main frame `F` of document `L`,
+/// the channel's world, a scan listing `fields` text fields, their handles,
+/// nodes and accessibility; an identity read of any nodes answers each
+/// available in the page's origin.
+fn observed_page(command: &Value, fields: usize, identities: &StdMutex<Vec<usize>>) -> Value {
+    let params = &command["params"];
+    let node = |object: &Value| {
+        object
+            .as_str()
+            .and_then(|object| object.strip_prefix("element-"))
+            .and_then(|node| node.parse::<i64>().ok())
+    };
+    match command["method"].as_str().unwrap_or_default() {
+        "Page.getFrameTree" => {
+            json!({"frameTree":{"frame":{"id":"F","loaderId":"L","url":"https://example.test/"}}})
+        }
+        "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+        "Runtime.evaluate" => {
+            let expression = params["expression"].as_str().unwrap_or_default();
+            if expression == "globalThis.__ambitObserved" {
+                json!({"result":{"type":"object","objectId":"observed"}})
+            } else if expression.contains("createTreeWalker") {
+                let facts: Vec<Value> = (1..=fields)
+                    .map(|n| {
+                        json!({"kind":"field","inputType":"text","multiline":false,"secret":false,
+                        "documentOrigin":"https://example.test","origin":null,"autocomplete":null,
+                        "controls":false,"download":false,"text":"","frameOrigin":null,
+                        "box":{"x":10,"y":40 * n,"width":200,"height":30}})
+                    })
+                    .collect();
+                json!({"result":{"type":"object","value":{"viewport":{"width":800,"height":600},
+                    "total":fields,"facts":facts,"frames":[],"canvasCoverage":0}}})
+            } else {
+                json!({"result":{"type":"boolean","value":true}})
+            }
+        }
+        "Runtime.getProperties" => json!({ "result": (0..fields)
+            .map(|index| json!({"name":index.to_string(),
+                "value":{"objectId":format!("element-{}", index + 1)}}))
+            .collect::<Vec<_>>() }),
+        "DOM.describeNode" => json!({"node":{"backendNodeId":node(&params["objectId"])}}),
+        "Accessibility.getPartialAXTree" => json!({"nodes":[{
+            "backendDOMNodeId":params["backendNodeId"],"role":{"value":"textbox"},
+            "name":{"value":format!("Field {}", params["backendNodeId"])},"ignored":false}]}),
+        "DOM.resolveNode" => {
+            json!({"object":{"objectId":format!("element-{}", params["backendNodeId"])}})
+        }
+        "Runtime.callFunctionOn" => {
+            let arguments = params["arguments"].as_array().cloned().unwrap_or_default();
+            if !arguments
+                .iter()
+                .any(|argument| argument["value"] == json!({"kind":"identity"}))
+            {
+                return json!({"result":{"type":"undefined"}});
+            }
+            let nodes = arguments
+                .iter()
+                .filter(|argument| argument.get("objectId").is_some())
+                .count();
+            identities.lock().unwrap().push(nodes);
+            json!({"result":{"type":"object","value":
+                vec![json!({"status":"available","origin":"https://example.test"}); nodes]}})
+        }
+        _ => json!({}),
+    }
+}
+
+/// A frame reads native field identity only when it asks (`identify`): an
+/// observation that does not ask reads none, and one that asks reads every
+/// candidate's in one identity read of the frame that owns them, whatever
+/// their number.
+#[tokio::test]
+async fn an_observation_reads_field_identity_only_when_its_frame_asks_and_then_once() {
+    let devtools = Devtools::start(5).await;
+    let endpoint = endpoint();
+    let (_d, path) = directory();
+    let (mut host, hello) = Host::hello(&endpoint, &devtools.browser, json!({})).await;
+    assert_eq!(hello["success"], true, "{hello}");
+    let mut observe = sequence(2, "41", json!([]), &path);
+    observe["observe"] = json!(true);
+    host.send(observe.clone()).await;
+    let plain = host.reply().await;
+    let candidates = plain["observation"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 5, "{plain}");
+    assert!(
+        candidates
+            .iter()
+            .all(|candidate| candidate.get("field").is_none()),
+        "{plain}"
+    );
+    assert_eq!(
+        *devtools.identities.lock().unwrap(),
+        Vec::<usize>::new(),
+        "an observation that does not ask reads no field identity"
+    );
+
+    observe["id"] = json!(3);
+    observe["identify"] = json!(true);
+    host.send(observe).await;
+    let identified = host.reply().await;
+    assert_eq!(identified["success"], true, "{identified}");
+    let candidates = identified["observation"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 5, "{identified}");
+    for candidate in candidates {
+        let field = &candidate["field"];
+        assert_eq!(field["targetId"], "T1", "{candidate}");
+        assert_eq!(field["loaderId"], "L");
+        assert_eq!(field["frameId"], "F");
+        assert_eq!(field["frameLoaderId"], "L");
+        assert_eq!(field["origin"], "https://example.test");
+        assert_eq!(field["backendNodeId"], candidate["backendNodeId"]);
+        assert!(field["pageGeneration"].is_string());
+    }
+    assert_eq!(
+        *devtools.identities.lock().unwrap(),
+        [5],
+        "one identity read covers every candidate of the frame"
+    );
+}
+
 fn wait() -> Value {
     step("agent_browser_wait_ms", json!({ "ms": 1 }))
 }

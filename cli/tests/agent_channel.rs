@@ -515,9 +515,23 @@ fn e2e_agent_channel_field_state_is_fresh_complete_native_and_private() {
         )]),
     );
     assert_eq!(opened["success"], true, "{opened}");
+    // A frame that does not ask for native field identity reads none:
+    // neither its candidates nor its resolutions carry one.
     let mut discover = sequence(&host, json!([]));
     discover["resolve"] = json!(["#long", "#opaque", "#choice"]);
     discover["observe"] = json!(true);
+    let unasked = channel.call(discover.clone()).0;
+    let nodes: Vec<&Value> = unasked["resolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(unasked["observation"]["candidates"].as_array().unwrap())
+        .collect();
+    assert!(
+        nodes.len() > 3 && nodes.iter().all(|node| node.get("field").is_none()),
+        "{unasked}"
+    );
+    discover["identify"] = json!(true);
     let initial = channel.call(discover).0;
     let fields: Vec<Value> = initial["resolved"]
         .as_array()
@@ -619,6 +633,7 @@ fn e2e_agent_channel_field_state_is_fresh_complete_native_and_private() {
     }
     let mut observe = sequence(&host, json!([]));
     observe["observe"] = json!(true);
+    observe["identify"] = json!(true);
     let all = channel.call(observe).0;
     let batch:Vec<Value>=all["observation"]["candidates"].as_array().unwrap().iter().filter(|candidate|candidate["name"].as_str().is_some_and(|name|name.starts_with("Batch "))).map(|candidate|json!({"field":candidate["field"],"expect":{"kind":"text","value":format!("nosecret-{}",candidate["name"].as_str().unwrap().trim_start_matches("Batch "))}})).collect();
     assert_eq!(batch.len(), 40, "The real page's whole visible batch");
