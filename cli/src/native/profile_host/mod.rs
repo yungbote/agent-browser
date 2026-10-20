@@ -203,8 +203,10 @@ impl ProfileHost {
                     .map(drop)
                     .map_err(Refusal::from)
             }),
-            None => crate::native::cdp::profiles::prepare_new_host_profile(&incoming)
-                .map_err(Refusal::Failed),
+            // An empty profile: Chrome writes its own defaults, its
+            // password manager on, at the first launch. This profile is
+            // the vault.
+            None => Ok(()),
         };
         if let Err(refusal) = materialized {
             let _ = std::fs::remove_dir_all(&incoming);

@@ -41,11 +41,13 @@ pub(crate) fn create_temporary(prefix: &str) -> Result<PathBuf, String> {
     create(&std::env::temp_dir(), prefix, machine_run())
 }
 
-/// A freshly created host-owned profile has no saved credentials to import.
-/// Disable Chrome's offer to save new passwords; the vault owns that choice.
+/// A profile the driver makes for one browser and throws away keeps no
+/// password: Chrome's offer to save new passwords starts off, whatever the
+/// role. The one profile that keeps passwords is a browser host's managed
+/// profile, the sealed vault (`profile_host`), which is never made here.
 /// This does not restrict Chrome-account or website sign-in, or claim to
 /// disable filling credentials already available through an account store.
-pub(crate) fn prepare_new_host_profile(directory: &Path) -> Result<(), String> {
+pub(crate) fn prepare_temporary_profile(directory: &Path) -> Result<(), String> {
     use std::io::Write;
     let defaults = directory.join("Default");
     std::fs::create_dir(&defaults)
@@ -130,10 +132,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_host_profile_disables_new_saving_without_account_signin_policy() {
+    fn a_temporary_profile_disables_new_saving_without_account_signin_policy() {
         let root = tempfile::tempdir().unwrap();
         let profile = create(root.path(), OWN, None).unwrap();
-        prepare_new_host_profile(&profile).unwrap();
+        prepare_temporary_profile(&profile).unwrap();
         let file = profile.join("Default/Preferences");
         let prefs: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
@@ -152,12 +154,12 @@ mod tests {
     }
 
     #[test]
-    fn new_host_preparation_does_not_overwrite_a_preexisting_profile() {
+    fn temporary_preparation_does_not_overwrite_a_preexisting_profile() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("Default")).unwrap();
         let file = root.path().join("Default/Preferences");
         std::fs::write(&file, b"{\"credentials_enable_service\":true}").unwrap();
-        assert!(prepare_new_host_profile(root.path()).is_err());
+        assert!(prepare_temporary_profile(root.path()).is_err());
         assert_eq!(
             std::fs::read(file).unwrap(),
             b"{\"credentials_enable_service\":true}"
@@ -166,13 +168,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_host_preparation_never_follows_a_default_profile_link() {
+    fn temporary_preparation_never_follows_a_default_profile_link() {
         let root = tempfile::tempdir().unwrap();
         let target = tempfile::tempdir().unwrap();
         let file = target.path().join("Preferences");
         std::fs::write(&file, b"fixture-preserved").unwrap();
         std::os::unix::fs::symlink(target.path(), root.path().join("Default")).unwrap();
-        assert!(prepare_new_host_profile(root.path()).is_err());
+        assert!(prepare_temporary_profile(root.path()).is_err());
         assert_eq!(std::fs::read(file).unwrap(), b"fixture-preserved");
     }
 
