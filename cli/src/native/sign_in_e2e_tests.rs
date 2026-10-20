@@ -2426,7 +2426,7 @@ async fn imported_vault_output_is_redacted(
         println!("VAULT_RUNTIME_STAGE reopen_blank");
         vault_cli(scratch, &["open", "about:blank"]).await;
         println!("VAULT_RUNTIME_STAGE reopen_form");
-        vault_cli(scratch, &["open", &format!("{url}?runtime")]).await;
+        vault_cli(scratch, &["open", &format!("{url}?verify")]).await;
         LATE_VAULT_PASSWORD
     } else {
         vault_password()
