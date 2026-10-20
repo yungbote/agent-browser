@@ -431,7 +431,9 @@ fn longest_value(value: &Value) -> usize {
 /// `value` with each matching original span replaced by the marker: the whole
 /// value as soon as a form matches; within longer text any known credential
 /// or an occurrence of eight bytes or more. Small generic storage settings
-/// retain whole-value matching so they do not erase ordinary prose.
+/// retain whole-value matching so they do not erase ordinary prose. Every
+/// position is examined, inside an earlier match too, and overlapping
+/// matches are masked as one span.
 fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
     if forms.is_empty() {
         return value.to_owned();
@@ -462,13 +464,14 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
         .iter()
         .filter_map(|(form, _)| form.shortest().chars().next())
         .collect();
-    let mut result = String::with_capacity(value.len());
-    let (mut copied, mut at) = (0, 0);
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
     while let Some((offset, character)) = value[at..]
         .char_indices()
         .find(|(_, character)| first.contains(character) || ESCAPES.contains(character))
     {
         let start = at + offset;
+        at = start + character.len_utf8();
         while markers.get(marker_at).is_some_and(|span| span.end <= start) {
             marker_at += 1;
         }
@@ -493,14 +496,19 @@ fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
                     .is_some_and(|span| span.start <= start && *end <= span.end)
             })
             .max();
-        match end {
-            Some(end) => {
-                result.push_str(&value[copied..start]);
-                result.push_str(MARKER);
-                (copied, at) = (end, end);
+        if let Some(end) = end {
+            match spans.last_mut() {
+                Some(span) if start < span.end => span.end = span.end.max(end),
+                _ => spans.push(start..end),
             }
-            None => at = start + character.len_utf8(),
         }
+    }
+    let mut result = String::with_capacity(value.len());
+    let mut copied = 0;
+    for span in spans {
+        result.push_str(&value[copied..span.start]);
+        result.push_str(MARKER);
+        copied = span.end;
     }
     result.push_str(&value[copied..]);
     result
