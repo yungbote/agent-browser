@@ -2101,11 +2101,12 @@ async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
         .expect("the vault journey needs the matching CLI beside its test harness");
     let mut command = tokio::process::Command::new(executable);
     command
-        .args(["--session", "vault-output", "--json"])
+        .args(["--session", "v", "--json"])
         .args(args)
         .env("HOME", scratch.join("cli-home"))
-        .env("AGENT_BROWSER_SOCKET_DIR", scratch.join("cli-sockets"))
-        .env_remove("AGENT_BROWSER_NAMESPACE")
+        .env("AGENT_BROWSER_SOCKET_DIR", scratch.join("s"))
+        .env("AGENT_BROWSER_NAMESPACE", "v")
+        .env("AGENT_BROWSER_REQUIRE_SANDBOX", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(45), command.output())
@@ -2122,6 +2123,74 @@ async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
     response["data"].clone()
 }
 
+/// The host hands the same real daemon to an agent channel before the CLI
+/// observes its network again. No canary is supplied in any agent frame.
+async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = scratch;
+        panic!("the managed Linux vault fixture requires Unix sockets");
+    }
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncBufReadExt;
+        let socket = tokio::net::UnixStream::connect(scratch.join("s/namespaces/v/run/v.sock"))
+            .await
+            .unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let mut reader = tokio::io::BufReader::new(reader);
+        let action = uuid::Uuid::new_v4().to_string();
+        let directory = scratch.join("a");
+        std::fs::create_dir(&directory).unwrap();
+        let frames = [
+            json!({"action":"ambit_browser_agent","type":"hello","id":1,"protocol":1,
+                "channel":uuid::Uuid::new_v4().to_string(),"actionId":action,"ownerGeneration":"1",
+                "binding":{"version":1,"namespace":"v","session":"v","requireSandbox":true,"browserHost":true}}),
+            json!({"action":"ambit_browser_agent","type":"site_sessions.offer","id":2,"sites":[]}),
+            json!({"action":"ambit_browser_agent","type":"sequence","id":3,"actionId":action,
+                "ownerGeneration":"1","directory":directory,"steps":[{"op":"agent_browser_eval","arguments":{
+                    "script":"JSON.stringify([document.forms[0].password.value,...window.vaultFixtureCanaries].flatMap(value=>[value,encodeURIComponent(value),new URLSearchParams({p:value}).toString().slice(2),Array.from(value,c=>'&#'+c.codePointAt(0)+';').join(''),JSON.stringify(value)]))"}}]}),
+        ];
+        let mut response = Value::Null;
+        for frame in frames {
+            let mut bytes = serde_json::to_vec(&frame).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(45), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            response = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                response["id"], frame["id"],
+                "the agent reply matched its frame"
+            );
+            assert_eq!(
+                response["success"], true,
+                "the agent handoff frame succeeded (code {})",
+                response["code"]
+            );
+        }
+        let result = response.pointer("/steps/0/result/structuredContent/response/data/result");
+        let values = result
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        values
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|forms| {
+                forms.len() == 15
+                    && forms.chunks_exact(5).all(|forms| {
+                        forms[..4]
+                            .iter()
+                            .all(|value| value == "[redacted credential]")
+                            && forms[4] == serde_json::to_string("[redacted credential]").unwrap()
+                    })
+            })
+    }
+}
+
 async fn imported_vault_output_is_redacted(
     scratch: &std::path::Path,
     unit: &std::path::Path,
@@ -2130,7 +2199,7 @@ async fn imported_vault_output_is_redacted(
     seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     std::fs::create_dir_all(scratch.join("cli-home")).unwrap();
-    std::fs::create_dir_all(scratch.join("cli-sockets")).unwrap();
+    std::fs::create_dir_all(scratch.join("s")).unwrap();
     let source = scratch.join("source-profile");
     std::fs::create_dir(&source).unwrap();
     super::profile_host::unit::unpack(&mut std::fs::File::open(unit).unwrap(), &source, u32::MAX)
@@ -2190,6 +2259,7 @@ async fn imported_vault_output_is_redacted(
         serde_json::to_string(VAULT_PASSWORD).unwrap()
     );
     let evaluated = vault_cli(scratch, &["eval", &script]).await;
+    let agent_redacted = vault_agent_output_is_redacted(scratch).await;
     let requests = vault_cli(
         scratch,
         &["network", "requests", "--filter", "vault-observed"],
@@ -2251,7 +2321,7 @@ async fn imported_vault_output_is_redacted(
         json!({"profile":profile_name,"stores":3,"syntheticAccountStore":true,
         "freshProcess":true,"siteReceived":site_received,
         "filled":evaluated["result"]["filled"],"autofilled":evaluated["result"]["autofilled"],
-        "evalRedacted":eval_redacted,"networkRedacted":network_redacted})
+        "evalRedacted":eval_redacted,"agentRedacted":agent_redacted,"networkRedacted":network_redacted})
     );
     assert!(
         site_received && evaluated["result"]["filled"] == true,
@@ -2260,6 +2330,10 @@ async fn imported_vault_output_is_redacted(
     assert!(
         eval_redacted,
         "the saved vault password escaped eval output"
+    );
+    assert!(
+        agent_redacted,
+        "the saved vault password escaped agent output after handoff"
     );
     assert!(
         network_redacted,
