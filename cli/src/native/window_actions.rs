@@ -374,6 +374,19 @@ mod tests {
         command
     }
 
+    /// Profile custody manages the browser host's profile, never a page: it
+    /// answers in its own envelope whatever the window shows, a browser a
+    /// signal ended included.
+    #[test]
+    fn profile_custody_addresses_no_page() {
+        for action in ["profile_import", "profile_export", "profile_forget"] {
+            assert!(
+                explicit_browser_action(&json!({ "action": action })),
+                "{action}"
+            );
+        }
+    }
+
     #[test]
     fn observing_commands_are_never_refused_for_lack_of_an_observation() {
         for action in ["snapshot", "screenshot"] {
