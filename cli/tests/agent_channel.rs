@@ -1177,16 +1177,17 @@ fn e2e_agent_channel_a_credential_the_person_wrote_types_only_into_its_origin() 
         format!("[true,{},false,0]", credential.chars().count()),
         "{checked}"
     );
-    // The page writes it percent-encoded, as HTML character references and
-    // as both mixed: each form is the credential, so each reads the marker.
+    // The page writes it percent-encoded, as HTML character references, as
+    // both mixed and form-encoded as Chrome submits a form (each space a
+    // `+`): each form is the credential, so each reads the marker.
     let (encoded, _) = channel.call(sequence(
         &host,
         json!([step("agent_browser_eval", json!({ "script":
-            "JSON.stringify([encodeURIComponent(pass.value), [...pass.value].map(c => '&#' + c.codePointAt(0) + ';').join(''), pass.value.replace('@', '&#x40;').replace('o', '%6F')])" }))]),
+            "JSON.stringify([encodeURIComponent(pass.value), [...pass.value].map(c => '&#' + c.codePointAt(0) + ';').join(''), pass.value.replace('@', '&#x40;').replace('o', '%6F'), new URLSearchParams({ p: pass.value }).toString().slice(2)])" }))]),
     ));
     assert_eq!(
         response(&encoded, 0)["data"]["result"],
-        json!(vec!["[redacted credential]"; 3]).to_string(),
+        json!(vec!["[redacted credential]"; 4]).to_string(),
         "{encoded}"
     );
 

@@ -631,6 +631,37 @@ mod tests {
         );
     }
 
+    /// A form submission writes each space as `+`
+    /// (`application/x-www-form-urlencoded`), as Chrome does for a GET form
+    /// and `URLSearchParams`: a value with spaces read back that way is the
+    /// value, alone, in a query or mixed with the other forms. A `+` the
+    /// value holds is not spelled as a space.
+    #[test]
+    fn a_form_encoded_space_leaves_no_model_value() {
+        let registry = Redaction::default();
+        // Deliberate nosecret fixtures.
+        registry.register("correct horse b@ttery");
+        registry.register("nosecret+plus");
+        let mut output = json!({
+            "form": "correct+horse+b%40ttery",
+            "query": "https://example.test/sign-in?user=ada&pass=correct+horse+b%40ttery&next=1",
+            "mixed": "correct%20horse+b&#64;ttery",
+            "plus": "nosecret%2Bplus",
+            "notAPlus": "nosecret plus",
+        });
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!({
+                "form": MARKER,
+                "query": format!("https://example.test/sign-in?user=ada&pass={MARKER}&next=1"),
+                "mixed": MARKER,
+                "plus": MARKER,
+                "notAPlus": "nosecret plus",
+            })
+        );
+    }
+
     #[test]
     fn custody_registry_retains_one_copy_of_a_large_value() {
         let registry = Redaction::default();
