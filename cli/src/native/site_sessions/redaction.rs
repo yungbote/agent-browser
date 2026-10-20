@@ -964,6 +964,42 @@ mod tests {
         assert_eq!(output, once);
     }
 
+    /// A match may start inside an earlier one and reach past it: every
+    /// position is examined, and overlapping matches are masked as one
+    /// span, so no part of a credential survives another's shorter mask,
+    /// spelled literally or escaped. Matches that only touch stay apart.
+    #[test]
+    fn a_match_starting_inside_an_earlier_match_is_masked_to_its_end() {
+        let registry = Redaction::default();
+        registry.register_credential("pass");
+        registry.register_credential("ssword12");
+        registry.register("nosecret-alpha-");
+        registry.register("alpha-beta-gamma");
+        let mut output = json!([
+            "password12",
+            "my password12 here",
+            "p%61ssword12",
+            "the nosecret-alpha-beta-gamma value",
+            "passssword12",
+            "pass ssword12",
+        ]);
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!([
+                MARKER,
+                format!("my {MARKER} here"),
+                MARKER,
+                format!("the {MARKER} value"),
+                MARKER.repeat(2),
+                format!("{MARKER} {MARKER}"),
+            ])
+        );
+        let once = output.clone();
+        registry.scrub(&mut output);
+        assert_eq!(output, once);
+    }
+
     #[test]
     fn adjacent_public_markers_do_not_expose_their_boundary_as_original_text() {
         let registry = Redaction::default();
