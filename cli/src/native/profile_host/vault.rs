@@ -64,19 +64,63 @@ pub(super) fn register<'a>(
 
 /// Called only for an owned managed profile before its Chrome process starts.
 pub(crate) fn register_profile(profile: &Path, registry: &Redaction) -> Result<(), &'static str> {
-    let path = profile.join("Default/Login Data");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        _ => return Err(UNREADABLE),
+    if !std::fs::symlink_metadata(profile)
+        .map_err(|_| UNREADABLE)?
+        .is_dir()
+    {
+        return Err(UNREADABLE);
     }
-    let rows = sqlite::rows(&path, "SELECT password_value FROM logins").map_err(|_| UNREADABLE)?;
-    let values: Vec<_> = rows
-        .iter()
-        .map(|row| match row.as_slice() {
-            [Column::Blob(value)] => Ok(value.as_slice()),
-            _ => Err(UNREADABLE),
-        })
-        .collect::<Result<_, _>>()?;
-    register(values, registry)
+    let mut values = Vec::new();
+    for entry in std::fs::read_dir(profile).map_err(|_| UNREADABLE)? {
+        let entry = entry.map_err(|_| UNREADABLE)?;
+        let kind = entry.file_type().map_err(|_| UNREADABLE)?;
+        if kind.is_symlink() {
+            // Chrome's process singleton uses these root links, not profiles.
+            if matches!(
+                entry.file_name().to_str(),
+                Some("SingletonLock" | "SingletonSocket" | "SingletonCookie")
+            ) {
+                continue;
+            }
+            return Err(UNREADABLE);
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        // Chromium's password_manager_constants names both stores; profile
+        // directories are immediate children of the owned user-data root.
+        for basename in ["Login Data", "Login Data For Account"] {
+            read_store(&entry.path().join(basename), &mut values)?;
+        }
+    }
+    register(values.iter().map(Vec::as_slice), registry)
+}
+
+fn regular_file(path: &Path) -> Result<bool, &'static str> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        _ => Err(UNREADABLE),
+    }
+}
+
+fn read_store(path: &Path, values: &mut Vec<Vec<u8>>) -> Result<(), &'static str> {
+    let present = regular_file(path)?;
+    let mut has_sidecar = false;
+    let basename = path.file_name().ok_or(UNREADABLE)?.to_string_lossy();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        has_sidecar |= regular_file(&path.with_file_name(format!("{basename}{suffix}")))?;
+    }
+    if !present {
+        return if has_sidecar { Err(UNREADABLE) } else { Ok(()) };
+    }
+    let rows = sqlite::rows(path, "SELECT password_value FROM logins").map_err(|_| UNREADABLE)?;
+    for row in rows {
+        let mut columns = row.into_iter();
+        match (columns.next(), columns.next()) {
+            (Some(Column::Blob(value)), None) => values.push(value),
+            _ => return Err(UNREADABLE),
+        }
+    }
+    Ok(())
 }
