@@ -403,6 +403,203 @@ fn a_batch_of_theme_changes_never_starts_a_daemon_or_sends_a_launch() {
     );
 }
 
+/// A profile command of the daemon for `fixture`, run as a browser host's
+/// private session runs it: the host role (or none), its own home.
+fn profile_command(fixture: &Fixture, host: bool, args: &[&str]) -> Output {
+    let mut command = fixture.command(args);
+    command.env("HOME", fixture.0.path().join("home"));
+    if host {
+        command.env("AMBIT_WORKSPACE_ROLE", "browser_host");
+    } else {
+        command.env_remove("AMBIT_WORKSPACE_ROLE");
+    }
+    Process(Some(command.spawn().unwrap())).finish()
+}
+
+/// What a browser host's adapter takes from a profile command (C-CD-P):
+/// exactly `{success:true,data,error:null}` at exit 0. Answers the data
+/// without the daemon's `lifecycle` object, the one member it may carry
+/// beside the command's own.
+fn wrapped(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let mut answer = response(output);
+    let mut members: Vec<_> = answer.as_object().unwrap().keys().cloned().collect();
+    members.sort();
+    assert_eq!(members, ["data", "error", "success"], "{answer}");
+    assert_eq!(answer["success"], true, "{answer}");
+    assert!(answer["error"].is_null(), "{answer}");
+    let data = answer["data"].as_object_mut().expect("the data is an object");
+    if let Some(lifecycle) = data.remove("lifecycle") {
+        assert!(lifecycle.is_object(), "{lifecycle}");
+    }
+    answer["data"].take()
+}
+
+/// A typed refusal: exactly `{success:false,data:null,error,code}` at exit
+/// 1, the code `profile_[a-z0-9_]{1,64}`.
+fn refused(output: &Output, code: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer = response(output);
+    let mut members: Vec<_> = answer.as_object().unwrap().keys().cloned().collect();
+    members.sort();
+    assert_eq!(members, ["code", "data", "error", "success"], "{answer}");
+    assert_eq!(answer["success"], false, "{answer}");
+    assert!(answer["data"].is_null(), "{answer}");
+    assert!(answer["error"].is_string(), "{answer}");
+    assert_eq!(answer["code"], code, "{answer}");
+}
+
+/// The three profile commands answer the browser host's adapter in its
+/// envelopes, and need no browser to: outside a browser host each is
+/// refused; on one, a fresh install answers `installed`, an export before
+/// any graceful stop answers `none` and nothing else, and forgetting a site
+/// is refused in either form, since no selective forgetting is claimed.
+#[test]
+fn profile_custody_answers_the_hosts_adapter_in_its_envelopes() {
+    let elsewhere = Fixture::new();
+    let archive = elsewhere.0.path().join("unit.tar");
+    let archive = archive.to_str().unwrap();
+    for args in [
+        &["--json", "profile", "import", "--fresh"][..],
+        &["--json", "profile", "export", "--archive", archive],
+        &["--json", "profile", "forget", "--site", "https://a.test"],
+    ] {
+        refused(
+            &profile_command(&elsewhere, false, args),
+            "profile_not_a_browser_host",
+        );
+    }
+
+    let host = Fixture::new();
+    let archive = host.0.path().join("unit.tar");
+    let archive = archive.to_str().unwrap();
+    let run = |args: &[&str]| profile_command(&host, true, args);
+    assert_eq!(
+        wrapped(&run(&["--json", "profile", "import", "--fresh"])),
+        serde_json::json!({ "installed": true })
+    );
+    assert_eq!(
+        wrapped(&run(&["--json", "profile", "export", "--archive", archive])),
+        serde_json::json!({ "none": true })
+    );
+    assert!(!std::path::Path::new(archive).exists());
+    refused(
+        &run(&["--json", "profile", "forget", "--site", "https://a.test"]),
+        "profile_forget_unsupported",
+    );
+    refused(
+        &run(&[
+            "--json",
+            "profile",
+            "import",
+            "--fresh",
+            "--forget-site",
+            "https://a.test",
+        ]),
+        "profile_forget_unsupported",
+    );
+    refused(
+        &run(&["--json", "profile", "import", "--archive", archive]),
+        "profile_archive_unavailable",
+    );
+}
+
+/// The host's browser and its checkpoints through the CLI (C-CD-P): an
+/// import while the browser runs is refused; an export without `--stop`
+/// answers the last graceful stop's unit (`none` before any) and leaves the
+/// browser running; a killed browser yields no checkpoint, whether the
+/// daemon sees its end first or an export's `--stop` does.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires isolated Chrome runtime; set AGENT_BROWSER_TEST_CHROME"]
+fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
+    let chrome = std::env::var("AGENT_BROWSER_TEST_CHROME")
+        .expect("set AGENT_BROWSER_TEST_CHROME inside an isolated runtime");
+    let host = Fixture::new();
+    host.config(&serde_json::json!({ "executablePath": chrome }).to_string());
+    let run = |args: &[&str]| profile_command(&host, true, args);
+    let unit = host.0.path().join("unit.tar");
+    let unit = unit.to_str().unwrap();
+    let export = |args: &[&str]| -> Value {
+        let mut full = vec!["--json", "profile", "export", "--archive", unit];
+        full.extend_from_slice(args);
+        let data = wrapped(&run(&full));
+        if data.get("none").is_none() {
+            let bytes = fs::read(unit).unwrap();
+            assert_eq!(data["bytes"], bytes.len(), "{data}");
+            assert_eq!(
+                data["sha256"],
+                hex_digest(&bytes),
+                "the answer describes the file: {data}"
+            );
+            assert_eq!(data["manifest"]["format"], "ambit.browser-profile.v1");
+            assert!(data["entries"].is_array(), "{data}");
+            fs::remove_file(unit).unwrap();
+        }
+        data
+    };
+    let page = "data:text/html,<title>Custody</title><script>localStorage.setItem('k',String(Date.now()))</script>";
+    assert_eq!(
+        wrapped(&run(&["--json", "profile", "import", "--fresh"])),
+        serde_json::json!({ "installed": true })
+    );
+    assert!(run(&["--json", "open", page]).status.success());
+    refused(
+        &run(&["--json", "profile", "import", "--fresh"]),
+        "profile_browser_running",
+    );
+    assert_eq!(export(&[]), serde_json::json!({ "none": true }));
+    assert!(chrome_of(&host).is_some(), "an export without --stop leaves the browser running");
+
+    // A graceful stop is the checkpoint every later export copies.
+    assert!(run(&["--json", "close"]).status.success());
+    let checkpoint = export(&[])["sha256"].clone();
+    assert!(checkpoint.is_string());
+    assert!(run(&["--json", "open", page]).status.success());
+    assert_eq!(export(&[])["sha256"], checkpoint, "the running browser's profile is not read");
+
+    // A killed browser's profile may be torn: no export ever answers it,
+    // and nothing packs it in place of the checkpoint.
+    let packed = || {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(host.0.path().join("home/.agent-browser/profile-host/unit.tar"))
+            .unwrap()
+            .ino()
+    };
+    let before = packed();
+    let browser = chrome_of(&host).expect("the host's browser runs");
+    assert_eq!(unsafe { libc::kill(browser, libc::SIGKILL) }, 0);
+    let stopped = run(&["--json", "profile", "export", "--archive", unit, "--stop"]);
+    if stopped.status.code() == Some(1) {
+        refused(&stopped, "profile_stop_forced");
+    } else {
+        assert_eq!(wrapped(&stopped)["sha256"], checkpoint, "{stopped:?}");
+        fs::remove_file(unit).unwrap();
+    }
+    assert_eq!(export(&[])["sha256"], checkpoint);
+    assert_eq!(packed(), before, "the killed browser's profile was packed");
+    assert!(run(&["--json", "close"]).status.success());
+}
+
+/// The main process of the Chrome that runs on `fixture`'s managed profile.
+#[cfg(target_os = "linux")]
+fn chrome_of(fixture: &Fixture) -> Option<i32> {
+    let profile = fixture.0.path().join("home/.agent-browser/profile-host/profile");
+    let flag = format!("--user-data-dir={}", profile.display());
+    fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+        let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+        let args: Vec<_> = cmdline.split(|byte| *byte == 0).collect();
+        (args.contains(&flag.as_bytes()) && !args.iter().any(|arg| arg.starts_with(b"--type=")))
+            .then_some(pid)
+    })
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
 /// A batch parses each of its commands once, so a command that reads stdin
 /// while it parses gets it in a batch as alone, also where it is the command
 /// that decides the batch needs a daemon. The daemon starts in the

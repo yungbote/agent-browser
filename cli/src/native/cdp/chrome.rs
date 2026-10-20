@@ -3209,6 +3209,29 @@ mod tests {
         assert!(methods.lock().unwrap().is_empty());
     }
 
+    /// A browser that a signal ended (a kill, a crash) or that exited with
+    /// a failure did not quit on its own: its profile may be torn however
+    /// still its tree is now, so the answer is a forced stop.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quit_answers_forced_for_a_browser_a_signal_or_a_failure_ended() {
+        for script in ["kill -9 $$", "exit 3"] {
+            let mut browser = Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
+            browser.wait().unwrap();
+            let (endpoint, methods) = browser_endpoint(None).await;
+            let mut process = ChromeProcess::for_test(browser, LaunchOptions::default());
+            process.endpoint = Some(endpoint);
+            assert_eq!(
+                process
+                    .quit(tokio::time::Instant::now() + Duration::from_secs(5))
+                    .await,
+                Stop::Forced,
+                "{script}"
+            );
+            assert!(methods.lock().unwrap().is_empty(), "{script}");
+        }
+    }
+
     /// A browser of its own process group, as a launch spawns it: a shell
     /// running `script` as the group's leader.
     #[cfg(target_os = "linux")]
