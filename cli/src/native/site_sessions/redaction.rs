@@ -735,6 +735,34 @@ mod tests {
         );
     }
 
+    /// When no registered value can occur in an output, in any form, the
+    /// output is left as it is: no string is copied and no object rebuilt,
+    /// as with nothing registered at all.
+    #[test]
+    fn an_output_no_registered_value_can_occur_in_is_left_untouched() {
+        let longer = Redaction::default();
+        longer.register_credential(&"nosecret-longer-than-every-leaf-".repeat(64));
+        for registry in [Redaction::default(), longer] {
+            let mut reply = json!({"data":"iVBORw0KGgo".repeat(64),
+                "nested":{"key":"value","items":["one",2,true]}});
+            let unchanged = reply.clone();
+            let buffers = |reply: &Value| {
+                let key = reply["nested"].as_object().unwrap().keys().next().unwrap();
+                [
+                    reply["data"].as_str().unwrap(),
+                    reply["nested"]["items"][0].as_str().unwrap(),
+                    key.as_str(),
+                ]
+                .map(str::as_ptr)
+            };
+            let before = buffers(&reply);
+            registry.scrub(&mut reply);
+            registry.scrub_protocol(&mut reply);
+            assert_eq!(reply, unchanged);
+            assert_eq!(buffers(&reply), before, "the same buffers, not copies");
+        }
+    }
+
     #[test]
     fn custody_registry_retains_one_copy_of_a_large_value() {
         let registry = Redaction::default();
