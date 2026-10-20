@@ -176,24 +176,33 @@ struct Host {
     site: Site,
     /// Whether its daemon writes the debug log beside its socket.
     debug: bool,
+    /// Whether its daemon runs in a browser host's workspace role, which
+    /// its channels' hellos state.
+    browser_host: bool,
 }
 
 impl Host {
     /// A host whose first step, over the file protocol, starts the daemon
     /// and opens the site's home page.
     fn new() -> Self {
-        Self::opened(false)
+        Self::opened(false, false)
     }
 
     /// A host whose daemon writes its debug log, so a test can read every
     /// file the daemon wrote.
     fn debugged() -> Self {
-        Self::opened(true)
+        Self::opened(true, false)
     }
 
-    fn opened(debug: bool) -> Self {
+    /// A browser host's: its daemon runs with that workspace role.
+    fn browser_host() -> Self {
+        Self::opened(false, true)
+    }
+
+    fn opened(debug: bool, browser_host: bool) -> Self {
         let mut host = Self::empty();
         host.debug = debug;
+        host.browser_host = browser_host;
         host.write_config(CONFIG, Some(NAMESPACE));
         let opened = host.mcp("agent_browser_open", json!({ "url": host.site.url("/") }));
         assert_eq!(opened["isError"], false, "{opened}");
@@ -216,6 +225,7 @@ impl Host {
             directory: tempfile::tempdir().unwrap(),
             site: Site::start(),
             debug: false,
+            browser_host: false,
         };
         fs::create_dir(host.path("captures")).unwrap();
         fs::create_dir(host.path("sockets")).unwrap();
@@ -271,6 +281,11 @@ impl Host {
         if self.debug {
             command.env("AGENT_BROWSER_DEBUG", "1");
         }
+        if self.browser_host {
+            command.env("AMBIT_WORKSPACE_ROLE", "browser_host");
+        } else {
+            command.env_remove("AMBIT_WORKSPACE_ROLE");
+        }
         command
     }
 
@@ -320,6 +335,7 @@ impl Host {
             stream,
             channel: uuid(),
             next: 1,
+            browser_host: self.browser_host,
         }
     }
 
@@ -382,6 +398,7 @@ struct Channel {
     reader: BufReader<UnixStream>,
     channel: String,
     next: u64,
+    browser_host: bool,
 }
 
 impl Channel {
@@ -423,7 +440,7 @@ impl Channel {
     fn hello(&mut self) -> Value {
         let frame = json!({ "type": "hello", "protocol": 1, "channel": self.channel,
             "binding": { "version": 1, "namespace": NAMESPACE, "session": "browser",
-                "requireSandbox": true },
+                "requireSandbox": true, "browserHost": self.browser_host },
             "actionId": ACTION, "ownerGeneration": "41" });
         self.call(frame).0
     }
@@ -1753,6 +1770,28 @@ fn e2e_agent_channel_end_releases_the_keys_its_steps_held() {
         "{finally:?}"
     );
     evidence("e2e-held-keys", &json!({ "keys": finally }));
+}
+
+/// The hello names what the daemon's role serves (C-CD-P): a conversation's
+/// lists the channel's features; a browser host's adds its profile custody
+/// and the private Program transport, which a host sends only to a daemon
+/// that lists them.
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_only_a_browser_hosts_hello_lists_profile_custody() {
+    let features = |host: &Host| {
+        let greeting = host.connect().hello();
+        assert_eq!(greeting["success"], true, "{greeting}");
+        greeting["data"]["features"].clone()
+    };
+    assert_eq!(
+        features(&Host::new()),
+        json!(["motion", "credential", "fieldState"])
+    );
+    assert_eq!(
+        features(&Host::browser_host()),
+        json!(["motion", "credential", "fieldState", "profile", "browser-program-relay-v1"])
+    );
 }
 
 /// Keeps `REQUIRES` in one place for the ignore reasons above.

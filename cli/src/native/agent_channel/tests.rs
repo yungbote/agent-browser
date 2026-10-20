@@ -960,6 +960,31 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
     );
 }
 
+/// A browser host's daemon adds what only that role serves: its profile
+/// custody (C-CD-P) and the private Program transport. A conversation's
+/// daemon lists neither, so a host sends neither to it.
+#[tokio::test]
+async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transport() {
+    let browser = Arc::new(Scripted::default());
+    let (_conversation, reply) = Host::hello(&endpoint_role(false), &browser, json!({})).await;
+    assert_eq!(
+        reply["data"]["features"],
+        json!(["motion", "credential", "fieldState"]),
+        "{reply}"
+    );
+    let (_host, reply) = Host::hello(
+        &endpoint_role(true),
+        &browser,
+        json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}}),
+    )
+    .await;
+    assert_eq!(
+        reply["data"]["features"],
+        json!(["motion", "credential", "fieldState", "profile", "browser-program-relay-v1"]),
+        "{reply}"
+    );
+}
+
 #[tokio::test]
 async fn a_hello_is_refused_for_another_binding_protocol_channel_or_owner() {
     let (endpoint, browser) = (endpoint(), Arc::new(Scripted::default()));
