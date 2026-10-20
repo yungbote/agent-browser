@@ -810,6 +810,7 @@ async fn person_signs_in_on_the_form(
     seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
     person: &ChromeMain,
     sequence: u64,
+    password: &str,
 ) -> u64 {
     let focused = state.window_display().unwrap().info().await.unwrap();
     assert!(
@@ -823,7 +824,7 @@ async fn person_signs_in_on_the_form(
     events.extend(super::interaction::native_inserted_events("fixture"));
     events.extend(super::interaction::native_key_chord_events("Tab", None));
     // Deliberate nosecret test fixture only.
-    events.extend(super::interaction::native_inserted_events("nosecret"));
+    events.extend(super::interaction::native_inserted_events(password));
     events.extend(super::interaction::native_key_chord_events("Enter", None));
     let sequence = person_presses(state, controller, sequence, events).await;
     let submitted = tokio::time::timeout(Duration::from_secs(8), async {
@@ -891,7 +892,15 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
         2,
     )
     .await;
-    person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
+    person_signs_in_on_the_form(
+        &mut state,
+        &controller,
+        &mut seen,
+        &person,
+        sequence,
+        "nosecret",
+    )
+    .await;
     let display = state.window_display().unwrap();
     let screenshot = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2083,6 +2092,124 @@ async fn person_accepts_chromes_save_offer(
 /// conversation's profile, which the driver makes for one browser and
 /// throws away, refuses to save the same sign-in. The role is fixed per
 /// process, so each runs in its own, with a throwaway home.
+const VAULT_PASSWORD: &str = "nosecret café <&\" + 🚀";
+
+/// The real CLI starts a fresh daemon with only the imported unit as its
+/// credential source. Its replies cross the same output boundary as MCP.
+async fn vault_cli(scratch: &std::path::Path, args: &[&str]) -> Value {
+    let executable = std::env::var_os("AGENT_BROWSER_TEST_CLI")
+        .expect("the vault journey needs the matching CLI beside its test harness");
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(["--session", "vault-output", "--json"])
+        .args(args)
+        .env("HOME", scratch.join("cli-home"))
+        .env("AGENT_BROWSER_SOCKET_DIR", scratch.join("cli-sockets"))
+        .env_remove("AGENT_BROWSER_NAMESPACE")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(45), command.output())
+        .await
+        .expect("the vault CLI command finished")
+        .expect("the matching vault CLI runs");
+    assert!(output.status.success(), "the vault CLI command succeeded");
+    let response: Value =
+        serde_json::from_slice(&output.stdout).expect("the vault CLI answered one JSON envelope");
+    assert!(
+        response["success"] == true,
+        "the vault CLI answered success"
+    );
+    response["data"].clone()
+}
+
+async fn imported_vault_output_is_redacted(
+    scratch: &std::path::Path,
+    unit: &std::path::Path,
+    url: &str,
+    seen: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    std::fs::create_dir_all(scratch.join("cli-home")).unwrap();
+    std::fs::create_dir_all(scratch.join("cli-sockets")).unwrap();
+    let imported = scratch.join("cli-unit.tar");
+    std::fs::copy(unit, &imported).unwrap();
+    vault_cli(
+        scratch,
+        &["profile", "import", "--archive", imported.to_str().unwrap()],
+    )
+    .await;
+    vault_cli(scratch, &["open", &format!("{url}?verify")]).await;
+    vault_cli(scratch, &["network", "requests"]).await;
+    vault_cli(scratch, &["snapshot"]).await;
+    vault_cli(scratch, &["press", "Tab"]).await;
+    let script = format!(
+        r#"(async () => {{
+      const field = document.forms[0].password;
+      const password = field.value;
+      await fetch('/vault-observed?password=' + new URLSearchParams({{p:password}}).toString().slice(2));
+      return {{filled:password === {}, autofilled:field.matches(':autofill'), forms:[
+        password, encodeURIComponent(password), new URLSearchParams({{p:password}}).toString().slice(2),
+        Array.from(password, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(password)]}};
+    }})()"#,
+        serde_json::to_string(VAULT_PASSWORD).unwrap()
+    );
+    let evaluated = vault_cli(scratch, &["eval", &script]).await;
+    let requests = vault_cli(
+        scratch,
+        &["network", "requests", "--filter", "vault-observed"],
+    )
+    .await;
+    vault_cli(scratch, &["close"]).await;
+
+    let site_received = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(path) = seen.recv().await {
+            if let Some(query) = path.strip_prefix("/vault-observed?") {
+                let values: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                return values
+                    .get("password")
+                    .is_some_and(|value| value == VAULT_PASSWORD);
+            }
+        }
+        false
+    })
+    .await
+    .expect("the fixture received the fresh daemon's autofilled password");
+    let marker = "[redacted credential]";
+    let forms = evaluated["result"]["forms"].as_array();
+    let eval_redacted = forms.is_some_and(|forms| {
+        forms.len() == 5
+            && forms[..4].iter().all(|value| value == marker)
+            && forms[4] == serde_json::to_string(marker).unwrap()
+    });
+    let network_redacted = requests["requests"].as_array().is_some_and(|requests| {
+        !requests.is_empty()
+            && requests.iter().all(|request| {
+                request["url"]
+                    .as_str()
+                    .is_some_and(|url| url.contains(marker) && !url.contains("nosecret"))
+            })
+    });
+    println!(
+        "VAULT_OUTPUT {}",
+        json!({"freshProcess":true,"siteReceived":site_received,
+        "filled":evaluated["result"]["filled"],"autofilled":evaluated["result"]["autofilled"],
+        "evalRedacted":eval_redacted,"networkRedacted":network_redacted})
+    );
+    assert!(
+        site_received && evaluated["result"]["filled"] == true,
+        "the fresh daemon's Chrome autofilled the imported vault password"
+    );
+    assert!(
+        eval_redacted,
+        "the saved vault password escaped eval output"
+    );
+    assert!(
+        network_redacted,
+        "the saved vault password escaped network output"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none()
@@ -2169,8 +2296,15 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
         2,
     )
     .await;
-    let sequence =
-        person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
+    let sequence = person_signs_in_on_the_form(
+        &mut state,
+        &controller,
+        &mut seen,
+        &person,
+        sequence,
+        VAULT_PASSWORD,
+    )
+    .await;
     let (_, offered) =
         person_accepts_chromes_save_offer(&mut state, &controller, &person, sequence).await;
     assert_eq!(
@@ -2209,6 +2343,7 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     );
     drop(state);
     std::fs::remove_dir_all(&first_home).unwrap();
+    imported_vault_output_is_redacted(&scratch, &unit, &url, &mut seen).await;
 
     // A fresh host: the unit carries the password store, and Chrome fills
     // the site's form from it for the person.
@@ -2263,7 +2398,7 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
             let values: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
                 .into_owned()
                 .collect();
-            if values.get("password").map(String::as_str) == Some("nosecret") {
+            if values.get("password").map(String::as_str) == Some(VAULT_PASSWORD) {
                 return values;
             }
         }
