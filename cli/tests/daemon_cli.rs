@@ -510,6 +510,60 @@ fn profile_custody_answers_the_hosts_adapter_in_its_envelopes() {
     );
 }
 
+/// An export that stops answers that stop's checkpoint or nothing: when a
+/// Chrome this daemon does not run (another daemon's) holds the managed
+/// profile, the stop leaves it running, so `--stop` is refused as an import
+/// is, while an export without it still answers the last graceful stop's
+/// unit. Once nothing holds the profile, `--stop` answers again.
+#[test]
+fn an_export_that_stops_is_refused_while_another_chrome_holds_the_profile() {
+    let host = Fixture::new();
+    let archive = host.0.path().join("unit.tar");
+    let archive = archive.to_str().unwrap();
+    let run = |args: &[&str]| profile_command(&host, true, args);
+    assert_eq!(
+        wrapped(&run(&["--json", "profile", "import", "--fresh"])),
+        serde_json::json!({ "installed": true })
+    );
+    // Chrome's own lock, naming this machine and a process that runs: this
+    // test's, not the daemon's, as another daemon's Chrome would.
+    let lock = host
+        .0
+        .path()
+        .join("home/.agent-browser/profile-host/profile/SingletonLock");
+    std::os::unix::fs::symlink(
+        format!("{}-{}", hostname(), std::process::id()),
+        &lock,
+    )
+    .unwrap();
+    let stop = ["--json", "profile", "export", "--archive", archive, "--stop"];
+    refused(&run(&stop), "profile_browser_running");
+    assert!(!std::path::Path::new(archive).exists());
+    refused(
+        &run(&["--json", "profile", "import", "--fresh"]),
+        "profile_browser_running",
+    );
+    assert_eq!(
+        wrapped(&run(&["--json", "profile", "export", "--archive", archive])),
+        serde_json::json!({ "none": true })
+    );
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(wrapped(&run(&stop)), serde_json::json!({ "none": true }));
+}
+
+/// This machine's name, as Chrome writes it into its profile lock.
+fn hostname() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname NUL-terminates
+    // within it on success.
+    assert_eq!(
+        unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) },
+        0
+    );
+    let end = name.iter().position(|&byte| byte == 0).unwrap();
+    String::from_utf8(name[..end].to_vec()).unwrap()
+}
+
 /// The host's browser and its checkpoints through the CLI (C-CD-P): an
 /// import while the browser runs is refused; an export without `--stop`
 /// answers the last graceful stop's unit (`none` before any) and leaves the
