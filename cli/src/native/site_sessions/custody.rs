@@ -975,3 +975,35 @@ impl Drop for Custody {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_known_credential_from_the_host_masks_eval_and_network() {
+        let owner = Custody::new();
+        owner.conceal("q");
+        let response = json!({"success":true,"data":{"result":"prefix q suffix"}});
+        let mut eval = json!({"structuredContent":{"response":response}});
+        let mut network = json!({"id":"q","data":{"requests":[{"requestId":"q","url":"https://example.test/?password=q&next=1"}]}});
+        owner.scrub_tool("agent_browser_eval", &mut eval);
+        owner.scrub(&mut network);
+        let proof = json!({
+            "eval":eval["structuredContent"]["response"]["data"]["result"] == "prefix [redacted credential] suffix",
+            "network":network["data"]["requests"][0]["url"] == "https://example.test/?password=[redacted credential]&next=1",
+            "identity":network["id"] == "q" && network["data"]["requests"][0]["requestId"] == "q"
+        });
+        assert_eq!(proof, json!({"eval":true,"network":true,"identity":true}));
+    }
+
+    #[test]
+    fn known_credential_forms_are_not_shadowed_by_short_storage_encodings() {
+        let owner = Custody::new();
+        owner.values().register("0000");
+        owner.conceal("MDAwMA==");
+        let mut url = json!("https://example.test/?password=%4dDAwMA%3d%3d");
+        owner.scrub(&mut url);
+        assert_eq!(url, "https://example.test/?password=[redacted credential]");
+    }
+}

@@ -145,6 +145,29 @@ fn write_store(path: &std::path::Path, encrypted: &[u8]) {
 }
 
 #[test]
+fn short_known_credential_in_a_saved_vault_masks_eval_and_network() {
+    let root = tempfile::tempdir().unwrap();
+    let encrypted = record("eefd005aa60d1909b322aed229438a05");
+    assert_eq!(
+        vault::decode(&encrypted).unwrap(),
+        "q",
+        "public OpenSSL vector"
+    );
+    write_store(&root.path().join("Default/Login Data"), &encrypted);
+    let registry = Redaction::default();
+    vault::register_profile(root.path(), &registry).unwrap();
+    let mut eval = json!({"success":true,"data":{"result":"prefix q suffix"}});
+    let mut network = json!({"success":true,"data":{"requests":[{"url":"https://example.test/?password=q&next=1"}]}});
+    registry.scrub_response("eval", &mut eval);
+    registry.scrub_response("network_requests", &mut network);
+    let proof = json!({
+        "eval":eval["data"]["result"] == "prefix [redacted credential] suffix",
+        "network":network["data"]["requests"][0]["url"] == "https://example.test/?password=[redacted credential]&next=1"
+    });
+    assert_eq!(proof, json!({"eval":true,"network":true}));
+}
+
+#[test]
 fn vault_redaction_admits_profile_and_account_stores_in_every_owned_profile() {
     let root = tempfile::tempdir().unwrap();
     for (path, ciphertext, plaintext) in [
