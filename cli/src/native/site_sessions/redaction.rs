@@ -913,12 +913,61 @@ mod tests {
                     format!("X{MARKER}Y"),
                     format!("X{MARKER}Y"),
                     format!("X{MARKER}Y"),
-                    format!("X{MARKER}Y"),
-                    format!("X{MARKER}Y"),
+                    "XcQ==Y",
+                    "X71Y",
                     "XYZ"
                 ])
             );
         }
+    }
+
+    /// A known credential's own text is masked at any length, spelled
+    /// literally or escaped. Its encodings follow every value's rule:
+    /// masked whole, and inside longer text from eight bytes. The hex or
+    /// base64 of a short credential is a few characters that occur by
+    /// chance in numbers and in encoded payloads, such as a screenshot a
+    /// program reads, which reach the model intact.
+    #[test]
+    fn a_short_credentials_encodings_leave_numbers_and_base64_payloads_intact() {
+        let registry = Redaction::default();
+        // Deliberate nosecret fixtures: hex 7137 and base64 cTc=; hex
+        // 616263 (six bytes) and 61626364 (eight).
+        registry.register_credential("q7");
+        registry.register_credential("abc");
+        registry.register_credential("abcd");
+        let screenshot = format!("iVBORw0KGgoAAAANSUhEUgAA7137{}cTc=", "A".repeat(1024));
+        assert!(STANDARD.decode(&screenshot).is_ok());
+        let mut reply = json!({"data":screenshot,"metadata":{"offsetTop":0}});
+        registry.scrub_protocol(&mut reply);
+        assert_eq!(reply["data"], screenshot);
+        let mut output = json!([
+            "Order 71370 shipped",
+            "width 7137px",
+            "x616263y",
+            "the code is q7 now",
+            "q%37",
+            "Xq&#55;Y",
+            "x61626364y",
+            "xYWJjZA==y",
+            "cTc=",
+            "7137",
+        ]);
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!([
+                "Order 71370 shipped",
+                "width 7137px",
+                "x616263y",
+                format!("the code is {MARKER} now"),
+                MARKER,
+                format!("X{MARKER}Y"),
+                format!("x{MARKER}y"),
+                format!("x{MARKER}y"),
+                MARKER,
+                MARKER,
+            ])
+        );
     }
 
     #[test]
