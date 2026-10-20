@@ -235,7 +235,8 @@ impl Host {
 
     fn write_config(&self, name: &str, namespace: Option<&str>) {
         let mut config = json!({ "version": 1, "session": "browser",
-            "requireSandbox": true, "captureDirectory": self.path("captures") });
+            "requireSandbox": true, "browserHost": self.browser_host,
+            "captureDirectory": self.path("captures") });
         if let Some(namespace) = namespace {
             config["namespace"] = json!(namespace);
         }
