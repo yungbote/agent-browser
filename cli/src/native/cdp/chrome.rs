@@ -1871,10 +1871,9 @@ fn try_launch_chrome(
             .any(|arg| arg.starts_with("--user-data-dir"))
     {
         process.site_profile.documents.unobserved();
-    } else if options.retained_profile.is_none()
-        && options.site_profile.is_none()
-        && process.temp_user_data_dir.is_some()
-    {
+    } else if options.retained_profile.is_none() && process.temp_user_data_dir.is_some() {
+        // This launch made the profile, empty: every document it will hold
+        // is seen from its birth, whichever disposition carries them.
         process.site_profile.documents.fresh();
     }
     let stderr = process
