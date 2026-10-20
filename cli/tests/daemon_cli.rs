@@ -531,12 +531,15 @@ fn an_export_that_stops_is_refused_while_another_chrome_holds_the_profile() {
         .0
         .path()
         .join("home/.agent-browser/profile-host/profile/SingletonLock");
-    std::os::unix::fs::symlink(
-        format!("{}-{}", hostname(), std::process::id()),
-        &lock,
-    )
-    .unwrap();
-    let stop = ["--json", "profile", "export", "--archive", archive, "--stop"];
+    std::os::unix::fs::symlink(format!("{}-{}", hostname(), std::process::id()), &lock).unwrap();
+    let stop = [
+        "--json",
+        "profile",
+        "export",
+        "--archive",
+        archive,
+        "--stop",
+    ];
     refused(&run(&stop), "profile_browser_running");
     assert!(!std::path::Path::new(archive).exists());
     refused(

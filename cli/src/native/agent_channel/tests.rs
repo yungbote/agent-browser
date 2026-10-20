@@ -1002,8 +1002,7 @@ async fn a_registered_value_equal_to_the_protocols_vocabulary_leaves_it_as_it_is
         "{status}"
     );
     assert_eq!(
-        kept[1]["result"]["structuredContent"]["response"]["code"],
-        "browser_operation_failed",
+        kept[1]["result"]["structuredContent"]["response"]["code"], "browser_operation_failed",
         "{status}"
     );
     assert_eq!(kept[0]["landed"]["changedText"]["texts"], json!([MARKER]));
@@ -1030,8 +1029,12 @@ async fn a_host_only_reply_keeps_its_data_on_an_idle_channel_as_beside_a_sequenc
     browser.values.register("https://example.com");
     let endpoint = endpoint_role(true);
     let (_d, path) = directory();
-    let (mut host, _) = Host::hello(&endpoint, &browser, json!({"binding":{"version":1,
-        "namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}}))
+    let (mut host, _) = Host::hello(
+        &endpoint,
+        &browser,
+        json!({"binding":{"version":1,
+        "namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}}),
+    )
     .await;
     let refuse = |id: u64| {
         json!({"type":"site_session.refuse","id":id,
