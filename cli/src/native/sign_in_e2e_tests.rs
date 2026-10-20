@@ -2159,10 +2159,10 @@ fn vault_agent_fixture_frames_follow_the_native_protocol() {
 /// The host hands the same real daemon to an agent channel before the CLI
 /// observes its network again. The short fixture also equals a protocol id;
 /// no credential input supplies it to the registry.
-async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
+async fn vault_agent_output_is_redacted(scratch: &std::path::Path, password: &str) -> bool {
     #[cfg(not(unix))]
     {
-        let _ = scratch;
+        let _ = (scratch, password);
         panic!("the managed Linux vault fixture requires Unix sockets");
     }
     #[cfg(unix)]
@@ -2210,7 +2210,7 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
         let ordinary_unchanged = response
             .pointer("/steps/1/result/structuredContent/response/data/result")
             .is_some_and(|value| value == "Ordinary control data");
-        let originals: Vec<String> = [vault_password(), "nosecret-acc", "nosecret-prof"]
+        let originals: Vec<String> = [password, "nosecret-acc", "nosecret-prof"]
             .into_iter()
             .flat_map(|password| {
                 let form = url::form_urlencoded::Serializer::new(String::new())
@@ -2263,6 +2263,45 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
     }
 }
 
+// nosecret: an independently OpenSSL-encoded value absent from all launch stores.
+const LATE_VAULT_PASSWORD: &str = "nosecret-late-native-store-17";
+
+fn commit_late_vault_value(scratch: &std::path::Path, store: &std::path::Path) -> Value {
+    assert!(store.starts_with(scratch), "the fixture owns this profile");
+    let script = scratch.join("vault-late-store.py");
+    std::fs::write(&script, include_str!("test_fixtures/vault-late-store.py")).unwrap();
+    let committed = std::process::Command::new("python3")
+        .arg(script)
+        .arg(store)
+        .output()
+        .unwrap();
+    assert!(
+        committed.status.success(),
+        "the synthetic runtime vault commit succeeded"
+    );
+    serde_json::from_slice(&committed.stdout).unwrap()
+}
+
+#[test]
+fn late_vault_fixture_commits_a_value_the_native_decoder_reads() {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = scratch.path().join("profile");
+    let store = profile.join("Default/Login Data");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(
+        &store,
+        include_bytes!("test_fixtures/profile-logins.sqlite"),
+    )
+    .unwrap();
+    let committed = commit_late_vault_value(scratch.path(), &store);
+    assert_eq!(committed, json!({"committedRows":1,"walMode":true}));
+    let registry = super::site_sessions::redaction::Redaction::default();
+    super::profile_host::vault::register_profile(&profile, &registry).unwrap();
+    let mut output = json!(format!("credential={LATE_VAULT_PASSWORD};done"));
+    registry.scrub(&mut output);
+    assert_eq!(output, "credential=[redacted credential];done");
+}
+
 async fn imported_vault_output_is_redacted(
     scratch: &std::path::Path,
     unit: &std::path::Path,
@@ -2313,26 +2352,44 @@ async fn imported_vault_output_is_redacted(
     )
     .await;
     vault_cli(scratch, &["open", &format!("{url}?verify")]).await;
+    let late = std::env::var_os("AMBIT_VAULT_LATE_STORE_PROBE").is_some();
+    let password = if late {
+        let before = vault_cli(scratch, &["eval", "Boolean(document.forms[0].password.value) && document.forms[0].password.matches(':autofill')"]).await;
+        assert_eq!(
+            before["result"], true,
+            "Chrome autofilled before the new store commit"
+        );
+        let committed = commit_late_vault_value(
+            scratch,
+            &scratch
+                .join("cli-home/.agent-browser/profile-host/profile")
+                .join(profile_name)
+                .join("Login Data"),
+        );
+        println!("VAULT_RUNTIME_COMMIT {}", committed);
+        vault_cli(scratch, &["open", "about:blank"]).await;
+        vault_cli(scratch, &["open", &format!("{url}?runtime")]).await;
+        LATE_VAULT_PASSWORD
+    } else {
+        vault_password()
+    };
     vault_cli(scratch, &["network", "requests"]).await;
     vault_cli(scratch, &["snapshot"]).await;
     vault_cli(scratch, &["press", "Tab"]).await;
-    let script = format!(
-        r#"(async () => {{
+    let script = r#"(async () => {
       const field = document.forms[0].password;
       const password = field.value;
       const passwords = [password, ...window.vaultFixtureCanaries];
-      for (const [i, value] of passwords.entries()) {{
-        await fetch('/vault-observed?' + new URLSearchParams({{i,password:value}}));
-      }}
-      return {{filled:password === {}, autofilled:field.matches(':autofill'),
+      for (const [i, value] of passwords.entries()) {
+        await fetch('/vault-observed?' + new URLSearchParams({i,password:value}));
+      }
+      return {filled:password.length > 0, autofilled:field.matches(':autofill'),
         embedded:'credential=' + password + ';done', control:'Ordinary control data', forms:passwords.flatMap(value => [
-        value, encodeURIComponent(value), new URLSearchParams({{p:value}}).toString().slice(2),
-        Array.from(value, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(value)])}};
-    }})()"#,
-        serde_json::to_string(vault_password()).unwrap()
-    );
-    let evaluated = vault_cli(scratch, &["eval", &script]).await;
-    let agent_redacted = vault_agent_output_is_redacted(scratch).await;
+        value, encodeURIComponent(value), new URLSearchParams({p:value}).toString().slice(2),
+        Array.from(value, c=>'&#'+c.codePointAt(0)+';').join(''), JSON.stringify(value)])};
+    })()"#;
+    let evaluated = vault_cli(scratch, &["eval", script]).await;
+    let agent_redacted = vault_agent_output_is_redacted(scratch, password).await;
     let requests = vault_cli(
         scratch,
         &["network", "requests", "--filter", "vault-observed"],
@@ -2347,7 +2404,7 @@ async fn imported_vault_output_is_redacted(
     );
 
     let site_received = tokio::time::timeout(Duration::from_secs(8), async {
-        let expected = [vault_password(), "nosecret-acc", "nosecret-prof"];
+        let expected = [password, "nosecret-acc", "nosecret-prof"];
         let mut received = [false; 3];
         while let Some(path) = seen.recv().await {
             if let Some(query) = path.strip_prefix("/vault-observed?") {
@@ -2387,9 +2444,7 @@ async fn imported_vault_output_is_redacted(
         requests.len() == 3
             && requests.iter().all(|request| {
                 request["url"].as_str().is_some_and(|url| {
-                    url.contains(marker)
-                        && !url.contains("nosecret")
-                        && !url.contains(vault_password())
+                    url.contains(marker) && !url.contains("nosecret") && !url.contains(password)
                 })
             })
     });
@@ -2398,7 +2453,7 @@ async fn imported_vault_output_is_redacted(
         json!({"profile":profile_name,"stores":3,"syntheticAccountStore":true,
         "freshProcess":true,"siteReceived":site_received,
         "filled":evaluated["result"]["filled"],"autofilled":evaluated["result"]["autofilled"],
-        "shortCredential":vault_password().len() < 8,"evalEmbeddedRedacted":embedded_redacted,
+        "shortCredential":password.len() < 8,"runtimeArrival":late,"evalEmbeddedRedacted":embedded_redacted,
         "ordinaryUnchanged":ordinary_unchanged,
         "evalRedacted":eval_redacted,"agentRedacted":agent_redacted,"networkRedacted":network_redacted})
     );
@@ -2429,6 +2484,14 @@ async fn imported_vault_output_is_redacted(
 async fn e2e_a_short_password_chrome_saved_on_a_host_stays_redacted() {
     let env = EnvGuard::new(&["AMBIT_VAULT_SHORT_CREDENTIAL"]);
     env.set("AMBIT_VAULT_SHORT_CREDENTIAL", "1");
+    vault_journey().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_late_password_store_commit_stays_redacted_after_native_autofill() {
+    let env = EnvGuard::new(&["AMBIT_VAULT_LATE_STORE_PROBE"]);
+    env.set("AMBIT_VAULT_LATE_STORE_PROBE", "1");
     vault_journey().await;
 }
 
