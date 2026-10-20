@@ -1,6 +1,7 @@
 //! Read-only queries through the host's own libsqlite3, loaded at run time
 //! (the workspace image carries it; the driver links no SQLite of its own).
-//! Only an immutable database file is read: nothing is written beside it.
+//! The reader opens read-only, including committed WAL state. No profile row
+//! or schema is written by this owner.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
@@ -8,6 +9,7 @@ use std::path::Path;
 pub(crate) enum Column {
     Text(String),
     Integer(i64),
+    Blob(Vec<u8>),
     Null,
 }
 
@@ -15,6 +17,7 @@ const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_INTEGER: c_int = 1;
+const SQLITE_BLOB: c_int = 4;
 const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READONLY: c_int = 0x1;
 const SQLITE_OPEN_URI: c_int = 0x40;
@@ -32,6 +35,8 @@ type ColumnCount = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ColumnType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type ColumnText = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
 type ColumnInt = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+type ColumnBlob = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void;
+type ColumnBytes = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Finish = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 struct Library {
@@ -42,6 +47,8 @@ struct Library {
     column_type: ColumnType,
     column_text: ColumnText,
     column_int: ColumnInt,
+    column_blob: ColumnBlob,
+    column_bytes: ColumnBytes,
     finalize: Finish,
     close: Finish,
 }
@@ -85,6 +92,12 @@ fn load() -> Option<Library> {
             column_int: std::mem::transmute::<*mut c_void, ColumnInt>(symbol(
                 c"sqlite3_column_int64",
             )?),
+            column_blob: std::mem::transmute::<*mut c_void, ColumnBlob>(symbol(
+                c"sqlite3_column_blob",
+            )?),
+            column_bytes: std::mem::transmute::<*mut c_void, ColumnBytes>(symbol(
+                c"sqlite3_column_bytes",
+            )?),
             finalize: std::mem::transmute::<*mut c_void, Finish>(symbol(c"sqlite3_finalize")?),
             close: std::mem::transmute::<*mut c_void, Finish>(symbol(c"sqlite3_close_v2")?),
         })
@@ -97,11 +110,11 @@ fn load() -> Option<Library> {
 }
 
 /// Every row `query` answers from the database file at `path`, opened
-/// read-only and immutable.
+/// read-only, including a committed WAL left by a previously stopped browser.
 pub(crate) fn rows(path: &Path, query: &str) -> Result<Vec<Vec<Column>>, &'static str> {
     const FAILED: &str = "the profile's database could not be read";
     let library = library()?;
-    let uri = CString::new(format!("file:{}?immutable=1", uri_path(path))).map_err(|_| FAILED)?;
+    let uri = CString::new(format!("file:{}?mode=ro", uri_path(path))).map_err(|_| FAILED)?;
     let query = CString::new(query).map_err(|_| FAILED)?;
     let mut database = std::ptr::null_mut();
     // SAFETY: every pointer passed is valid for the call; the database and
@@ -153,6 +166,20 @@ unsafe fn read_rows(library: &Library, statement: *mut c_void) -> Option<Vec<Vec
                 .map(|index| match (library.column_type)(statement, index) {
                     SQLITE_NULL => Column::Null,
                     SQLITE_INTEGER => Column::Integer((library.column_int)(statement, index)),
+                    SQLITE_BLOB => {
+                        let size = (library.column_bytes)(statement, index);
+                        let bytes = (library.column_blob)(statement, index);
+                        if size == 0 {
+                            Column::Blob(Vec::new())
+                        } else if size < 0 || bytes.is_null() {
+                            Column::Null
+                        } else {
+                            Column::Blob(
+                                std::slice::from_raw_parts(bytes.cast::<u8>(), size as usize)
+                                    .to_vec(),
+                            )
+                        }
+                    }
                     _ => {
                         let text = (library.column_text)(statement, index);
                         if text.is_null() {

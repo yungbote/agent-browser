@@ -561,6 +561,10 @@ impl CdpClient {
         &self,
         disposition: Arc<super::chrome::SiteProfileDisposition>,
     ) {
+        self.site_context
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .values = disposition.values.clone();
         *self
             .site_profile
             .write()

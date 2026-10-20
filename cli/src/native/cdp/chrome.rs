@@ -21,6 +21,7 @@ use crate::native::theme::Theme;
 #[derive(Default)]
 pub(crate) struct SiteProfileDisposition {
     pub(crate) documents: Arc<crate::native::site_sessions::documents::Documents>,
+    pub(crate) values: crate::native::site_sessions::redaction::Redaction,
     uncleared: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 impl SiteProfileDisposition {
@@ -823,6 +824,17 @@ pub struct LaunchOptions {
 
 impl LaunchOptions {
     fn require_site_clear(&self) -> Result<(), String> {
+        if let Some(profile) = self
+            .retained_profile
+            .as_ref()
+            .filter(|profile| !profile.directory.temporary)
+        {
+            crate::native::profile_host::vault::register_profile(
+                &profile.directory.path,
+                &profile.disposition.values,
+            )
+            .map_err(str::to_owned)?;
+        }
         for disposition in self.site_profile.iter().chain(
             self.retained_profile
                 .iter()
@@ -2860,6 +2872,61 @@ mod tests {
         assert!(
             !path.exists(),
             "only existing last-owner Drop retires the ephemeral directory"
+        );
+    }
+
+    #[test]
+    fn managed_vault_values_are_registered_before_launch_and_refreshed_on_relaunch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("Default/Login Data");
+        std::fs::create_dir(store.parent().unwrap()).unwrap();
+        std::fs::write(
+            &store,
+            include_bytes!("../test_fixtures/profile-logins.sqlite"),
+        )
+        .unwrap();
+        let profile = RetainedChromeProfile::kept(directory.path().into());
+        let values = profile.disposition.values.clone();
+        let launch = LaunchOptions {
+            window_stream: true,
+            retained_profile: Some(profile.clone()),
+            ..LaunchOptions::default()
+        };
+        launch.clone().without_automation().unwrap();
+        let mut before = serde_json::json!("nosecret");
+        values.scrub(&mut before);
+        assert_eq!(before, "[redacted credential]");
+        std::fs::write(
+            store.with_file_name("Login Data-wal"),
+            include_bytes!("../test_fixtures/profile-logins.sqlite-wal"),
+        )
+        .unwrap();
+        launch.without_automation().unwrap();
+        let mut saved = serde_json::json!("nosecret café <&\" + 🚀");
+        values.scrub(&mut saved);
+        assert_eq!(saved, "[redacted credential]");
+    }
+
+    #[test]
+    fn managed_vault_with_an_unknown_saved_password_refuses_before_chrome_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("Default/Login Data");
+        std::fs::create_dir(store.parent().unwrap()).unwrap();
+        let mut database = include_bytes!("../test_fixtures/profile-logins.sqlite").to_vec();
+        let at = database
+            .windows(3)
+            .position(|bytes| bytes == b"v10")
+            .unwrap();
+        database[at + 2] = b'1';
+        std::fs::write(&store, database).unwrap();
+        let launch = LaunchOptions {
+            window_stream: true,
+            retained_profile: Some(RetainedChromeProfile::kept(directory.path().into())),
+            ..LaunchOptions::default()
+        };
+        assert_eq!(
+            launch.without_automation().err().unwrap(),
+            "The managed browser vault cannot be read safely."
         );
     }
 

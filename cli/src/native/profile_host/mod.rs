@@ -9,6 +9,7 @@
 pub(crate) mod index;
 pub(crate) mod sqlite;
 pub(crate) mod unit;
+pub(crate) mod vault;
 
 use serde_json::{json, Value};
 use std::fs::File;
