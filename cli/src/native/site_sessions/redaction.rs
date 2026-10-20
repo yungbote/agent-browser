@@ -964,6 +964,22 @@ mod tests {
         }
     }
 
+    /// JSON escaping spells a value's text, changing only the characters
+    /// JSON escapes: a known credential JSON-escaped, at each depth a
+    /// serialization nests it, is masked inside longer text at any length,
+    /// as its literal text is.
+    #[test]
+    fn a_short_credential_json_escaped_inside_longer_text_is_masked() {
+        let registry = Redaction::default();
+        // Deliberate nosecret fixture: JSON-escaped `a\"b`, then `a\\\"b`.
+        registry.register_credential("a\"b");
+        let once = json!({"p":"a\"b","q":"plain"}).to_string();
+        let mut output = json!([once, json!(once).to_string()]);
+        registry.scrub(&mut output);
+        let masked = json!({"p":MARKER,"q":"plain"}).to_string();
+        assert_eq!(output, json!([masked, json!(masked).to_string()]));
+    }
+
     /// A known credential's own text is masked at any length, spelled
     /// literally or escaped. Its encodings follow every value's rule:
     /// masked whole, and inside longer text from eight bytes. The hex or
