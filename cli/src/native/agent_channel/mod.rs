@@ -56,7 +56,7 @@ pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 /// glide, key cadence, per-sample interruption and end-of-travel hit test;
 /// a fill or type step's `credential` precondition (C-BS1-1), which a
 /// daemon without it refuses with the whole frame; and fenced native field
-/// reads (`fieldState`).
+/// reads (`fieldState`), whose identities a frame asks for (`identify`).
 pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState"];
 
 /// What a browser host's daemon serves beside those, and no other: the
@@ -126,6 +126,8 @@ pub(crate) struct Asks<'a> {
     pub(crate) observe: bool,
     pub(crate) resolve: &'a [String],
     pub(crate) fields: &'a [field_state::FieldRead],
+    /// The native field identity of each node observed or resolved.
+    pub(crate) identify: bool,
     pub(crate) capture: bool,
 }
 
@@ -853,6 +855,7 @@ impl Endpoint {
                     observe: frame.observe && live,
                     resolve: if live { &frame.resolve } else { &[] },
                     fields: if live { &frame.fields } else { &[] },
+                    identify: frame.identify && live,
                     capture: frame.capture && live,
                 },
             )

@@ -457,7 +457,8 @@ async fn e2e_semantic_landing_text_only_result_and_redaction() {
             }
         );
         assert_success(&control_test_command(&json!({"action":"navigate","url":format!("data:text/html,{}",urlencoding::encode(&html))}),&mut state).await);
-        let before = super::agent_channel::observe::observation(&mut state, &recorders).await;
+        let before =
+            super::agent_channel::observe::observation(&mut state, &recorders, false).await;
         let candidate = before["candidates"]
             .as_array()
             .unwrap()
@@ -486,7 +487,7 @@ async fn e2e_semantic_landing_text_only_result_and_redaction() {
         let pending = landing.wait(deadline, &mut person).await;
         landing.stop_watching().await;
         let landed = landing.read(&mut state, pending, deadline).await;
-        let after = super::agent_channel::observe::observation(&mut state, &recorders).await;
+        let after = super::agent_channel::observe::observation(&mut state, &recorders, false).await;
         let (_, page) = super::feedback::page_identity(&state).await.unwrap();
         let refs = |value: &Value| {
             value["candidates"]

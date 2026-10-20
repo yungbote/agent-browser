@@ -117,6 +117,9 @@ pub(crate) struct Sequence {
     pub(crate) observe: bool,
     pub(crate) resolve: Vec<String>,
     pub(crate) fields: Vec<FieldRead>,
+    /// Whether what it observes and resolves carries each node's native
+    /// field identity (`field`), read only for a frame that asks.
+    pub(crate) identify: bool,
     pub(crate) capture: bool,
 }
 
@@ -371,6 +374,8 @@ struct SequenceWire {
     #[serde(default)]
     fields: Vec<FieldRead>,
     #[serde(default)]
+    identify: bool,
+    #[serde(default)]
     capture: bool,
 }
 
@@ -447,6 +452,7 @@ impl SequenceWire {
             observe: self.observe,
             resolve: self.resolve,
             fields: self.fields,
+            identify: self.identify,
             capture: self.capture,
         })
     }

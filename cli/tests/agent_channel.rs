@@ -859,6 +859,24 @@ fn e2e_agent_channel_frames_and_what_each_stage_costs() {
         assert!(omitted > 0, "{observation}");
         large.push(micros(&observed["timing"]["observeUs"]));
     }
+    // The same observation for a frame that asks for each candidate's
+    // native field identity (`identify`), read per frame that owns them.
+    let mut identified = vec![];
+    for _ in 0..5 {
+        let mut observe = sequence(&host, json!([]));
+        observe["observe"] = json!(true);
+        observe["identify"] = json!(true);
+        let (observed, _) = channel.call(observe);
+        let candidates = observed["observation"]["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 60);
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate["field"]["backendNodeId"] == candidate["backendNodeId"]),
+            "{observed}"
+        );
+        identified.push(micros(&observed["timing"]["observeUs"]));
+    }
 
     let measured = json!({
         "firstHelloUs": first_hello.as_micros() as u64,
@@ -869,6 +887,7 @@ fn e2e_agent_channel_frames_and_what_each_stage_costs() {
         "fill20Characters": fills,
         "observeFormUs": quantiles(&observations),
         "observeLargeUs": quantiles(&large),
+        "observeLargeIdentifiedUs": quantiles(&identified),
         "largeOmitted": omitted,
         "binary": BIN,
     });

@@ -11,6 +11,10 @@
 //!
 //! Refs are stable: a node keeps the ref it has, and a new node gets the next
 //! number. Nothing here renumbers or drops a ref.
+//!
+//! A frame that asks (`identify`) also gets each node's native field
+//! identity (`field`), read for all of them together, per frame that owns
+//! them (`field_state::identify_many`); one that does not ask reads none.
 
 use futures_util::future::join_all;
 use serde::Deserialize;
@@ -199,8 +203,12 @@ fn page(state: &DaemonState) -> Result<Page, &'static str> {
 
 /// The interactive nodes the page offers next. Observing counts as looking
 /// at the page for the daemon's gates, as a snapshot does.
-pub(crate) async fn observation(state: &mut DaemonState, recorders: &Recorders) -> Value {
-    match observe(state, recorders).await {
+pub(crate) async fn observation(
+    state: &mut DaemonState,
+    recorders: &Recorders,
+    identify: bool,
+) -> Value {
+    match observe(state, recorders, identify).await {
         Ok(observation) => {
             state.browser_control.lock().await.observed();
             observation
@@ -209,7 +217,11 @@ pub(crate) async fn observation(state: &mut DaemonState, recorders: &Recorders) 
     }
 }
 
-async fn observe(state: &mut DaemonState, recorders: &Recorders) -> Result<Value, &'static str> {
+async fn observe(
+    state: &mut DaemonState,
+    recorders: &Recorders,
+    identify: bool,
+) -> Result<Value, &'static str> {
     let mut page = page(state)?;
     let client = page.client.clone();
     page.document = crate::native::element::page_document(&client, &page.session).await;
@@ -240,6 +252,7 @@ async fn observe(state: &mut DaemonState, recorders: &Recorders) -> Result<Value
     )
     .await;
     let mut candidates = Vec::new();
+    let mut nodes = Vec::new();
     let mut ignored = 0;
     for (facts, read) in scan.facts.iter().zip(accessibility) {
         let Some((backend_node_id, ax)) = read else {
@@ -258,13 +271,11 @@ async fn observe(state: &mut DaemonState, recorders: &Recorders) -> Result<Value
             (&ax.role, &ax.name),
             page.document.as_deref(),
         );
-        let mut listed = candidate(&ref_id, backend_node_id, facts, &ax);
-        if let Ok(field) =
-            super::field_state::identify(state, recorders, &page.session, backend_node_id).await
-        {
-            listed["field"] = json!(field);
-        }
-        candidates.push(listed);
+        nodes.push((candidates.len(), page.session.as_str(), backend_node_id));
+        candidates.push(candidate(&ref_id, backend_node_id, facts, &ax));
+    }
+    if identify {
+        identified(state, recorders, &mut candidates, &nodes).await;
     }
     let _ = client
         .send_command(
@@ -350,6 +361,27 @@ async fn accessibility_of(
     Some((backend_node_id, ax))
 }
 
+/// Gives each node of `listed` that `nodes` names (its position, session
+/// and backend node) its native field identity, where it has one
+/// (`field`), read for all of them at once.
+async fn identified(
+    state: &DaemonState,
+    recorders: &Recorders,
+    listed: &mut [Value],
+    nodes: &[(usize, &str, i64)],
+) {
+    let located: Vec<(&str, i64)> = nodes
+        .iter()
+        .map(|&(_, session, node)| (session, node))
+        .collect();
+    let fields = super::field_state::identify_many(state, recorders, &located).await;
+    for (&(at, _, _), field) in nodes.iter().zip(fields) {
+        if let Ok(field) = field {
+            listed[at]["field"] = json!(field);
+        }
+    }
+}
+
 /// Resolves each selector as a step resolves it, its first match: the node
 /// as a candidate with how many nodes matched, or `{selector, matches: 0}`.
 /// A resolved node keeps its ref or gets the next one.
@@ -357,18 +389,35 @@ pub(crate) async fn resolutions(
     state: &mut DaemonState,
     recorders: &Recorders,
     selectors: &[String],
+    identify: bool,
 ) -> Value {
     let mut resolved = Vec::new();
+    let mut nodes = Vec::new();
     for selector in selectors {
-        resolved.push(match resolve(state, recorders, selector).await {
-            Some(resolution) => resolution,
-            None => json!({ "selector": selector, "matches": 0 }),
-        });
+        match resolve(state, recorders, selector).await {
+            Some((resolution, (session, node))) => {
+                nodes.push((resolved.len(), session, node));
+                resolved.push(resolution);
+            }
+            None => resolved.push(json!({ "selector": selector, "matches": 0 })),
+        }
+    }
+    if identify {
+        let nodes: Vec<(usize, &str, i64)> = nodes
+            .iter()
+            .map(|(at, session, node)| (*at, session.as_str(), *node))
+            .collect();
+        identified(state, recorders, &mut resolved, &nodes).await;
     }
     Value::Array(resolved)
 }
 
-async fn resolve(state: &mut DaemonState, recorders: &Recorders, selector: &str) -> Option<Value> {
+/// The node `selector` resolves to, as a resolution, and its session.
+async fn resolve(
+    state: &mut DaemonState,
+    recorders: &Recorders,
+    selector: &str,
+) -> Option<(Value, (String, i64))> {
     let page = page(state).ok()?;
     let client = page.client.clone();
     crate::native::element::set_active_frame(state.active_frame.as_ref());
@@ -401,9 +450,6 @@ async fn resolve(state: &mut DaemonState, recorders: &Recorders, selector: &str)
     let matches = matches(state, &client, &page.session, selector).await;
     // A node of a child frame with a session of its own is named by that
     // frame, so a step resolves its ref in the right session.
-    let field = super::field_state::identify(state, recorders, &session, backend_node_id)
-        .await
-        .ok();
     let frame = (session != page.session)
         .then(|| {
             state
@@ -423,12 +469,9 @@ async fn resolve(state: &mut DaemonState, recorders: &Recorders, selector: &str)
         ),
     };
     let mut resolution = candidate(&ref_id, backend_node_id, &facts, &ax);
-    if let Some(field) = field {
-        resolution["field"] = json!(field);
-    }
     resolution["selector"] = json!(selector);
     resolution["matches"] = json!(matches.max(1));
-    Some(resolution)
+    Some((resolution, (session, backend_node_id)))
 }
 
 /// How many nodes a selector matches where a step looks for it: 1 for a ref,

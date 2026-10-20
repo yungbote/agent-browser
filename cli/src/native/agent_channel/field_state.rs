@@ -3,6 +3,7 @@
 //! world function. A separate physical input can happen later; this proof
 //! does not make an earlier value timeless.
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -69,6 +70,9 @@ pub(crate) struct FieldRead {
     pub(crate) field: FieldIdentity,
     pub(crate) expect: FieldExpectation,
 }
+
+/// The handles one frame's identity read holds, released together after it.
+const IDENTITIES: &str = "agent-browser-channel-identity";
 
 struct IsolatedNode {
     object: String,
@@ -248,79 +252,160 @@ pub(crate) async fn identify(
     node_session: &str,
     backend_node_id: i64,
 ) -> Result<FieldIdentity, &'static str> {
-    let browser = state.browser.as_ref().ok_or("field_browser_unavailable")?;
-    let page = browser
-        .active_session_id()
-        .map_err(|_| "field_page_unavailable")?;
-    if browser.client.page_of(node_session) != page {
-        return Err("field_identity_changed");
-    }
-    let top = frame_tree(&browser.client, page).await?;
-    let tree = if node_session == page {
-        top.clone()
-    } else {
-        frame_tree(&browser.client, node_session).await?
-    };
-    let mut candidates = Vec::new();
-    frames(&tree, &mut candidates);
-    for frame in candidates {
-        let Some(frame_id) = frame["id"].as_str() else {
-            continue;
-        };
-        let Some(loader_id) = top["frame"]["loaderId"].as_str() else {
-            continue;
-        };
-        let Some(frame_loader_id) = frame["loaderId"].as_str() else {
-            continue;
-        };
-        let Some(target_id) = browser.client.target_for_session(page) else {
-            continue;
-        };
-        let mut field = FieldIdentity {
-            target_id,
-            loader_id: loader_id.to_string(),
-            page_generation: browser.client.page_generation(page),
-            frame_id: frame_id.to_string(),
-            frame_loader_id: frame_loader_id.to_string(),
-            origin: String::new(),
-            backend_node_id,
-        };
-        let Ok(object) = isolated_node(
-            &browser.client,
-            recorders,
-            node_session,
-            frame_id,
-            backend_node_id,
-        )
+    identify_many(state, recorders, &[(node_session, backend_node_id)])
         .await
-        else {
-            continue;
+        .remove(0)
+}
+
+/// `identify` for each of `nodes` at once, its cost per frame, not per
+/// node: one frame tree per session; then, in each frame of it while nodes
+/// remain unplaced, one world, their handles resolved together, one
+/// synchronous identity read of them all and one fence for those it placed.
+/// A node is placed in the first frame whose isolated document owns it.
+pub(crate) async fn identify_many(
+    state: &DaemonState,
+    recorders: &Recorders,
+    nodes: &[(&str, i64)],
+) -> Vec<Result<FieldIdentity, &'static str>> {
+    let Some(browser) = state.browser.as_ref() else {
+        return vec![Err("field_browser_unavailable"); nodes.len()];
+    };
+    let Ok(page) = browser.active_session_id() else {
+        return vec![Err("field_page_unavailable"); nodes.len()];
+    };
+    let client = &browser.client;
+    let top = match frame_tree(client, page).await {
+        Ok(top) => top,
+        Err(code) => return vec![Err(code); nodes.len()],
+    };
+    let mut results = vec![Err("field_identity_unavailable"); nodes.len()];
+    let mut sessions: Vec<&str> = Vec::new();
+    for &(session, _) in nodes {
+        if !sessions.contains(&session) {
+            sessions.push(session);
+        }
+    }
+    for session in sessions {
+        let mut pending: Vec<usize> = (0..nodes.len())
+            .filter(|&index| nodes[index].0 == session)
+            .collect();
+        let tree = if client.page_of(session) != page {
+            Err("field_identity_changed")
+        } else if session == page {
+            Ok(top.clone())
+        } else {
+            frame_tree(client, session).await
         };
-        let result = call(
-            &browser.client,
-            node_session,
-            &object,
-            &field,
-            json!({"kind":"identity"}),
-        )
-        .await;
-        release(&browser.client, node_session, &object.object).await;
-        let Ok(result) = result else {
-            continue;
+        let tree = match tree {
+            Ok(tree) => tree,
+            Err(code) => {
+                for index in pending {
+                    results[index] = Err(code);
+                }
+                continue;
+            }
         };
-        if result["status"] == "available" {
+        let mut owners = Vec::new();
+        frames(&tree, &mut owners);
+        for frame in owners {
+            if pending.is_empty() {
+                break;
+            }
+            let (Some(frame_id), Some(loader_id), Some(frame_loader_id), Some(target_id)) = (
+                frame["id"].as_str(),
+                top["frame"]["loaderId"].as_str(),
+                frame["loaderId"].as_str(),
+                client.target_for_session(page),
+            ) else {
+                continue;
+            };
+            let Ok(context) = recorders.frame_world(client, session, frame_id).await else {
+                continue;
+            };
+            let resolved = join_all(pending.iter().map(|&index| {
+                client.send_command(
+                    "DOM.resolveNode",
+                    Some(
+                        json!({"backendNodeId":nodes[index].1, "executionContextId":context,
+                        "objectGroup":IDENTITIES}),
+                    ),
+                    Some(session),
+                )
+            }))
+            .await;
+            let held: Vec<(usize, String)> = pending
+                .iter()
+                .zip(resolved)
+                .filter_map(|(&index, resolved)| {
+                    Some((
+                        index,
+                        resolved.ok()?["object"]["objectId"].as_str()?.to_string(),
+                    ))
+                })
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            let mut arguments = vec![json!({"value":{"kind":"identity"}})];
+            arguments.extend(held.iter().map(|(_, object)| json!({"objectId":object})));
+            let read = client
+                .send_command(
+                    "Runtime.callFunctionOn",
+                    Some(json!({"executionContextId":context, "arguments":arguments,
+                        "returnByValue":true,
+                        "functionDeclaration":format!("function(request,...nodes){{const read={READ};return nodes.map((node)=>read.call(node,null,request));}}")})),
+                    Some(session),
+                )
+                .await;
+            let _ = client
+                .send_command(
+                    "Runtime.releaseObjectGroup",
+                    Some(json!({"objectGroup":IDENTITIES})),
+                    Some(session),
+                )
+                .await;
+            let read = read
+                .ok()
+                .filter(|response| response.get("exceptionDetails").is_none())
+                .and_then(|response| response["result"]["value"].as_array().cloned())
+                .filter(|values| values.len() == held.len())
+                .unwrap_or_default();
+            let owned = FieldIdentity {
+                target_id,
+                loader_id: loader_id.to_string(),
+                page_generation: client.page_generation(page),
+                frame_id: frame_id.to_string(),
+                frame_loader_id: frame_loader_id.to_string(),
+                origin: String::new(),
+                backend_node_id: 0,
+            };
             // Frame.securityOrigin uses the sentinel :// for srcdoc. The
             // isolated owning document supplies its effective origin, with
             // no parent-origin inference or page-world accessor.
-            field.origin = result["origin"]
-                .as_str()
-                .ok_or("field_origin_unavailable")?
-                .to_string();
-            fence(state, &field).await?;
-            return Ok(field);
+            let placed: Vec<(usize, Result<FieldIdentity, &'static str>)> = held
+                .iter()
+                .zip(read)
+                .filter(|(_, result)| result["status"] == "available")
+                .map(|(&(index, _), result)| {
+                    let field = result["origin"].as_str().map(|origin| FieldIdentity {
+                        origin: origin.to_string(),
+                        backend_node_id: nodes[index].1,
+                        ..owned.clone()
+                    });
+                    (index, field.ok_or("field_origin_unavailable"))
+                })
+                .collect();
+            if placed.is_empty() {
+                continue;
+            }
+            let fenced = fence(state, &owned).await;
+            for (index, field) in placed {
+                results[index] = fenced.and(field);
+                pending.retain(|&other| other != index);
+            }
         }
     }
-    Err("field_identity_unavailable")
+    results
 }
 
 /// Checks native loaders/generation before and after the synchronous read.

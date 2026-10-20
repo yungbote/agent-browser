@@ -568,14 +568,22 @@ impl Browser for DaemonBrowser {
             let mut person = PersonWatch::of(&state).await;
             let read = async {
                 let observation = if asks.observe {
-                    Some(observe::observation(&mut state, &self.recorders).await)
+                    Some(observe::observation(&mut state, &self.recorders, asks.identify).await)
                 } else {
                     None
                 };
                 let resolved = if asks.resolve.is_empty() {
                     None
                 } else {
-                    Some(observe::resolutions(&mut state, &self.recorders, asks.resolve).await)
+                    Some(
+                        observe::resolutions(
+                            &mut state,
+                            &self.recorders,
+                            asks.resolve,
+                            asks.identify,
+                        )
+                        .await,
+                    )
                 };
                 let field_states = if asks.fields.is_empty() {
                     None
