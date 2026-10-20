@@ -428,7 +428,9 @@ fn wrapped(output: &Output) -> Value {
     assert_eq!(members, ["data", "error", "success"], "{answer}");
     assert_eq!(answer["success"], true, "{answer}");
     assert!(answer["error"].is_null(), "{answer}");
-    let data = answer["data"].as_object_mut().expect("the data is an object");
+    let data = answer["data"]
+        .as_object_mut()
+        .expect("the data is an object");
     if let Some(lifecycle) = data.remove("lifecycle") {
         assert!(lifecycle.is_object(), "{lifecycle}");
     }
@@ -549,22 +551,33 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
         "profile_browser_running",
     );
     assert_eq!(export(&[]), serde_json::json!({ "none": true }));
-    assert!(chrome_of(&host).is_some(), "an export without --stop leaves the browser running");
+    assert!(
+        chrome_of(&host).is_some(),
+        "an export without --stop leaves the browser running"
+    );
 
     // A graceful stop is the checkpoint every later export copies.
     assert!(run(&["--json", "close"]).status.success());
     let checkpoint = export(&[])["sha256"].clone();
     assert!(checkpoint.is_string());
     assert!(run(&["--json", "open", page]).status.success());
-    assert_eq!(export(&[])["sha256"], checkpoint, "the running browser's profile is not read");
+    assert_eq!(
+        export(&[])["sha256"],
+        checkpoint,
+        "the running browser's profile is not read"
+    );
 
     // A killed browser's profile may be torn: no export ever answers it,
     // and nothing packs it in place of the checkpoint.
     let packed = || {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(host.0.path().join("home/.agent-browser/profile-host/unit.tar"))
-            .unwrap()
-            .ino()
+        fs::metadata(
+            host.0
+                .path()
+                .join("home/.agent-browser/profile-host/unit.tar"),
+        )
+        .unwrap()
+        .ino()
     };
     let before = packed();
     let browser = chrome_of(&host).expect("the host's browser runs");
@@ -586,7 +599,10 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
 /// space-joined string; the fixture's paths hold no space.
 #[cfg(target_os = "linux")]
 fn chrome_of(fixture: &Fixture) -> Option<i32> {
-    let profile = fixture.0.path().join("home/.agent-browser/profile-host/profile");
+    let profile = fixture
+        .0
+        .path()
+        .join("home/.agent-browser/profile-host/profile");
     let flag = format!("--user-data-dir={}", profile.display());
     fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
         let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;

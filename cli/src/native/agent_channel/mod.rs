@@ -101,7 +101,11 @@ impl Identity {
     /// What this daemon's hello lists: `FEATURES`, and on a browser host
     /// `HOST_FEATURES` too.
     fn features(&self) -> Vec<&'static str> {
-        let host: &[&str] = if self.browser_host { HOST_FEATURES } else { &[] };
+        let host: &[&str] = if self.browser_host {
+            HOST_FEATURES
+        } else {
+            &[]
+        };
         FEATURES.iter().chain(host).copied().collect()
     }
 }

@@ -1802,7 +1802,13 @@ fn e2e_agent_channel_only_a_browser_hosts_hello_lists_profile_custody() {
     );
     assert_eq!(
         features(&Host::browser_host()),
-        json!(["motion", "credential", "fieldState", "profile", "browser-program-relay-v1"])
+        json!([
+            "motion",
+            "credential",
+            "fieldState",
+            "profile",
+            "browser-program-relay-v1"
+        ])
     );
 }
 

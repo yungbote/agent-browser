@@ -980,7 +980,13 @@ async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transp
     .await;
     assert_eq!(
         reply["data"]["features"],
-        json!(["motion", "credential", "fieldState", "profile", "browser-program-relay-v1"]),
+        json!([
+            "motion",
+            "credential",
+            "fieldState",
+            "profile",
+            "browser-program-relay-v1"
+        ]),
         "{reply}"
     );
 }

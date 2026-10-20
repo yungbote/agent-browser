@@ -307,8 +307,10 @@ fn nothing_unsealed_is_written_outside_the_private_directory_or_the_callers_file
 fn a_fresh_host_profile_keeps_chromes_password_manager() {
     let scratch = tempfile::tempdir().unwrap();
     let host = ProfileHost::at(scratch.path().join("profile-host"));
-    host.install(None, || unreachable!("a fresh profile reads no Chrome version"))
-        .unwrap();
+    host.install(None, || {
+        unreachable!("a fresh profile reads no Chrome version")
+    })
+    .unwrap();
     assert!(host.installed());
     assert_eq!(
         std::fs::read_dir(host.profile()).unwrap().count(),

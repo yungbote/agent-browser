@@ -3215,7 +3215,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quit_answers_forced_for_a_browser_a_signal_or_a_failure_ended() {
         for script in ["kill -9 $$", "exit 3"] {
-            let mut browser = Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
+            let mut browser = Command::new("/bin/sh")
+                .args(["-c", script])
+                .spawn()
+                .unwrap();
             browser.wait().unwrap();
             let (endpoint, methods) = browser_endpoint(None).await;
             let mut process = ChromeProcess::for_test(browser, LaunchOptions::default());

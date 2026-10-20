@@ -882,9 +882,15 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     let person = ChromeMain::observe(&state).await;
     person.assert_without_automation();
     assert_eq!(person.user_data_dir(), profile);
-    let sequence =
-        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
-            .await;
+    let sequence = person_presses_the_username(
+        &mut state,
+        &controller,
+        &mut seen,
+        &automated_page,
+        (x, y),
+        2,
+    )
+    .await;
     person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
     let display = state.window_display().unwrap();
     let screenshot = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2046,8 +2052,10 @@ async fn person_accepts_chromes_save_offer(
             .windows
             .iter()
             .filter(|window| window.mapped && window.pid == Some(person.pid))
-            .map(|window| json!({"x":window.x,"y":window.y,"width":window.width,
-                "height":window.height,"type":window.window_type}))
+            .map(|window| {
+                json!({"x":window.x,"y":window.y,"width":window.width,
+                "height":window.height,"type":window.window_type})
+            })
             .collect();
         if windows.len() > 1 || Instant::now() >= deadline {
             break windows;
@@ -2103,10 +2111,18 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
                     .success()
             })
             .collect();
-        assert!(failed.is_empty(), "the journeys whose process failed: {failed:?}");
+        assert!(
+            failed.is_empty(),
+            "the journeys whose process failed: {failed:?}"
+        );
         return;
     };
-    let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY", "HOME", "AGENT_BROWSER_NAMESPACE"]);
+    let env = EnvGuard::new(&[
+        "AGENT_BROWSER_WINDOW_STREAM",
+        "DISPLAY",
+        "HOME",
+        "AGENT_BROWSER_NAMESPACE",
+    ]);
     env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
     env.set("DISPLAY", "");
     env.remove("AGENT_BROWSER_NAMESPACE");
@@ -2128,7 +2144,10 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
     let profile = std::path::PathBuf::from(ChromeMain::observe(&state).await.user_data_dir());
     if host {
-        assert_eq!(profile, first_home.join(".agent-browser/profile-host/profile"));
+        assert_eq!(
+            profile,
+            first_home.join(".agent-browser/profile-host/profile")
+        );
     }
     let automated_page = automated_form_page(&mut state).await;
     let (x, y, _) = window_point(&state, 100.0, 70.0).await;
@@ -2137,21 +2156,38 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     assert_success(&sign_in(&mut state, &controller, 1, 600_000).await.0);
     let person = ChromeMain::observe(&state).await;
     person.assert_without_automation();
-    assert!(person.has("--password-store=basic"), "no OS keyring holds the password");
-    let sequence =
-        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
-            .await;
+    assert!(
+        person.has("--password-store=basic"),
+        "no OS keyring holds the password"
+    );
+    let sequence = person_presses_the_username(
+        &mut state,
+        &controller,
+        &mut seen,
+        &automated_page,
+        (x, y),
+        2,
+    )
+    .await;
     let sequence =
         person_signs_in_on_the_form(&mut state, &controller, &mut seen, &person, sequence).await;
-    let (_, offered) = person_accepts_chromes_save_offer(&mut state, &controller, &person, sequence).await;
+    let (_, offered) =
+        person_accepts_chromes_save_offer(&mut state, &controller, &person, sequence).await;
     assert_eq!(
         assert_success(&command(&control("release", &controller), &mut state).await)["status"],
         "released"
     );
     let saved = saved_usernames(&profile, &url);
     if !host {
-        assert_eq!(saved, Vec::<String>::new(), "a conversation's profile saves no password; Chrome showed {offered:?}");
-        println!("VAULT {}", json!({"role":"code","offered":offered,"saved":saved}));
+        assert_eq!(
+            saved,
+            Vec::<String>::new(),
+            "a conversation's profile saves no password; Chrome showed {offered:?}"
+        );
+        println!(
+            "VAULT {}",
+            json!({"role":"code","offered":offered,"saved":saved})
+        );
         assert_success(&command(&json!({"action":"close"}), &mut state).await);
         server.abort();
         return;
@@ -2166,7 +2202,11 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
         "ambit.browser-profile.v1",
         "{exported}"
     );
-    assert_eq!(saved_usernames(&profile, &url), ["fixture"], "Chrome saved the password in the host's profile; Chrome showed {offered:?}");
+    assert_eq!(
+        saved_usernames(&profile, &url),
+        ["fixture"],
+        "Chrome saved the password in the host's profile; Chrome showed {offered:?}"
+    );
     drop(state);
     std::fs::remove_dir_all(&first_home).unwrap();
 
@@ -2199,9 +2239,15 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     // The press on the username opens Chrome's list of saved sign-ins; the
     // person takes the first. A form Chrome filled when it loaded shows its
     // values to the page after that first press too.
-    let sequence =
-        person_presses_the_username(&mut state, &controller, &mut seen, &automated_page, (x, y), 2)
-            .await;
+    let sequence = person_presses_the_username(
+        &mut state,
+        &controller,
+        &mut seen,
+        &automated_page,
+        (x, y),
+        2,
+    )
+    .await;
     let mut events = super::interaction::native_key_chord_events("ArrowDown", None);
     events.extend(super::interaction::native_key_chord_events("Enter", None));
     person_presses(&mut state, &controller, sequence, events).await;
