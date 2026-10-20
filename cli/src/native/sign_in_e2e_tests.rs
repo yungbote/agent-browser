@@ -2237,8 +2237,10 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     person.assert_without_automation();
     assert_eq!(person.user_data_dir(), imported.to_str().unwrap());
     // The press on the username opens Chrome's list of saved sign-ins; the
-    // person takes the first. A form Chrome filled when it loaded shows its
-    // values to the page after that first press too.
+    // person takes the first, closes the list and submits. A form Chrome
+    // filled when it loaded shows its values to the page once the person
+    // acts, and taking the same sign-in again changes nothing, so the page
+    // reports what its fields hold when it is submitted too.
     let sequence = person_presses_the_username(
         &mut state,
         &controller,
@@ -2249,6 +2251,8 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
     )
     .await;
     let mut events = super::interaction::native_key_chord_events("ArrowDown", None);
+    events.extend(super::interaction::native_key_chord_events("Enter", None));
+    events.extend(super::interaction::native_key_chord_events("Escape", None));
     events.extend(super::interaction::native_key_chord_events("Enter", None));
     person_presses(&mut state, &controller, sequence, events).await;
     let filled = tokio::time::timeout(Duration::from_secs(8), async {

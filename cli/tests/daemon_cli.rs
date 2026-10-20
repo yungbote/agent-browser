@@ -526,6 +526,7 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
     // A host's browser runs in its owned window, as the managed profile
     // requires; the daemon takes this environment from its first command.
     let run = |args: &[&str]| {
+        eprintln!("host: {}", args.join(" "));
         let mut command = host_command(&host, true, args);
         command
             .env("AGENT_BROWSER_WINDOW_STREAM", "1")
@@ -571,10 +572,11 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
         "an export without --stop leaves the browser running"
     );
 
-    // A graceful stop is the checkpoint every later export copies.
-    assert!(run(&["--json", "close"]).status.success());
-    let checkpoint = export(&[])["sha256"].clone();
+    // The host's graceful stop is the checkpoint every later export copies.
+    let checkpoint = export(&["--stop"])["sha256"].clone();
     assert!(checkpoint.is_string());
+    assert!(chrome_of(&host).is_none(), "--stop quits the browser");
+    assert_eq!(export(&[])["sha256"], checkpoint);
     assert!(run(&["--json", "open", page]).status.success());
     assert_eq!(
         export(&[])["sha256"],
