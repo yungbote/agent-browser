@@ -926,6 +926,136 @@ async fn a_credential_is_admitted_on_its_fill_and_never_leaves_the_daemon() {
     );
 }
 
+/// What a host reads a reply by is the daemon's own vocabulary, so no
+/// registered value rewrites it, however short or equal: an accepted
+/// hello's data, a reply's code, each step's op and its result's own code,
+/// a status's state. What a page or a frame supplied is redacted still.
+#[tokio::test]
+async fn a_registered_value_equal_to_the_protocols_vocabulary_leaves_it_as_it_is() {
+    use crate::native::site_sessions::redaction::MARKER;
+    let canary = "nosecret-page-canary";
+    let browser = Arc::new(Scripted {
+        landed: Some(semantic_landing(json!([canary]))),
+        ..Scripted::default()
+    });
+    // Deliberate nosecret fixtures: what a person writes may be any text.
+    for value in [
+        canary,
+        "motion",
+        "agent_browser_run_playwright",
+        "agent_browser_get_title",
+        "agent_browser_get_url",
+        "browser_operation_failed",
+        "agent_channel_protocol",
+        "settled",
+    ] {
+        browser.values.register(value);
+    }
+    let endpoint = endpoint();
+    let (_d, path) = directory();
+    let (mut host, hello) = Host::hello(&endpoint, &browser, json!({})).await;
+    assert_eq!(
+        hello["data"]["features"],
+        json!(["motion", "credential", "fieldState"]),
+        "{hello}"
+    );
+    assert_eq!(
+        hello["data"]["excludedOps"],
+        json!(["agent_browser_run_playwright"])
+    );
+    let steps = json!([title(), step("agent_browser_get_url", json!({}))]);
+    host.send(sequence(2, "41", steps, &path)).await;
+    let reply = host.reply().await;
+    let ops = |steps: &Value| {
+        steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["op"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ops(&reply["steps"]),
+        ["agent_browser_get_title", "agent_browser_get_url"],
+        "{reply}"
+    );
+    assert_eq!(
+        reply["steps"][1]["result"]["structuredContent"]["response"]["code"],
+        "browser_operation_failed",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["steps"][0]["landed"]["changedText"]["texts"],
+        json!([MARKER])
+    );
+    host.send(json!({ "type": "sequence", "id": 3, "steps": "none" }))
+        .await;
+    let refused = host.reply().await;
+    assert_eq!(refused["code"], "agent_channel_protocol", "{refused}");
+    host.send(op_status(4, "41", Some((CHANNEL_A, 2)), 0)).await;
+    let status = host.reply().await;
+    assert_eq!(status["data"]["state"], "settled", "{status}");
+    let kept = &status["data"]["result"]["steps"];
+    assert_eq!(
+        ops(kept),
+        ["agent_browser_get_title", "agent_browser_get_url"],
+        "{status}"
+    );
+    assert_eq!(
+        kept[1]["result"]["structuredContent"]["response"]["code"],
+        "browser_operation_failed",
+        "{status}"
+    );
+    assert_eq!(kept[0]["landed"]["changedText"]["texts"], json!([MARKER]));
+    host.send(op_status(5, "41", None, 0)).await;
+    let listed = host.reply().await;
+    let entries = listed["data"]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["state"] == "settled" && ops(&entry["result"]["steps"]).len() == 2),
+        "{listed}"
+    );
+    assert_eq!(leaks(&listed, canary), Vec::<String>::new());
+}
+
+/// A host-only frame's data is its owner's: site custody carries the state
+/// the host seals, a program or file frame its receipts. Its reply keeps
+/// that data whichever path answers it, on an idle channel as beside a
+/// running sequence.
+#[tokio::test]
+async fn a_host_only_reply_keeps_its_data_on_an_idle_channel_as_beside_a_sequence() {
+    let browser = Arc::new(Scripted::default());
+    // A value of the site's state, registered when it was captured.
+    browser.values.register("https://example.com");
+    let endpoint = endpoint_role(true);
+    let (_d, path) = directory();
+    let (mut host, _) = Host::hello(&endpoint, &browser, json!({"binding":{"version":1,
+        "namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}}))
+    .await;
+    let refuse = |id: u64| {
+        json!({"type":"site_session.refuse","id":id,
+        "requestId":"11111111-1111-4111-8111-111111111111","site":"https://example.com",
+        "reason":"denied"})
+    };
+    host.send(refuse(2)).await;
+    let idle = host.reply().await;
+    assert_eq!(idle["id"], 2, "{idle}");
+    // That refusal released a waiter nobody held yet.
+    browser.go.notified().await;
+    host.send(sequence(3, "41", json!([wait()]), &path)).await;
+    browser.started.notified().await;
+    host.send(refuse(4)).await;
+    let beside = host.reply().await;
+    assert_eq!(beside["id"], 4, "{beside}");
+    assert_eq!(host.reply().await["id"], 3);
+    assert_eq!(
+        beside["data"],
+        json!({"site":"https://example.com","attached":false})
+    );
+    assert_eq!(idle["data"], beside["data"], "{idle}");
+}
+
 fn wait() -> Value {
     step("agent_browser_wait_ms", json!({ "ms": 1 }))
 }
