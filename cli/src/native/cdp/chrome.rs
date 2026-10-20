@@ -823,7 +823,8 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
-    fn require_site_clear(&self) -> Result<(), String> {
+    /// Admit saved values only at launch, after the previous Chrome stopped.
+    fn register_vault(&self) -> Result<(), String> {
         if let Some(profile) = self
             .retained_profile
             .as_ref()
@@ -835,6 +836,10 @@ impl LaunchOptions {
             )
             .map_err(str::to_owned)?;
         }
+        Ok(())
+    }
+
+    fn require_site_clear(&self) -> Result<(), String> {
         for disposition in self.site_profile.iter().chain(
             self.retained_profile
                 .iter()
@@ -1537,6 +1542,7 @@ fn launch_chrome_blocking(
     // Reject deterministic policy conflicts before touching profiles or retrying.
     options.require_site_clear()?;
     validate_sandbox_options(options, Some("chrome"), false)?;
+    options.register_vault()?;
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => find_chrome().ok_or_else(|| {
@@ -2910,6 +2916,7 @@ mod tests {
             ..LaunchOptions::default()
         };
         launch.clone().without_automation().unwrap();
+        launch.register_vault().unwrap();
         let mut before = serde_json::json!("nosecret");
         values.scrub(&mut before);
         assert_eq!(before, "[redacted credential]");
@@ -2918,7 +2925,7 @@ mod tests {
             include_bytes!("../test_fixtures/profile-logins.sqlite-wal"),
         )
         .unwrap();
-        launch.without_automation().unwrap();
+        launch.register_vault().unwrap();
         let mut saved = serde_json::json!("nosecret café <&\" + 🚀");
         values.scrub(&mut saved);
         assert_eq!(saved, "[redacted credential]");
@@ -2937,12 +2944,14 @@ mod tests {
         database[at + 2] = b'1';
         std::fs::write(&store, database).unwrap();
         let launch = LaunchOptions {
-            window_stream: true,
+            executable_path: Some(directory.path().join("not-a-browser").display().to_string()),
             retained_profile: Some(RetainedChromeProfile::kept(directory.path().into())),
             ..LaunchOptions::default()
         };
         assert_eq!(
-            launch.without_automation().err().unwrap(),
+            launch_chrome_blocking(&launch, &AtomicBool::new(false))
+                .err()
+                .unwrap(),
             "The managed browser vault cannot be read safely."
         );
     }
