@@ -2876,6 +2876,23 @@ mod tests {
     }
 
     #[test]
+    fn planning_sign_in_does_not_read_a_database_the_running_browser_still_owns() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("Default/Login Data");
+        std::fs::create_dir(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, b"nosecret database still being initialized").unwrap();
+        let launch = LaunchOptions {
+            window_stream: true,
+            retained_profile: Some(RetainedChromeProfile::kept(directory.path().into())),
+            ..LaunchOptions::default()
+        };
+        assert!(
+            launch.without_automation().is_ok(),
+            "argument-only sign-in planning leaves the live password database alone"
+        );
+    }
+
+    #[test]
     fn managed_vault_values_are_registered_before_launch_and_refreshed_on_relaunch() {
         let directory = tempfile::tempdir().unwrap();
         let store = directory.path().join("Default/Login Data");
