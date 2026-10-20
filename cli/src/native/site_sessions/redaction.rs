@@ -451,6 +451,46 @@ mod tests {
         assert_eq!(output["safe"], "a useful answer");
     }
 
+    /// A URL or a page writes a value with any of its characters
+    /// percent-encoded (hex in either case) or as an HTML character
+    /// reference, mixed freely: every such form is the value (the forms the
+    /// backend masks, `withoutBrowserSecrets`). Another value is not.
+    #[test]
+    fn percent_encoded_and_html_escaped_forms_mixed_freely_leave_no_model_value() {
+        let registry = Redaction::default();
+        // Deliberate nosecret fixtures, including the brief's public example.
+        registry.register("hunter#2");
+        registry.register("nosecret🔐<&");
+        let mut output = json!({
+            "plain": "hunter#2",
+            "percent": "hunter%232",
+            "mixedPercent": "h%75nter%232",
+            "html": "hunter&#35;2",
+            "hexHtml": "hunter&#x23;2",
+            "namedHtml": "hunter&num;2",
+            "hunter%232": ["hunter&#00035;2"],
+            "unicode": ["nosecret%F0%9F%94%90%3C%26", "nosecret&#128272;&lt;&amp;"],
+            "inProse": "the field holds hunter&#x23;2 now",
+            "unrelated": "Hunter#2",
+        });
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!({
+                "plain": MARKER,
+                "percent": MARKER,
+                "mixedPercent": MARKER,
+                "html": MARKER,
+                "hexHtml": MARKER,
+                "namedHtml": MARKER,
+                MARKER: [MARKER],
+                "unicode": [MARKER, MARKER],
+                "inProse": format!("the field holds {MARKER} now"),
+                "unrelated": "Hunter#2",
+            })
+        );
+    }
+
     #[test]
     fn custody_registry_retains_one_copy_of_a_large_value() {
         let registry = Redaction::default();

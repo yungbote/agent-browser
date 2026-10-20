@@ -1176,6 +1176,18 @@ fn e2e_agent_channel_a_credential_the_person_wrote_types_only_into_its_origin() 
         format!("[true,{},false,0]", credential.chars().count()),
         "{checked}"
     );
+    // The page writes it percent-encoded, as HTML character references and
+    // as both mixed: each form is the credential, so each reads the marker.
+    let (encoded, _) = channel.call(sequence(
+        &host,
+        json!([step("agent_browser_eval", json!({ "script":
+            "JSON.stringify([encodeURIComponent(pass.value), [...pass.value].map(c => '&#' + c.codePointAt(0) + ';').join(''), pass.value.replace('@', '&#x40;').replace('o', '%6F')])" }))]),
+    ));
+    assert_eq!(
+        response(&encoded, 0)["data"]["result"],
+        json!(vec!["[redacted credential]"; 3]).to_string(),
+        "{encoded}"
+    );
 
     // A page that moves focus into a frame of another origin while the
     // credential goes in stops it at that frame: the keys before went into
@@ -1234,7 +1246,7 @@ fn e2e_agent_channel_a_credential_the_person_wrote_types_only_into_its_origin() 
     );
     for reply in replies
         .iter()
-        .chain([&typed, &checked, &framed, &echoed, &status])
+        .chain([&typed, &checked, &encoded, &framed, &echoed, &status])
     {
         assert!(!reply.to_string().contains(credential), "{reply}");
     }
