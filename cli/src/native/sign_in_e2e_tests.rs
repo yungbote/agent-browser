@@ -2081,25 +2081,29 @@ async fn e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conve
 {
     const CHILD: &str = "AMBIT_VAULT_JOURNEY_SCRATCH";
     let Some(scratch) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
-        for role in ["browser_host", "code"] {
-            let scratch = tempfile::Builder::new()
-                .prefix("ab-vault-journey-")
-                .tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
-                .unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "native::sign_in_e2e_tests::e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none",
-                    "--ignored",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, scratch.path())
-                .env(crate::native::workspace_role::VARIABLE, role)
-                .status()
-                .unwrap();
-            assert!(status.success(), "the {role} journey's process failed: {status}");
-        }
+        let failed: Vec<_> = ["browser_host", "code"]
+            .into_iter()
+            .filter(|role| {
+                let scratch = tempfile::Builder::new()
+                    .prefix("ab-vault-journey-")
+                    .tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
+                    .unwrap();
+                !std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "native::sign_in_e2e_tests::e2e_a_password_chrome_saved_on_a_host_fills_on_a_fresh_host_and_a_conversation_saves_none",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, scratch.path())
+                    .env(crate::native::workspace_role::VARIABLE, role)
+                    .status()
+                    .unwrap()
+                    .success()
+            })
+            .collect();
+        assert!(failed.is_empty(), "the journeys whose process failed: {failed:?}");
         return;
     };
     let env = EnvGuard::new(&["AGENT_BROWSER_WINDOW_STREAM", "DISPLAY", "HOME", "AGENT_BROWSER_NAMESPACE"]);

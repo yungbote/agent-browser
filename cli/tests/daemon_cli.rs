@@ -582,6 +582,8 @@ fn a_hosts_running_browser_keeps_its_last_graceful_checkpoint() {
 }
 
 /// The main process of the Chrome that runs on `fixture`'s managed profile.
+/// Chrome retitles its processes, so a command line may read as one
+/// space-joined string; the fixture's paths hold no space.
 #[cfg(target_os = "linux")]
 fn chrome_of(fixture: &Fixture) -> Option<i32> {
     let profile = fixture.0.path().join("home/.agent-browser/profile-host/profile");
@@ -589,7 +591,7 @@ fn chrome_of(fixture: &Fixture) -> Option<i32> {
     fs::read_dir("/proc").unwrap().flatten().find_map(|entry| {
         let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
         let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
-        let args: Vec<_> = cmdline.split(|byte| *byte == 0).collect();
+        let args: Vec<_> = cmdline.split(|byte| matches!(byte, 0 | b' ')).collect();
         (args.contains(&flag.as_bytes()) && !args.iter().any(|arg| arg.starts_with(b"--type=")))
             .then_some(pid)
     })
