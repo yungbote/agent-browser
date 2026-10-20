@@ -2263,24 +2263,74 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path, password: &st
     }
 }
 
-// nosecret: an independently OpenSSL-encoded value absent from all launch stores.
+// nosecret: a public synthetic value absent from all launch stores.
 const LATE_VAULT_PASSWORD: &str = "nosecret-late-native-store-17";
 
-fn commit_late_vault_value(scratch: &std::path::Path, store: &std::path::Path) -> Value {
-    assert!(store.starts_with(scratch), "the fixture owns this profile");
-    let script = scratch.join("vault-late-store.py");
-    std::fs::write(&script, include_str!("test_fixtures/vault-late-store.py")).unwrap();
-    let committed = std::process::Command::new("python3")
-        .arg(script)
-        .arg(store)
-        .output()
+async fn change_owned_chromes_password(scratch: &std::path::Path) -> Value {
+    // This profile was created by vault_cli in this fixture's private HOME.
+    // The setup connection never goes through the daemon or its registry.
+    let active = std::fs::read_to_string(vault_cli_profile(scratch).join("DevToolsActivePort"))
+        .expect("the owned synthetic Chrome advertises its private automation endpoint");
+    let mut lines = active.lines();
+    let port = lines.next().unwrap().parse::<u16>().unwrap();
+    let path = lines.next().unwrap();
+    assert!(path.starts_with("/devtools/browser/"));
+    let client = super::cdp::client::CdpClient::connect(&format!("ws://127.0.0.1:{port}{path}"))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the fixture's own synthetic Chrome accepts its setup connection")
+        });
+    let target = client
+        .send_command(
+            "Target.createTarget",
+            Some(json!({"url":"chrome://password-manager/passwords"})),
+            None,
+        )
+        .await
         .unwrap();
-    let result: Value = serde_json::from_slice(&committed.stdout)
-        .unwrap_or_else(|_| json!({"errorKind":"fixture_process_no_result"}));
-    assert!(
-        committed.status.success(),
-        "synthetic runtime commit: {result}"
+    let target = target["targetId"].as_str().unwrap();
+    let attached = client
+        .send_command(
+            "Target.attachToTarget",
+            Some(json!({"targetId":target,"flatten":true})),
+            None,
+        )
+        .await
+        .unwrap();
+    let session = attached["sessionId"].as_str().unwrap();
+    let expression = format!(
+        r#"(async () => {{
+          if (document.readyState !== 'complete') await new Promise(resolve =>
+            window.addEventListener('load', resolve, {{once:true}}));
+          const api = chrome.passwordsPrivate;
+          if (!api) return {{available:false}};
+          const entries = (await api.getSavedPasswordList()).filter(entry => entry.username === 'fixture');
+          if (entries.length !== 1) return {{available:true, entries:entries.length, changed:false}};
+          const changed = await new Promise(resolve => {{
+            const finish = changed => {{ clearTimeout(deadline); api.onSavedPasswordsListChanged.removeListener(listener); resolve(changed); }};
+            const listener = () => finish(true);
+            const deadline = setTimeout(() => finish(false), 8000);
+            api.onSavedPasswordsListChanged.addListener(listener);
+            api.changeCredential({{...entries[0],password:{}}}).catch(() => finish(false));
+          }});
+          return {{available:true, entries:entries.length, changed}};
+        }})()"#,
+        serde_json::to_string(LATE_VAULT_PASSWORD).unwrap()
     );
+    let response = client
+        .send_command(
+            "Runtime.evaluate",
+            Some(json!({"expression":expression,"awaitPromise":true,"returnByValue":true})),
+            Some(session),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("Chrome's native synthetic store mutation answered"));
+    let result = response["result"]["value"].clone();
+    client
+        .send_command("Target.closeTarget", Some(json!({"targetId":target})), None)
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"available":true,"entries":1,"changed":true}));
     result
 }
 
@@ -2298,26 +2348,6 @@ fn vault_cli_profile_uses_the_native_namespace_state_root() {
         vault_cli_profile(scratch.path()),
         super::state::get_state_dir().join("profile-host/profile")
     );
-}
-
-#[test]
-fn late_vault_fixture_commits_a_value_the_native_decoder_reads() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = scratch.path().join("profile");
-    let store = profile.join("Default/Login Data");
-    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::write(
-        &store,
-        include_bytes!("test_fixtures/profile-logins.sqlite"),
-    )
-    .unwrap();
-    let committed = commit_late_vault_value(scratch.path(), &store);
-    assert_eq!(committed, json!({"committedRows":1,"walMode":true}));
-    let registry = super::site_sessions::redaction::Redaction::default();
-    super::profile_host::vault::register_profile(&profile, &registry).unwrap();
-    let mut output = json!(format!("credential={LATE_VAULT_PASSWORD};done"));
-    registry.scrub(&mut output);
-    assert_eq!(output, "credential=[redacted credential];done");
 }
 
 async fn imported_vault_output_is_redacted(
@@ -2381,12 +2411,7 @@ async fn imported_vault_output_is_redacted(
             before["result"], true,
             "Chrome autofilled before the new store commit"
         );
-        let committed = commit_late_vault_value(
-            scratch,
-            &vault_cli_profile(scratch)
-                .join(profile_name)
-                .join("Login Data"),
-        );
+        let committed = change_owned_chromes_password(scratch).await;
         println!("VAULT_RUNTIME_COMMIT {}", committed);
         vault_cli(scratch, &["open", "about:blank"]).await;
         vault_cli(scratch, &["open", &format!("{url}?runtime")]).await;
