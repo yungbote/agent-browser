@@ -417,3 +417,6 @@ fn process_runs(_: i32) -> bool {
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod vault_tests;
