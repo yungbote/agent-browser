@@ -57,7 +57,7 @@ pub(super) fn register<'a>(
     // Admission is all-or-nothing: an unsupported saved value is never skipped.
     let passwords: Vec<_> = values.into_iter().map(decode).collect::<Result<_, _>>()?;
     for password in passwords {
-        registry.register(&password);
+        registry.register_credential(&password);
     }
     Ok(())
 }

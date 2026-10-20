@@ -1,7 +1,7 @@
 //! Exact attached/captured values at the model output boundary. The registry
 //! survives detach: a value already copied by a page must remain redacted.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -11,15 +11,24 @@ use sha2::{Digest, Sha256};
 pub(crate) const MARKER: &str = "[redacted credential]";
 
 #[derive(Clone, Default)]
-pub(crate) struct Redaction(Arc<RwLock<BTreeSet<String>>>);
+pub(crate) struct Redaction(Arc<RwLock<BTreeMap<String, bool>>>);
 
 impl Redaction {
     pub(crate) fn register(&self, value: &str) {
+        self.insert(value, false);
+    }
+
+    /// The source knows this value is a credential, including a short one.
+    pub(crate) fn register_credential(&self, value: &str) {
+        self.insert(value, true);
+    }
+
+    fn insert(&self, value: &str, credential: bool) {
         if value.is_empty() {
             return;
         }
         let mut values = self.0.write().unwrap_or_else(|error| error.into_inner());
-        values.insert(value.to_owned());
+        *values.entry(value.to_owned()).or_default() |= credential;
     }
 
     /// Keys may carry stored values too. Never print an input in an error.
@@ -67,9 +76,7 @@ impl Redaction {
 
     pub(crate) fn scrub(&self, value: &mut Value) {
         let values = self.0.read().unwrap_or_else(|error| error.into_inner());
-        for form in &forms_for_output(&values, longest_value(value)) {
-            scrub(value, form);
-        }
+        scrub(value, &forms_for_output(&values, longest_value(value)));
     }
 
     /// A native response's envelope is protocol: its id, its outcome and its
@@ -210,12 +217,12 @@ impl Redaction {
 }
 
 /// Matching forms are transient work bounded by the output being scrubbed.
-fn forms_for_output(values: &BTreeSet<String>, longest: usize) -> Vec<Form<'_>> {
-    let mut unique = BTreeSet::new();
-    let mut forms = Vec::new();
+fn forms_for_output(values: &BTreeMap<String, bool>, longest: usize) -> Vec<(Form<'_>, bool)> {
+    let mut unique: BTreeMap<_, usize> = BTreeMap::new();
+    let mut forms: Vec<(Form<'_>, bool)> = Vec::new();
     // A value's shortest form is its own text: a value longer than every
     // output leaf cannot occur in that output in any form.
-    for raw in values.iter().filter(|raw| raw.len() <= longest) {
+    for (raw, credential) in values.iter().filter(|(raw, _)| raw.len() <= longest) {
         let encoded = Encoding::ALL
             .into_iter()
             .flat_map(|encoding| {
@@ -229,18 +236,24 @@ fn forms_for_output(values: &BTreeSet<String>, longest: usize) -> Vec<Form<'_>> 
                     (next != *previous && next.len() <= longest).then_some(next)
                 })
             })
-            .filter(|encoded| encoded.len() <= longest)
+            .filter(|encoded| encoded.len() <= longest && encoded != raw)
             .map(Form::Encoded);
         for form in std::iter::once(Form::Text(raw)).chain(encoded) {
             let digest: [u8; 32] = Sha256::digest(form.shortest().as_bytes()).into();
-            if unique.insert((form.shortest().len(), digest)) {
-                forms.push(form);
+            // Text also matches percent/form/HTML spellings. A narrower
+            // encoded form cannot replace it merely by sharing literal bytes.
+            let key = (matches!(form, Form::Text(_)), form.shortest().len(), digest);
+            if let Some(&index) = unique.get(&key) {
+                forms[index].1 |= *credential;
+            } else {
+                unique.insert(key, forms.len());
+                forms.push((form, *credential));
             }
         }
     }
     // Keep the existing longest-first rule without retaining every expanded
     // encoding beside the full browser state.
-    forms.sort_unstable_by_key(|form| std::cmp::Reverse(form.shortest().len()));
+    forms.sort_unstable_by_key(|(form, _)| std::cmp::Reverse(form.shortest().len()));
     forms
 }
 
@@ -419,32 +432,56 @@ fn longest_value(value: &Value) -> usize {
 }
 
 /// `value` with each occurrence of `form` replaced by the marker: the whole
-/// value as soon as it is the form; within longer text only an occurrence of
-/// eight bytes or more. Small settings such as `1`, `a` or `true` are
-/// protected as whole scalar values; substring replacement would erase
-/// ordinary prose.
-fn text(value: &str, form: &Form<'_>) -> String {
-    if form.is_whole(value) {
+/// value as soon as it is the form; within longer text any known credential
+/// or an occurrence of eight bytes or more. Small generic storage settings
+/// retain whole-value matching so they do not erase ordinary prose.
+fn text(value: &str, forms: &[(Form<'_>, bool)]) -> String {
+    if forms.iter().any(|(form, _)| form.is_whole(value)) {
         return MARKER.into();
     }
-    let shortest = form.shortest();
-    // Without an escape in it, text holds a form only as its plain text.
-    if matches!(form, Form::Encoded(_)) || !value.contains(ESCAPES) {
-        return if shortest.len() >= 8 && value.contains(shortest) {
-            value.replace(shortest, MARKER)
-        } else {
-            value.to_owned()
-        };
+    if forms.is_empty() {
+        return value.to_owned();
     }
-    let first = shortest.chars().next();
+    // Public marker spans are already concealed. A larger original
+    // credential crossing a marker still matches before this exemption.
+    let mut markers: Vec<std::ops::Range<usize>> = Vec::new();
+    for (start, _) in value.match_indices(MARKER) {
+        if let Some(span) = markers.last_mut().filter(|span| span.end == start) {
+            span.end += MARKER.len();
+        } else {
+            markers.push(start..start + MARKER.len());
+        }
+    }
+    let mut marker_at = 0;
+    let first: BTreeSet<_> = forms
+        .iter()
+        .filter_map(|(form, _)| form.shortest().chars().next())
+        .collect();
     let mut result = String::with_capacity(value.len());
     let (mut copied, mut at) = (0, 0);
     while let Some((offset, character)) = value[at..]
         .char_indices()
-        .find(|(_, character)| Some(*character) == first || ESCAPES.contains(character))
+        .find(|(_, character)| first.contains(character) || ESCAPES.contains(character))
     {
         let start = at + offset;
-        match form.ends_at(value, start).filter(|end| end - start >= 8) {
+        while markers.get(marker_at).is_some_and(|span| span.end <= start) {
+            marker_at += 1;
+        }
+        // Match the original bytes once. A shorter literal encoding must
+        // not rewrite the inside of a longer percent or HTML spelling first.
+        let end = forms
+            .iter()
+            .filter_map(|(form, credential)| {
+                form.ends_at(value, start)
+                    .filter(|end| *credential || end - start >= 8)
+            })
+            .filter(|end| {
+                !markers
+                    .get(marker_at)
+                    .is_some_and(|span| span.start <= start && *end <= span.end)
+            })
+            .max();
+        match end {
             Some(end) => {
                 result.push_str(&value[copied..start]);
                 result.push_str(MARKER);
@@ -457,20 +494,21 @@ fn text(value: &str, form: &Form<'_>) -> String {
     result
 }
 
-fn scrub(value: &mut Value, form: &Form<'_>) {
+fn scrub(value: &mut Value, forms: &[(Form<'_>, bool)]) {
     match value {
-        Value::String(text_value) => *text_value = text(text_value, form),
+        Value::String(text_value) => *text_value = text(text_value, forms),
         Value::Number(_) | Value::Bool(_) => {
-            if form.is_whole(&value.to_string()) {
+            let scalar = value.to_string();
+            if forms.iter().any(|(form, _)| form.is_whole(&scalar)) {
                 *value = Value::String(MARKER.into());
             }
         }
-        Value::Array(values) => values.iter_mut().for_each(|value| scrub(value, form)),
+        Value::Array(values) => values.iter_mut().for_each(|value| scrub(value, forms)),
         Value::Object(values) => {
             let original = std::mem::take(values);
             for (key, mut value) in original {
-                scrub(&mut value, form);
-                values.insert(text(&key, form), value);
+                scrub(&mut value, forms);
+                values.insert(text(&key, forms), value);
             }
         }
         Value::Null => {}
@@ -695,7 +733,7 @@ mod tests {
             .0
             .read()
             .unwrap()
-            .iter()
+            .keys()
             .map(String::len)
             .sum::<usize>();
         assert_eq!(
@@ -788,15 +826,20 @@ mod tests {
     #[test]
     fn json_form_generation_stops_at_the_output_bound_and_fixed_point_without_duplicates() {
         for password in ["nosecret ordinary", "\"\\\n\0café"] {
-            let values = BTreeSet::from([password.to_owned()]);
+            let values = BTreeMap::from([(password.to_owned(), false)]);
             for longest in 0..256 {
                 let forms = forms_for_output(&values, longest);
-                assert!(forms.iter().all(|form| form.shortest().len() <= longest));
-                let unique: BTreeSet<_> = forms.iter().map(Form::shortest).collect();
+                assert!(forms
+                    .iter()
+                    .all(|(form, _)| form.shortest().len() <= longest));
+                let unique: BTreeSet<_> = forms
+                    .iter()
+                    .map(|(form, _)| (matches!(form, Form::Text(_)), form.shortest()))
+                    .collect();
                 assert_eq!(unique.len(), forms.len());
             }
         }
-        let values = BTreeSet::from(["nosecret".to_owned()]);
+        let values = BTreeMap::from([("nosecret".to_owned(), false)]);
         let forms = forms_for_output(&values, 1024);
         assert_eq!(forms.len(), 4, "stable JSON spelling adds no repeated form");
     }
@@ -831,5 +874,109 @@ mod tests {
         assert_eq!(protocol["success"], true);
         assert_eq!(protocol["result"]["value"], MARKER);
         assert_eq!(protocol["title"], "a useful answer");
+    }
+
+    #[test]
+    fn credential_knowledge_upgrades_monotonically_without_another_value_copy() {
+        for credential_first in [false, true] {
+            let registry = Redaction::default();
+            if credential_first {
+                registry.register_credential("q");
+            }
+            registry.register("q");
+            registry.register_credential("q");
+            registry.register("q");
+            registry.register_credential("");
+            assert_eq!(
+                *registry.0.read().unwrap(),
+                BTreeMap::from([("q".to_owned(), true)])
+            );
+            let mut output =
+                json!(["XqY", "X%71Y", "X&#113;Y", "X&#x71;Y", "XcQ==Y", "X71Y", "XYZ"]);
+            registry.scrub(&mut output);
+            assert_eq!(
+                output,
+                json!([
+                    format!("X{MARKER}Y"),
+                    format!("X{MARKER}Y"),
+                    format!("X{MARKER}Y"),
+                    format!("X{MARKER}Y"),
+                    format!("X{MARKER}Y"),
+                    format!("X{MARKER}Y"),
+                    "XYZ"
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_encoded_forms_retain_credential_knowledge() {
+        let values = BTreeMap::from([("aa".to_owned(), true), ("AA".to_owned(), false)]);
+        let forms = forms_for_output(&values, 64);
+        let matching: Vec<_> = forms
+            .iter()
+            .filter(|(form, _)| matches!(form, Form::Encoded(_)) && form.shortest() == "4141")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert!(!matching[0].1);
+        let matching: Vec<_> = forms
+            .iter()
+            .filter(|(form, _)| matches!(form, Form::Encoded(_)) && form.shortest() == "6161")
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert!(matching[0].1);
+    }
+
+    #[test]
+    fn short_credentials_mask_literal_prose_and_preserve_public_markers() {
+        let registry = Redaction::default();
+        registry.register_credential("a");
+        let mut output = json!([
+            "a useful answer",
+            "XYZ 123",
+            format!("XYZ{MARKER}XYZ"),
+            format!("a{MARKER}a")
+        ]);
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!([
+                format!("{MARKER} useful {MARKER}nswer"),
+                "XYZ 123",
+                format!("XYZ{MARKER}XYZ"),
+                MARKER.repeat(3)
+            ])
+        );
+        let once = output.clone();
+        registry.scrub(&mut output);
+        assert_eq!(output, once);
+    }
+
+    #[test]
+    fn adjacent_public_markers_do_not_expose_their_boundary_as_original_text() {
+        let registry = Redaction::default();
+        registry.register_credential("][");
+        let mut output = json!([MARKER.repeat(3), "X][Y"]);
+        registry.scrub(&mut output);
+        assert_eq!(output, json!([MARKER.repeat(3), format!("X{MARKER}Y")]));
+        let once = output.clone();
+        registry.scrub(&mut output);
+        assert_eq!(output, once);
+    }
+
+    #[test]
+    fn an_original_credential_containing_the_public_marker_is_still_matched() {
+        let registry = Redaction::default();
+        let password = format!("nosecret-before{MARKER}nosecret-after");
+        registry.register_credential(&password);
+        let mut output = json!([password, format!("X{password}Y"), format!("X{MARKER}Y")]);
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!([MARKER, format!("X{MARKER}Y"), format!("X{MARKER}Y")])
+        );
+        let once = output.clone();
+        registry.scrub(&mut output);
+        assert_eq!(output, once);
     }
 }
