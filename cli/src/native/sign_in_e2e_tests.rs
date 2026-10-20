@@ -2326,9 +2326,16 @@ async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: 
           }});
           const started = performance.now();
           const details = await api.requestCredentialsDetails([entries[0].id]);
+          const firstReadMillis = performance.now() - started;
+          const current = (await api.getSavedPasswordList()).filter(entry => entry.username === 'fixture');
+          const currentDetails = current.length === 1 ? await api.requestCredentialsDetails([current[0].id]) : [];
           return {{available:true, entries:entries.length, changed,
             nativeReadMatches:details.length === 1 && details[0].password === expected,
-            nativeReadMillis:performance.now() - started}};
+            nativeReadMillis:firstReadMillis,
+            currentEntries:current.length, currentDetails:currentDetails.length,
+            oldIdStillCurrent:current.length === 1 && current[0].id === entries[0].id,
+            nativeFreshReadMatches:currentDetails.length === 1 && currentDetails[0].password === expected,
+            nativeBothReadsMillis:performance.now() - started}};
         }})()"#,
         serde_json::to_string(LATE_VAULT_PASSWORD).unwrap()
     );
@@ -2346,12 +2353,10 @@ async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: 
         .await
         .unwrap();
     let started = Instant::now();
-    let rows = super::profile_host::sqlite::rows(
-        &vault_cli_profile(scratch)
-            .join(profile_name)
-            .join("Login Data"),
-        "SELECT password_value FROM logins",
-    );
+    let store = vault_cli_profile(scratch)
+        .join(profile_name)
+        .join("Login Data");
+    let rows = super::profile_host::sqlite::rows(&store, "SELECT password_value FROM logins");
     // nosecret: independently encoded basic-store ciphertext for the fixture.
     let expected = b"v10\x84\xec\xcf\x4f\x08\x80\x5d\xeb\x91\xdf\xf1\xb6\xd7\xff\x15\x89\xa0\xc3\xc2\x34\x9b\x1f\xe4\x8c\x6d\x53\x6f\xd1\x26\x70\x88\xe2";
     let has_expected = rows.as_ref().is_ok_and(|rows| {
@@ -2362,6 +2367,7 @@ async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: 
     println!(
         "VAULT_RUNTIME_FILE_READ {}",
         json!({"readable":rows.is_ok(),"newValuePresent":has_expected,
+            "filePresent":store.is_file(),"queryFailed":matches!(rows,Err("the profile's database could not be read")),
             "rows":rows.as_ref().ok().map(Vec::len),"readMicros":started.elapsed().as_micros()})
     );
     println!("VAULT_RUNTIME_NATIVE_READ {}", result);
