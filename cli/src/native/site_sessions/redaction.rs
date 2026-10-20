@@ -734,6 +734,33 @@ mod tests {
         );
     }
 
+    /// A spelling may escape a value's first character too: percent-encoded,
+    /// as an HTML character reference, or a leading space as `+`, inside
+    /// longer text as well as whole.
+    #[test]
+    fn a_spelling_that_escapes_the_first_character_is_the_value() {
+        let registry = Redaction::default();
+        // Deliberate nosecret fixtures.
+        registry.register("hunter#2");
+        registry.register(" leading space value");
+        let mut output = json!([
+            "x &#x68;unter#2 y",
+            "q=%68unter%232&n=1",
+            "a+leading+space+value",
+            "x hunter#2 y",
+        ]);
+        registry.scrub(&mut output);
+        assert_eq!(
+            output,
+            json!([
+                format!("x {MARKER} y"),
+                format!("q={MARKER}&n=1"),
+                format!("a{MARKER}"),
+                format!("x {MARKER} y"),
+            ])
+        );
+    }
+
     /// A form submission writes each space as `+`
     /// (`application/x-www-form-urlencoded`), as Chrome does for a GET form
     /// and `URLSearchParams`: a value with spaces read back that way is the
