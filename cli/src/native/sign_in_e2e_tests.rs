@@ -2176,6 +2176,41 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path) -> bool {
         let values = result
             .and_then(Value::as_str)
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let forms = values.as_ref().and_then(Value::as_array);
+        let originals: Vec<String> = [VAULT_PASSWORD, "nosecret-acc", "nosecret-prof"]
+            .into_iter()
+            .flat_map(|password| {
+                let form = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("p", password)
+                    .finish();
+                let form = form[2..].to_owned();
+                [
+                    password.to_owned(),
+                    form.replace('+', "%20"),
+                    form,
+                    password
+                        .chars()
+                        .map(|c| format!("&#{};", u32::from(c)))
+                        .collect(),
+                    serde_json::to_string(password).unwrap(),
+                ]
+            })
+            .collect();
+        let native = response.pointer("/steps/0/result/structuredContent/response");
+        println!(
+            "VAULT_AGENT {}",
+            json!({
+            "stepIsError":response["steps"][0]["result"]["isError"],
+            "stepHasInlineResult":native.is_some(),
+                "nativeSuccess":native.map(|native|native["success"].clone()),
+                "nativeCode":native.map(|native|native["code"].clone()),
+                "resultKind":result.map(|value|match value {Value::Null=>"null",Value::Bool(_)=>"boolean",Value::Number(_)=>"number",Value::String(_)=>"string",Value::Array(_)=>"array",Value::Object(_)=>"object"}),
+                "forms":forms.map(Vec::len),
+                "originalsPresent":forms.map(|forms|forms.iter().zip(&originals).map(|(value,original)|value.as_str().is_some_and(|value|value.contains(original))).collect::<Vec<_>>()),
+                "markersPresent":forms.map(|forms|forms.iter().map(|value|value.as_str().is_some_and(|value|value.contains("[redacted credential]"))).collect::<Vec<_>>()),
+                "anyCanaryText":response.to_string().contains("nosecret")
+            })
+        );
         values
             .as_ref()
             .and_then(Value::as_array)
@@ -2333,7 +2368,7 @@ async fn imported_vault_output_is_redacted(
     );
     assert!(
         agent_redacted,
-        "the saved vault password escaped agent output after handoff"
+        "the agent did not confirm masked saved-vault output after handoff"
     );
     assert!(
         network_redacted,

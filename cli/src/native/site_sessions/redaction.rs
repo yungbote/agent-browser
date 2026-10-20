@@ -728,6 +728,22 @@ mod tests {
     }
 
     #[test]
+    fn a_json_encoded_secret_inside_a_serialized_agent_array_stays_redacted() {
+        let registry = Redaction::default();
+        let password = "nosecret café <&\" + \u{1f680}";
+        registry.register(password);
+        let forms = json!([password, serde_json::to_string(password).unwrap()]);
+        let mut output = json!({"success":true,"data":{"result":forms.to_string()}});
+        registry.scrub_response("agent_browser_eval", &mut output);
+        let decoded: Value =
+            serde_json::from_str(output["data"]["result"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            json!([MARKER, serde_json::to_string(MARKER).unwrap()])
+        );
+    }
+
+    #[test]
     fn captured_scalars_are_redacted_and_empty_values_do_not_erase_everything() {
         let registry = Redaction::default();
         registry.register("");
