@@ -3,7 +3,9 @@
 //! newline included, because the toolbox relays each line as one frame and
 //! refuses a longer one. Nothing is truncated to fit: the largest step
 //! results go to the Action's directory, and a retained-result reference the
-//! host reads with `workspace_file` stands in their place.
+//! host reads with `workspace_file` stands in their place. What redaction
+//! may rewrite in a line is everything but the protocol's own vocabulary
+//! (`redact`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::frame::{ChannelId, FrameId};
+use super::Browser;
 
 /// The longest reply line, its newline included.
 pub(crate) const MAX_REPLY_BYTES: usize = 4 << 20;
@@ -57,6 +60,86 @@ impl Retained {
             reference["path"] = json!(path);
         }
         reference
+    }
+}
+
+/// What a reply's `data` holds, by the frame it answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Data {
+    /// An `op_status`'s: the ledger's statuses of frames, whose results
+    /// carry what pages and frames supplied.
+    Statuses,
+    /// Any other frame's: the daemon's own (a hello's description) or the
+    /// host's (site custody's state, a program's or the files' receipts).
+    Owned,
+}
+
+/// Redacts a reply as a native response is redacted (`scrub_response`):
+/// what a host reads it by is the protocol's own vocabulary, which no
+/// registered value rewrites, however short or equal: its id, outcome and
+/// code; each step's op and timing, and its result by that tool's rule,
+/// which keeps the result's own envelope; each status's state and the
+/// channel and id it is listed under; and `data` other than statuses.
+/// Everything else may carry what a frame, a page or a program supplied, a
+/// result the ledger kept before a value was registered among them, and is
+/// redacted with every value registered so far.
+pub(crate) fn redact<B: Browser>(browser: &B, reply: &mut Value, data: Data) {
+    let Some(members) = reply.as_object_mut() else {
+        return browser.redact(reply);
+    };
+    for (key, value) in members.iter_mut() {
+        match key.as_str() {
+            "id" | "success" | "code" => {}
+            "steps" => match value.as_array_mut() {
+                Some(steps) => steps.iter_mut().for_each(|step| redact_step(browser, step)),
+                None => browser.redact(value),
+            },
+            "data" if data == Data::Owned => {}
+            "data" => redact_statuses(browser, value),
+            _ => browser.redact(value),
+        }
+    }
+}
+
+fn redact_step<B: Browser>(browser: &B, step: &mut Value) {
+    let op = step["op"].as_str().unwrap_or_default().to_owned();
+    let Some(members) = step.as_object_mut() else {
+        return browser.redact(step);
+    };
+    for (key, value) in members.iter_mut() {
+        match key.as_str() {
+            "op" | "timing" => {}
+            "result" => browser.redact_step(&op, value),
+            _ => browser.redact(value),
+        }
+    }
+}
+
+/// An `op_status`'s data: one frame's status, or the Action's `entries`,
+/// each a status under its channel and id. A settled status's result is
+/// that frame's reply as the ledger kept it.
+fn redact_statuses<B: Browser>(browser: &B, data: &mut Value) {
+    let statuses: Vec<&mut Value> = if data["entries"].is_array() {
+        data["entries"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        vec![data]
+    };
+    for status in statuses {
+        let Some(members) = status.as_object_mut() else {
+            browser.redact(status);
+            continue;
+        };
+        for (key, value) in members.iter_mut() {
+            match key.as_str() {
+                "state" | "channel" | "id" => {}
+                "result" => redact(browser, value, Data::Owned),
+                _ => browser.redact(value),
+            }
+        }
     }
 }
 

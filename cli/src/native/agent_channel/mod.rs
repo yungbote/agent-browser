@@ -464,6 +464,10 @@ impl Endpoint {
             };
             idle.mark();
             let sequence = received.sequence;
+            let data = match &received.frame {
+                Ok((_, Frame::OpStatus(_))) => reply::Data::Statuses,
+                _ => reply::Data::Owned,
+            };
             let outcome = {
                 let work = self.process(browser, session.as_ref(), received);
                 tokio::pin!(work);
@@ -519,7 +523,7 @@ impl Endpoint {
                 inbox.channel = Some(established.channel);
                 session = Some(established);
             }
-            browser.redact(&mut reply);
+            reply::redact(browser, &mut reply, data);
             let mut line = reply.to_string();
             line.push('\n');
             if writer.write_all(line.as_bytes()).await.is_err() || writer.flush().await.is_err() {
