@@ -16,6 +16,11 @@ use super::actions::CommandError;
 
 /// The code of agent input refused while an error page shows.
 pub(crate) const ERROR_PAGE: &str = "browser_error_page";
+/// The narrower code when the error page is Chrome's security warning: the
+/// navigation failed for a certificate or TLS error (contract
+/// `browser-agent-input.md` section 3). Only a person decides past it, and
+/// in the product nobody does.
+pub(crate) const SECURITY_WARNING: &str = "browser_security_warning";
 
 /// The error page a page's main frame shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,11 +48,33 @@ impl ErrorPage {
         text
     }
 
-    /// Agent input refused while this page shows: nothing of it was sent.
+    /// Whether this page is Chrome's security warning: its navigation failed
+    /// for a certificate or TLS error. Decided by the net error alone; a page
+    /// whose failure was not seen is a plain error page.
+    pub(crate) fn security_warning(&self) -> bool {
+        self.error.as_deref().is_some_and(|error| {
+            error.starts_with("net::ERR_CERT_")
+                || error.starts_with("net::ERR_SSL_")
+                || error == "net::ERR_BAD_SSL_CLIENT_AUTH_CERT"
+        })
+    }
+
+    /// The code agent input and script are refused with on this page.
+    pub(crate) fn code(&self) -> &'static str {
+        if self.security_warning() {
+            SECURITY_WARNING
+        } else {
+            ERROR_PAGE
+        }
+    }
+
+    /// Agent input or script refused while this page shows: nothing of it
+    /// was sent.
     pub(crate) fn refused(&self) -> CommandError {
+        let code = self.code();
         CommandError::with_data(
             format!(
-                "{ERROR_PAGE}: {} is showing, and agent input is refused on it. Open another address, reload, or ask the person to decide.",
+                "{code}: {} is showing, and agent input and page script are refused on it. Open another address, reload, or ask the person to decide.",
                 self.describe()
             ),
             json!({ "failedUrl": self.url, "netError": self.error }),
@@ -239,12 +266,42 @@ mod tests {
         assert_eq!(pages.showing("page"), None);
     }
 
+    /// A certificate or TLS failure is a security warning; every other
+    /// error page, and one whose failure was not seen, is a plain one.
+    #[test]
+    fn a_certificate_or_tls_failure_is_a_security_warning() {
+        for (error, warning) in [
+            ("net::ERR_CERT_AUTHORITY_INVALID", true),
+            ("net::ERR_CERT_DATE_INVALID", true),
+            ("net::ERR_CERT_COMMON_NAME_INVALID", true),
+            ("net::ERR_SSL_PROTOCOL_ERROR", true),
+            ("net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH", true),
+            ("net::ERR_BAD_SSL_CLIENT_AUTH_CERT", true),
+            ("net::ERR_CONNECTION_REFUSED", false),
+            ("net::ERR_NAME_NOT_RESOLVED", false),
+            ("net::ERR_CERTAINLY_NOT", false),
+        ] {
+            let page = shown(Some(error)).unwrap();
+            assert_eq!(page.security_warning(), warning, "{error}");
+            let code = if warning {
+                SECURITY_WARNING
+            } else {
+                ERROR_PAGE
+            };
+            assert!(
+                page.refused().error.starts_with(&format!("{code}: ")),
+                "{error}"
+            );
+        }
+        assert!(!shown(None).unwrap().security_warning());
+    }
+
     #[test]
     fn the_refusal_names_what_failed_and_what_the_agent_can_do() {
         let refusal = shown(Some(ERROR)).unwrap().refused();
         assert_eq!(
             refusal.error,
-            format!("browser_error_page: Chrome's error page for {FAILED} ({ERROR}) is showing, and agent input is refused on it. Open another address, reload, or ask the person to decide.")
+            format!("browser_security_warning: Chrome's error page for {FAILED} ({ERROR}) is showing, and agent input and page script are refused on it. Open another address, reload, or ask the person to decide.")
         );
         assert_eq!(
             refusal.data,
@@ -257,7 +314,7 @@ mod tests {
         }
         .refused();
         assert!(unknown.error.starts_with(
-            "browser_error_page: Chrome's error page is showing, and agent input is refused on it."
+            "browser_error_page: Chrome's error page is showing, and agent input and page script are refused on it."
         ));
         assert_eq!(
             unknown.data,

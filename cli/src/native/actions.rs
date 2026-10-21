@@ -413,6 +413,14 @@ fn validate_local_launch_options(
     external_launch: bool,
 ) -> Result<(), String> {
     super::cdp::chrome::validate_sandbox_options(options, engine, external_launch)?;
+    // An Ambit workspace's browser never proceeds past a certificate warning
+    // (contract `browser-agent-input.md` section 3), so it never ignores one.
+    if options.ignore_https_errors
+        && super::workspace_role::current()
+            .is_ok_and(|role| role != super::workspace_role::WorkspaceRole::Standalone)
+    {
+        return Err("browser_operation_rejected: This browser never proceeds past a certificate warning, so --ignore-https-errors is not available here.".to_string());
+    }
     if options.ca_cert.is_none() {
         return Ok(());
     }
@@ -714,6 +722,9 @@ pub struct DaemonState {
     /// custody only. It is never accepted from a model command or serialized.
     pub(crate) native_action_owner:
         Arc<std::sync::Mutex<Option<super::agent_channel::frame::Owner>>>,
+    /// Set by a completed `close`, which ends this daemon on whichever
+    /// connection carried it, once its answer is written.
+    pub(crate) ending: DaemonEnd,
     /// Exact startup configuration; never serialized in the command protocol.
     launch_configuration: Option<Arc<Value>>,
     /// Same-daemon ownership only. Chrome is dropped before these private
@@ -923,6 +934,7 @@ impl DaemonState {
             browser_control: Arc::new(tokio::sync::Mutex::new(browser_control)),
             playwright_operations,
             native_action_owner: Arc::default(),
+            ending: DaemonEnd::default(),
             launch_configuration: None,
             retained_profile: None,
             effective_ca_cert: None,
@@ -1338,6 +1350,12 @@ impl DaemonState {
     /// Records how one of the view's browsers stopped. A forced stop may have
     /// lost what that browser wrote just before, such as a person's sign-in:
     /// the session log keeps it whatever the debug setting.
+    /// The error page the active page shows, if any (`error_pages`).
+    pub(crate) fn active_error_page(&self) -> Option<super::error_pages::ErrorPage> {
+        let browser = self.browser.as_ref()?;
+        browser.client.error_page(browser.active_session_id().ok()?)
+    }
+
     /// A graceful stop packs the managed profile on a browser host, before
     /// any relaunch (`profile_commands::after_graceful_stop`).
     pub(crate) async fn stopped(&self, stop: Stop) {
@@ -2627,6 +2645,23 @@ async fn close_active_provider_session(state: &mut DaemonState) {
     state.active_provider_connection = false;
 }
 
+/// The end of a daemon: a completed `close` requests it, and the connection
+/// that carried the close (a command socket or the agent channel) ends the
+/// daemon once its answer is written. So a closed browser's session and view
+/// never come back under the same daemon; the next launch starts a new one.
+#[derive(Clone, Default)]
+pub(crate) struct DaemonEnd(Arc<std::sync::atomic::AtomicBool>);
+
+impl DaemonEnd {
+    pub(crate) fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Closes the view's browser, whichever is running (automation or sign-in),
 /// tells every viewer why (`reason`) and answers how it stopped (none when
 /// no browser ran). A browser that closed without being asked to keeps its
@@ -3107,7 +3142,14 @@ fn dispatch_command<'a>(
         "inspect" => Box::pin(async move { handle_inspect(state).await }),
         "title" => Box::pin(async move { handle_title(state).await }),
         "content" => Box::pin(async move { handle_content(state).await }),
-        "evaluate" => Box::pin(async move { handle_evaluate(cmd, state).await }),
+        "evaluate" => Box::pin(async move {
+            // Chrome's own page decides what proceeds past it: no agent
+            // script runs there (`error_pages`).
+            match state.active_error_page() {
+                Some(page) => stating(Err(page.refused()), failure_data),
+                None => handle_evaluate(cmd, state).await,
+            }
+        }),
         "run_playwright" => {
             Box::pin(async move { stating(super::playwright::run(cmd, state).await, failure_data) })
         }
@@ -6314,6 +6356,7 @@ async fn handle_evaluate(cmd: &Value, state: &DaemonState) -> Result<Value, Stri
 async fn handle_close(state: &mut DaemonState) -> Result<Value, String> {
     let save_result = auto_save_restore_state(state).await;
     close_all_browser_backends(state).await;
+    state.ending.request();
 
     // Stop background Fetch handler
     if let Some(task) = state.fetch_handler_task.take() {

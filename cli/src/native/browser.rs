@@ -219,6 +219,7 @@ pub(crate) fn error_code(error: &str) -> Option<&str> {
             | "browser_observation_stale"
             | TAB_CLOSE_HELD
             | super::error_pages::ERROR_PAGE
+            | super::error_pages::SECURITY_WARNING
     ) || code.starts_with("webmcp_")
         || code.starts_with("browser_operation_")
         || code.starts_with("profile_");

@@ -226,14 +226,15 @@ async fn run_socket_server(
             stream_server,
             idle_activity.clone(),
         )));
-    let (playwright_operations, browser_control) = {
+    let (playwright_operations, browser_control, ending) = {
         let state = state.lock().await;
         (
             state.playwright_operations.clone(),
             state.browser_control.clone(),
+            state.ending.clone(),
         )
     };
-    let agents = AgentChannels::new(session, state.clone());
+    let agents = AgentChannels::new(session, state.clone(), ending);
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -489,6 +490,9 @@ async fn handle_connection<S>(
                             &mut partial,
                         )
                         .await;
+                    if agents.ending() {
+                        end_daemon(stream_file_cleanup.as_deref(), &close_notify).await;
+                    }
                     return;
                 }
 
@@ -553,15 +557,8 @@ async fn handle_connection<S>(
                     break;
                 }
 
-                if close_completed_response(&action, &response) {
-                    if let Some(ref path) = stream_file_cleanup {
-                        let _ = fs::remove_file(path);
-                    }
-                    // Signal the daemon loop to exit gracefully instead of
-                    // calling process::exit(), which skips destructors and
-                    // can leave Chrome processes orphaned (issue #1113).
-                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    close_notify.notify_one();
+                if agents.ending() {
+                    end_daemon(stream_file_cleanup.as_deref(), &close_notify).await;
                     return;
                 }
             }
@@ -664,33 +661,16 @@ async fn command_state<'a>(
     }
 }
 
-fn close_completed_response(action: &str, response: &Value) -> bool {
-    if !matches!(
-        action,
-        "close" | "confirm" | INTERNAL_DAEMON_SHUTDOWN_ACTION
-    ) {
-        return false;
+/// Ends the daemon after a completed `close`, once the connection that carried
+/// it wrote its answer: the loop exits gracefully instead of calling
+/// process::exit(), which skips destructors and can leave Chrome processes
+/// orphaned (issue #1113).
+async fn end_daemon(stream_file: Option<&std::path::Path>, close_notify: &Notify) {
+    if let Some(path) = stream_file {
+        let _ = fs::remove_file(path);
     }
-
-    fn data_closed(data: &Value) -> bool {
-        data.get("closed").and_then(|v| v.as_bool()) == Some(true)
-    }
-
-    if response.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        return false;
-    }
-
-    let Some(data) = response.get("data") else {
-        return false;
-    };
-    if data_closed(data) {
-        return true;
-    }
-
-    data.get("result").is_some_and(|result| {
-        result.get("success").and_then(|v| v.as_bool()) == Some(true)
-            && result.get("data").is_some_and(data_closed)
-    })
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    close_notify.notify_one();
 }
 
 /// Register Unix handlers before publishing a listener, then keep the same
@@ -901,7 +881,7 @@ mod tests {
             None,
             Arc::new(Notify::new()),
             operations,
-            AgentChannels::new("default", state.clone()),
+            AgentChannels::new("default", state.clone(), held.ending.clone()),
         ));
         client
             .write_all(
@@ -929,7 +909,9 @@ mod tests {
     ) {
         let (mut client, server) = tokio::io::duplex(64 << 10);
         let activity = Arc::new(IdleActivity::new());
-        let agents = AgentChannels::new("default", state.clone());
+        // Callers may hold command custody here: this request's own end is
+        // never asked of these helpers.
+        let agents = AgentChannels::new("default", state.clone(), Default::default());
         let task = tokio::spawn(handle_connection(
             server,
             state,
@@ -1486,44 +1468,83 @@ mod tests {
         assert_eq!(get_port_for_session(""), 49152);
     }
 
-    #[test]
-    fn test_close_completed_response_requires_actual_close_result() {
-        let confirmation_response = serde_json::json!({
-            "success": true,
-            "data": {
-                "confirmation_required": true,
-                "confirmation_id": "close-1",
-                "action": "close"
-            }
-        });
-
-        assert!(!close_completed_response("close", &confirmation_response));
+    /// The socket path: once a completed close's answer is written, the
+    /// daemon's loop is told to end.
+    #[tokio::test]
+    async fn a_socket_close_answers_then_ends_the_daemon() {
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+        let (operations, control, ending) = {
+            let held = state.lock().await;
+            (
+                held.playwright_operations.clone(),
+                held.browser_control.clone(),
+                held.ending.clone(),
+            )
+        };
+        let close_notify = Arc::new(Notify::new());
+        let (mut client, server) = tokio::io::duplex(64 << 10);
+        let task = tokio::spawn(handle_connection(
+            server,
+            state.clone(),
+            control,
+            Arc::new(IdleActivity::new()),
+            None,
+            close_notify.clone(),
+            operations,
+            AgentChannels::new("default", state.clone(), ending),
+        ));
+        let ended = close_notify.notified();
+        client
+            .write_all(b"{\"id\":\"1\",\"action\":\"close\"}\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut answer)
+            .await
+            .unwrap();
+        assert!(answer.contains("\"closed\":true"), "{answer}");
+        tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the daemon is told to end");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
-    #[test]
-    fn test_close_completed_response_accepts_direct_and_confirmed_close() {
-        let direct = serde_json::json!({
-            "success": true,
-            "data": { "closed": true }
+    /// A close ends the daemon only once it completed, whichever command
+    /// carried it: a close awaiting confirmation does not, its confirmation
+    /// does, and so does a direct one.
+    #[tokio::test]
+    async fn only_a_completed_close_requests_the_daemons_end() {
+        let mut state = DaemonState::new();
+        state.confirm_actions = Some(crate::native::policy::ConfirmActions {
+            categories: ["close".to_string()].into(),
         });
-        let confirmed = serde_json::json!({
-            "success": true,
-            "data": {
-                "confirmed": true,
-                "action": "close",
-                "result": {
-                    "success": true,
-                    "data": { "closed": true }
-                }
-            }
-        });
+        let asked = Box::pin(crate::native::actions::execute_command(
+            &serde_json::json!({"id":"1","action":"close"}),
+            &mut state,
+        ))
+        .await;
+        assert_eq!(asked["data"]["confirmation_required"], true, "{asked}");
+        assert!(!state.ending.requested());
+        let id = asked["data"]["confirmation_id"].clone();
+        let confirmed = Box::pin(crate::native::actions::execute_command(
+            &serde_json::json!({"id":"2","action":"confirm","confirmationId":id}),
+            &mut state,
+        ))
+        .await;
+        assert_eq!(confirmed["success"], true, "{confirmed}");
+        assert!(state.ending.requested());
 
-        assert!(close_completed_response("close", &direct));
-        assert!(close_completed_response(
-            crate::connection::INTERNAL_DAEMON_SHUTDOWN_ACTION,
-            &direct
-        ));
-        assert!(close_completed_response("confirm", &confirmed));
+        let mut direct = DaemonState::new();
+        Box::pin(crate::native::actions::execute_command(
+            &serde_json::json!({"id":"3","action":"close"}),
+            &mut direct,
+        ))
+        .await;
+        assert!(direct.ending.requested());
     }
 
     /// Guard against re-introducing `waitpid(-1)` in daemon code.

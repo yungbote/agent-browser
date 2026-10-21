@@ -7,7 +7,7 @@ use super::browser_control::BrowserControl;
 use super::cdp::client::CdpClient;
 use super::cdp::types::*;
 use super::element::{resolve_element_center, resolve_element_object_id, RefMap};
-use super::error_pages::ERROR_PAGE;
+use super::error_pages::{ERROR_PAGE, SECURITY_WARNING};
 use tokio::sync::Mutex;
 
 /// Outcome of a click. `dialog_opened` is true if a JavaScript dialog opened
@@ -463,7 +463,10 @@ async fn type_after_click(
             "browser_operation_interrupted: The user took control of this browser after the field was clicked and before any text was typed. Inspect the page before continuing; do not replay the text.",
             json!({"interruptedBy":"human","executionStopped":true,"effectsMayHaveOccurred":true,"charactersTyped":0}),
         ),
-        Some(("browser_effect_refused" | "browser_observation_stale" | ERROR_PAGE, why)) => {
+        Some((
+            "browser_effect_refused" | "browser_observation_stale" | ERROR_PAGE | SECURITY_WARNING,
+            why,
+        )) => {
             CommandError::with_data(
                 format!("browser_operation_interrupted: The field was clicked, then typing was refused: {why}"),
                 json!({"executionStopped":true,"effectsMayHaveOccurred":true,"charactersTyped":0}),

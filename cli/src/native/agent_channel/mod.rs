@@ -153,6 +153,12 @@ pub(crate) struct Finish {
 
 /// Where a channel's steps run.
 pub(crate) trait Browser: Sync {
+    /// Whether a completed `close` ended the daemon: the channel stops once
+    /// that step's reply is written, and the daemon ends after it.
+    fn ending(&self) -> bool {
+        false
+    }
+
     fn action_files(
         &self,
         _channel: ChannelId,
@@ -228,11 +234,17 @@ impl AgentChannels {
     pub(crate) fn new(
         session: &str,
         state: Arc<tokio::sync::Mutex<crate::native::actions::DaemonState>>,
+        ending: crate::native::actions::DaemonEnd,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint: Endpoint::new(Identity::of_daemon(session)),
-            browser: dispatch::DaemonBrowser::new(state),
+            browser: dispatch::DaemonBrowser::new(state, ending),
         })
+    }
+
+    /// Whether a completed `close` requested the daemon's end.
+    pub(crate) fn ending(&self) -> bool {
+        self.browser.ending()
     }
 
     /// Serves a connection whose line `first` named the agent action.
@@ -443,7 +455,7 @@ impl Endpoint {
             if sequence {
                 inbox.unanswered_sequences = inbox.unanswered_sequences.saturating_sub(1);
             }
-            if inbox.closed {
+            if inbox.closed || browser.ending() {
                 break;
             }
         }

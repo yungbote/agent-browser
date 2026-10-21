@@ -32,7 +32,6 @@ use crate::mcp::host_bound::{step_result, Dispatch};
 use crate::native::actions::{execute_command_received, run_host_command, DaemonState, HostFence};
 use crate::native::browser_control::paced;
 use crate::native::documents;
-use crate::native::error_pages::ERROR_PAGE;
 use crate::native::feedback::{self, FeedbackRequest, REQUEST_FIELD};
 
 const DIALOG_OPEN: &str = "browser_dialog_open";
@@ -47,16 +46,22 @@ pub(crate) struct DaemonBrowser {
     /// The channel whose step acted last: the input its steps left held is
     /// its to release when it ends. Read and written under command custody.
     actor: StdMutex<Option<ChannelId>>,
+    /// The daemon's end, which a completed `close` step requests.
+    ending: crate::native::actions::DaemonEnd,
 }
 
 impl DaemonBrowser {
-    pub(crate) fn new(state: Arc<Mutex<DaemonState>>) -> Self {
+    pub(crate) fn new(
+        state: Arc<Mutex<DaemonState>>,
+        ending: crate::native::actions::DaemonEnd,
+    ) -> Self {
         Self {
             custody: crate::native::site_sessions::custody::Custody::new(),
             programs: crate::native::playwright::remote::Programs::default(),
             state,
             recorders: Recorders::default(),
             actor: StdMutex::new(None),
+            ending,
         }
     }
 
@@ -222,7 +227,7 @@ impl HostFence for StepFence<'_> {
                 let refused = page.refused();
                 return Err(target::refusal(
                     command,
-                    ERROR_PAGE,
+                    page.code(),
                     &refused.error,
                     refused.data.unwrap_or_default(),
                 ));
@@ -285,6 +290,10 @@ fn unavailable(
 }
 
 impl Browser for DaemonBrowser {
+    fn ending(&self) -> bool {
+        self.ending.requested()
+    }
+
     async fn action_files(
         &self,
         channel: ChannelId,
@@ -623,6 +632,7 @@ mod tests {
             programs: Default::default(),
             recorders: Default::default(),
             actor: Default::default(),
+            ending: Default::default(),
         };
         let channel = ChannelId::parse("11111111-1111-4111-8111-111111111111").unwrap();
         let later = ChannelId::parse("22222222-2222-4222-8222-222222222222").unwrap();

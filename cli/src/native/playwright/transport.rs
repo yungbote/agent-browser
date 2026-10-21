@@ -331,6 +331,14 @@ async fn serve(
                     }
                     continue;
                 }
+                // Chrome's own page decides what proceeds past it: no program
+                // script runs there, as no agent script does (`error_pages`).
+                if matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.compileScript" | "Runtime.runScript") {
+                    if let Some(page) = command["sessionId"].as_str().and_then(|session| client.error_page(session)) {
+                        if outgoing.send(Message::Text(error_reply(&command, &page.refused().error).to_string())).is_err() { break Err("Playwright transport closed".into()); }
+                        continue;
+                    }
+                }
                 if client.site_context().files.guarded() && command.pointer("/params/url").and_then(Value::as_str).is_some_and(|url|client.debugger_resource(url)) {
                     if outgoing.send(Message::Text(error_reply(&command,"The browser debugger is private to the browser host.").to_string())).is_err() { break Err("Playwright transport closed".into()); }
                     continue;

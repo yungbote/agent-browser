@@ -11875,13 +11875,16 @@ pub(super) async fn serve_self_signed(html: &'static str) -> (String, tokio::tas
     (url, server)
 }
 
-/// Chrome's error pages take no agent input (`error_pages`). A certificate
-/// Chrome does not trust leaves the tab on its warning, a `chrome-error:`
-/// document: the agent's pointer press, single key and typed text are each
-/// refused there with the failed address and Chrome's net error, while
-/// navigation still works from it. The person's own input is not refused:
-/// they type Chrome's bypass phrase, the origin's page loads, and the agent's
-/// input works again.
+/// Chrome's error pages take no agent input or script (`error_pages`). A
+/// certificate Chrome does not trust leaves the tab on its warning, a
+/// `chrome-error:` document: the agent's pointer press, single key, typed
+/// text and a script that would press the warning's proceed control are each
+/// refused there as `browser_security_warning` with the failed address and
+/// Chrome's net error, while navigation still works from it. The person's
+/// own keys are not the driver's to refuse: on this host, which has no
+/// managed Chrome policy, they type Chrome's bypass phrase and the origin's
+/// page loads. The workspace image's policy is what removes that path
+/// (contract `browser-agent-input.md` section 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires installed Chromium, Xvfb and browser-display"]
 async fn e2e_native_agent_input_is_refused_on_chrome_error_pages() {
@@ -11910,7 +11913,7 @@ async fn e2e_native_agent_input_is_refused_on_chrome_error_pages() {
         &control_test_command(&json!({"action":"navigate","url":url}), &mut state).await,
     );
     let refused = |response: &Value| {
-        assert_error_code(response, "browser_error_page");
+        assert_error_code(response, "browser_security_warning");
         assert_eq!(
             response["data"],
             json!({ "failedUrl": url, "netError": NET_ERROR }),
@@ -11923,6 +11926,7 @@ async fn e2e_native_agent_input_is_refused_on_chrome_error_pages() {
         json!({"action":"click","selector":"body"}),
         json!({"action":"press","key":"Enter"}),
         json!({"action":"keyboard","subaction":"type","text":"thisisunsafe"}),
+        json!({"action":"evaluate","script":"certificateErrorPageController.proceed()"}),
     ];
     let mut outcomes = Vec::new();
     for input in &inputs {

@@ -94,6 +94,8 @@ const PAST_BOUNDARY: &str =
 const CAPTURE: &str = "a trace records request headers and cookies";
 const EXTENSIONS: &str = "this browser runs no extensions";
 const UNLISTED: &str = "its domain is not one a program may use in this browser";
+const WARNINGS: &str =
+    "this browser never proceeds past a certificate warning, so a program cannot ignore, override or answer one";
 
 /// Why the boundary refuses a program's `method` with `params`; `None`
 /// admits it.
@@ -118,8 +120,8 @@ fn refused_domain(domain: &str) -> Option<&'static str> {
 }
 
 /// Why a method of an open domain is refused, by what it would do: write
-/// the person's cookies or site storage, supply a password, or open
-/// DevTools past the boundary.
+/// the person's cookies or site storage, supply a password, open DevTools
+/// past the boundary, or get past a certificate warning.
 fn refused_method(domain: &str, name: &str, params: &Value) -> Option<&'static str> {
     Some(match (domain, name) {
         ("Storage", name) if name != "getCookies" => SITE_DATA,
@@ -141,6 +143,8 @@ fn refused_method(domain: &str, name: &str, params: &Value) -> Option<&'static s
         ("Target", "exposeDevToolsProtocol" | "sendMessageToTarget" | "openDevTools") => {
             PAST_BOUNDARY
         }
+        ("Security", "setIgnoreCertificateErrors") if params["ignore"] != false => WARNINGS,
+        ("Security", "setOverrideCertificateErrors" | "handleCertificateError") => WARNINGS,
         ("Target", "createTarget") | ("Page", "navigate") if browser_ui(&params["url"]) => {
             PAST_BOUNDARY
         }
@@ -529,6 +533,7 @@ mod tests {
         assert_eq!(
             refused,
             [
+                "Security.setIgnoreCertificateErrors",
                 "Storage.clearCookies",
                 "Storage.setCookies",
                 "Tracing.end",
@@ -557,6 +562,21 @@ mod tests {
             ("Network.continueInterceptedRequest", provide, PERSONS),
             ("Autofill.trigger", json!({}), PERSONS),
             ("Target.exposeDevToolsProtocol", json!({}), PAST_BOUNDARY),
+            (
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": true }),
+                WARNINGS,
+            ),
+            (
+                "Security.setOverrideCertificateErrors",
+                json!({ "override": true }),
+                WARNINGS,
+            ),
+            (
+                "Security.handleCertificateError",
+                json!({ "action": "continue" }),
+                WARNINGS,
+            ),
             ("Target.sendMessageToTarget", json!({}), PAST_BOUNDARY),
             ("Target.openDevTools", json!({}), PAST_BOUNDARY),
             (
@@ -586,6 +606,10 @@ mod tests {
         }
         for (method, params) in [
             ("Fetch.continueWithAuth", default),
+            (
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": false }),
+            ),
             ("Storage.getCookies", json!({})),
             ("Network.getAllCookies", json!({})),
             (

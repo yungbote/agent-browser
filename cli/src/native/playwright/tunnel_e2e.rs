@@ -47,6 +47,23 @@ impl Program {
         self.next
     }
 
+    /// The reply to `id`, an error included, passing events and other replies.
+    async fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), self.receiver.next())
+                .await
+                .expect("a reply within 10 s")
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = message {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["id"] == id {
+                    return value;
+                }
+            }
+        }
+    }
+
     /// Reads until the reply to `id`, passing events and other replies.
     async fn reply(&mut self, id: u64) -> Value {
         loop {
@@ -173,4 +190,136 @@ async fn e2e_tunnel_round_trips() {
     socket.close(None).await.unwrap();
     tunnel.finish().await.unwrap();
     Box::pin(execute_command(&json!({"action":"close"}), &mut state)).await;
+}
+
+/// A program never gets past a certificate warning (contract
+/// `browser-agent-input.md` section 3): on the warning its script is refused
+/// with `browser_security_warning`, a script that would press the warning's
+/// proceed control included, and it can neither ignore, override nor answer a
+/// certificate error. Its own reads of the protocol keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_program_never_gets_past_a_certificate_warning() {
+    let (url, server) =
+        crate::native::e2e_tests::serve_self_signed("<title>Proceeded</title>").await;
+    let mut state = DaemonState::new();
+    let launched = Box::pin(execute_command(
+        &json!({"id":"1","action":"launch","headless":true}),
+        &mut state,
+    ))
+    .await;
+    assert_eq!(launched["success"], true, "{launched}");
+    let endpoint = state.browser.as_ref().unwrap().get_cdp_url().to_owned();
+    let client = Arc::new(CdpClient::connect(&endpoint).await.unwrap());
+    let mut tunnel = Tunnel::start(client, state.browser_control.clone())
+        .await
+        .unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async_with_config(tunnel.endpoint(), None, true)
+        .await
+        .unwrap();
+    let (sender, receiver) = socket.split();
+    let mut program = Program {
+        sender,
+        receiver,
+        next: 0,
+    };
+    let (targets, _) = program.call("Target.getTargets", json!({}), None).await;
+    let page = targets["result"]["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["type"] == "page")
+        .unwrap()["targetId"]
+        .clone();
+    let (attached, _) = program
+        .call(
+            "Target.attachToTarget",
+            json!({"targetId": page, "flatten": true}),
+            None,
+        )
+        .await;
+    let session = attached["result"]["sessionId"].as_str().unwrap().to_owned();
+    for domain in ["Page.enable", "Network.enable", "Runtime.enable"] {
+        program.call(domain, json!({}), Some(&session)).await;
+    }
+    for (method, params) in [
+        (
+            "Security.setIgnoreCertificateErrors",
+            json!({"ignore": true}),
+        ),
+        (
+            "Security.setOverrideCertificateErrors",
+            json!({"override": true}),
+        ),
+        (
+            "Security.handleCertificateError",
+            json!({"eventId": 1, "action": "continue"}),
+        ),
+    ] {
+        let id = program.send(method, params, Some(&session)).await;
+        let refused = program.answer(id).await;
+        assert!(
+            refused["error"]["message"].as_str().is_some_and(
+                |message| message.contains("never proceeds past a certificate warning")
+            ),
+            "{method}: {refused}"
+        );
+    }
+    let id = program
+        .send("Page.navigate", json!({"url": url}), Some(&session))
+        .await;
+    program.answer(id).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let refusal = loop {
+        let id = program
+            .send(
+                "Runtime.evaluate",
+                json!({"expression": "window.certificateErrorPageController && certificateErrorPageController.proceed(); location.href"}),
+                Some(&session),
+            )
+            .await;
+        let answer = program.answer(id).await;
+        if answer.get("error").is_some() {
+            break answer;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the warning never showed: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("browser_security_warning: "),
+        "{refusal}"
+    );
+    assert!(
+        message.contains("net::ERR_CERT_AUTHORITY_INVALID"),
+        "{refusal}"
+    );
+    let id = program
+        .send(
+            "Runtime.callFunctionOn",
+            json!({"functionDeclaration": "function(){return 1}", "executionContextId": 1}),
+            Some(&session),
+        )
+        .await;
+    assert!(program.answer(id).await["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("browser_security_warning: "));
+    // Still on the warning: nothing proceeded, and reads keep working.
+    let (history, _) = program
+        .call("Page.getNavigationHistory", json!({}), Some(&session))
+        .await;
+    let entries = history["result"]["entries"].as_array().unwrap();
+    let current = &entries[history["result"]["currentIndex"].as_u64().unwrap() as usize];
+    assert_eq!(current["url"], url.as_str(), "{history}");
+    let shown = state.active_error_page().expect("the warning still shows");
+    assert!(shown.security_warning(), "{shown:?}");
+    drop(program);
+    tunnel.finish().await.unwrap();
+    server.abort();
+    let closed = Box::pin(execute_command(&json!({"action":"close"}), &mut state)).await;
+    assert_eq!(closed["success"], true);
 }

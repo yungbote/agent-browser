@@ -361,7 +361,10 @@ async fn e2e_semantic_registered_values_survive_real_dispatch_only_as_redacted_b
     let state = Arc::new(tokio::sync::Mutex::new(
         crate::native::actions::DaemonState::new(),
     ));
-    let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+    let browser = Arc::new(super::dispatch::DaemonBrowser::new(
+        state.clone(),
+        Default::default(),
+    ));
     let endpoint = endpoint_role(true);
     let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
@@ -488,7 +491,10 @@ async fn e2e_a_plan_step_is_refused_on_chrome_error_pages() {
     let state = Arc::new(tokio::sync::Mutex::new(
         crate::native::actions::DaemonState::new(),
     ));
-    let browser = Arc::new(super::dispatch::DaemonBrowser::new(state.clone()));
+    let browser = Arc::new(super::dispatch::DaemonBrowser::new(
+        state.clone(),
+        Default::default(),
+    ));
     let endpoint = endpoint_role(true);
     let (mut host, admitted) = Host::hello(&endpoint, &browser,
         json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
@@ -523,7 +529,7 @@ async fn e2e_a_plan_step_is_refused_on_chrome_error_pages() {
     host.send(sequence(5, "41", json!([typing]), &path)).await;
     let refused = host.reply().await;
     let response = &refused["steps"][0]["result"]["structuredContent"]["response"];
-    assert_eq!(response["code"], "browser_error_page", "{refused}");
+    assert_eq!(response["code"], "browser_security_warning", "{refused}");
     assert_eq!(
         response["data"],
         json!({ "failedUrl": url, "netError": "net::ERR_CERT_AUTHORITY_INVALID" }),
@@ -1277,4 +1283,41 @@ async fn channel_eof_fences_custody_before_the_running_step_settles() {
         fenced.is_ok(),
         "custody authority must end on EOF while ordinary input still settles"
     );
+}
+
+/// A `close` step ends the daemon as a socket `close` does: its reply is
+/// written, the channel ends after it, and the daemon's end is requested, so
+/// a closed browser's session and view never come back under this daemon.
+#[tokio::test]
+async fn a_close_step_answers_then_ends_the_channel_and_the_daemon() {
+    let (_d, path) = directory();
+    let env =
+        crate::test_utils::EnvGuard::new(&["AGENT_BROWSER_SESSION", "AGENT_BROWSER_NAMESPACE"]);
+    env.set("AGENT_BROWSER_SESSION", "browser");
+    env.set("AGENT_BROWSER_NAMESPACE", "thread");
+    let state = Arc::new(tokio::sync::Mutex::new(
+        crate::native::actions::DaemonState::new(),
+    ));
+    let ending = state.lock().await.ending.clone();
+    let browser = Arc::new(super::dispatch::DaemonBrowser::new(
+        state.clone(),
+        ending.clone(),
+    ));
+    let (mut host, admitted) = Host::hello(&endpoint(), &browser, json!({})).await;
+    assert_eq!(admitted["success"], true, "{admitted}");
+    host.send(sequence(
+        2,
+        "41",
+        json!([step("agent_browser_close", json!({}))]),
+        &path,
+    ))
+    .await;
+    let closed = host.reply().await;
+    assert_eq!(closed["steps"][0]["succeeded"], true, "{closed}");
+    assert!(ending.requested());
+    assert!(host.closed().await, "nothing follows the close's reply");
+    tokio::time::timeout(Duration::from_secs(10), host.served)
+        .await
+        .expect("the channel ended without the host hanging up")
+        .unwrap();
 }
