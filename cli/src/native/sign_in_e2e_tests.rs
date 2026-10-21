@@ -2276,7 +2276,7 @@ async fn vault_agent_output_is_redacted(scratch: &std::path::Path, password: &st
 // nosecret: a public synthetic value absent from all launch stores.
 const LATE_VAULT_PASSWORD: &str = "nosecret-late-native-store-17";
 
-async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: &str) -> Value {
+async fn owned_vault_setup_client(scratch: &std::path::Path) -> super::cdp::client::CdpClient {
     // This profile was created by vault_cli in this fixture's private HOME.
     // The setup connection never goes through the daemon or its registry.
     let active = std::fs::read_to_string(vault_cli_profile(scratch).join("DevToolsActivePort"))
@@ -2285,11 +2285,15 @@ async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: 
     let port = lines.next().unwrap().parse::<u16>().unwrap();
     let path = lines.next().unwrap();
     assert!(path.starts_with("/devtools/browser/"));
-    let client = super::cdp::client::CdpClient::connect(&format!("ws://127.0.0.1:{port}{path}"))
+    super::cdp::client::CdpClient::connect(&format!("ws://127.0.0.1:{port}{path}"))
         .await
         .unwrap_or_else(|_| {
             panic!("the fixture's own synthetic Chrome accepts its setup connection")
-        });
+        })
+}
+
+async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: &str) -> Value {
+    let client = owned_vault_setup_client(scratch).await;
     let target = client
         .send_command(
             "Target.createTarget",
@@ -2374,8 +2378,150 @@ async fn change_owned_chromes_password(scratch: &std::path::Path, profile_name: 
     assert_eq!(result["available"], true);
     assert_eq!(result["entries"], 1);
     assert_eq!(result["changed"], true);
-    assert_eq!(result["nativeReadMatches"], true);
+    assert_eq!(result["nativeFreshReadMatches"], true);
+    client.disconnect();
     result
+}
+
+async fn copied_vault_value_survives_native_removal(scratch: &std::path::Path, url: &str) {
+    let client = owned_vault_setup_client(scratch).await;
+    let targets = client
+        .send_command("Target.getTargets", None, None)
+        .await
+        .unwrap();
+    let page = targets["targetInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| {
+            target["url"]
+                .as_str()
+                .is_some_and(|value| value.starts_with(url))
+        })
+        .expect("this fixture's sign-in page remains open")["targetId"]
+        .as_str()
+        .unwrap();
+    let attached = client
+        .send_command(
+            "Target.attachToTarget",
+            Some(json!({"targetId":page,"flatten":true})),
+            None,
+        )
+        .await
+        .unwrap();
+    let page_session = attached["sessionId"].as_str().unwrap();
+    client
+        .send_command("Page.enable", None, Some(page_session))
+        .await
+        .unwrap();
+    let mut events = client.subscribe_session(page_session);
+    client
+        .send_command(
+            "Page.navigate",
+            Some(json!({"url":format!("{url}?verify")})),
+            Some(page_session),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = events.recv().await {
+            if event.method == "Page.loadEventFired" {
+                return;
+            }
+        }
+        panic!("the owned sign-in page kept its native load channel");
+    })
+    .await
+    .expect("the owned sign-in page loaded");
+    for kind in ["keyDown", "keyUp"] {
+        client
+            .send_command(
+                "Input.dispatchKeyEvent",
+                Some(json!({"type":kind,"key":"Tab","code":"Tab","windowsVirtualKeyCode":9})),
+                Some(page_session),
+            )
+            .await
+            .unwrap();
+    }
+    let capture = client.send_command("Runtime.evaluate", Some(json!({
+        "expression":format!(r#"(async () => {{
+          const field = document.forms[0].password;
+          window.vaultTransientCopy = field.value;
+          await fetch('/vault-transient?' + new URLSearchParams({{password:window.vaultTransientCopy}}));
+          return {{filled:field.value.length > 0,autofilled:field.matches(':autofill'),copiedMatches:window.vaultTransientCopy === {}}};
+        }})()"#,serde_json::to_string(LATE_VAULT_PASSWORD).unwrap()),
+        "awaitPromise":true,"returnByValue":true
+    })), Some(page_session)).await.unwrap_or_else(|_| panic!("native synthetic capture answered"));
+    let captured = &capture["result"]["value"];
+    println!("VAULT_TRANSIENT_CAPTURE {}", captured);
+    assert_eq!(captured["filled"], true);
+    assert_eq!(captured["autofilled"], true);
+    assert_eq!(captured["copiedMatches"], true);
+    let target = client.send_command("Target.createTarget", Some(json!({"url":"chrome://password-manager/passwords","hidden":true,"background":true})), None).await.unwrap();
+    let target = target["targetId"].as_str().unwrap();
+    let attached = client
+        .send_command(
+            "Target.attachToTarget",
+            Some(json!({"targetId":target,"flatten":true})),
+            None,
+        )
+        .await
+        .unwrap();
+    let session = attached["sessionId"].as_str().unwrap();
+    let removed = client.send_command("Runtime.evaluate", Some(json!({
+        "expression":format!(r#"(async () => {{
+          if (document.readyState !== 'complete') await new Promise(resolve => window.addEventListener('load',resolve,{{once:true}}));
+          const api = chrome.passwordsPrivate;
+          const entries = (await api.getSavedPasswordList()).filter(entry => entry.username === 'fixture');
+          if (entries.length !== 1) return {{removed:false}};
+          const removed = await new Promise(resolve => {{
+            const finish = removed => {{clearTimeout(deadline);api.onSavedPasswordsListChanged.removeListener(listener);resolve(removed);}};
+            const listener = entries => {{if (!entries.some(entry => entry.username === 'fixture')) finish(true);}};
+            const deadline = setTimeout(() => finish(false),8000);
+            api.onSavedPasswordsListChanged.addListener(listener);
+            api.removeCredential(entries[0].id,entries[0].storedIn);
+          }});
+          const current = await api.getSavedPasswordList();
+          const details = current.length ? await api.requestCredentialsDetails(current.map(entry => entry.id)) : [];
+          return {{removed,currentEntries:current.length,
+            fixtureAbsent:!current.some(entry => entry.username === 'fixture'),
+            snapshotContainsCopiedValue:details.some(entry => entry.password === {0} || entry.backupPassword?.value === {0})}};
+        }})()"#,serde_json::to_string(LATE_VAULT_PASSWORD).unwrap()),
+        "awaitPromise":true,"returnByValue":true
+    })), Some(session)).await.unwrap_or_else(|_| panic!("native synthetic removal answered"));
+    let removed = &removed["result"]["value"];
+    println!("VAULT_TRANSIENT_SOURCE {}", removed);
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["fixtureAbsent"], true);
+    assert_eq!(removed["snapshotContainsCopiedValue"], false);
+    client
+        .send_command("Target.closeTarget", Some(json!({"targetId":target})), None)
+        .await
+        .unwrap();
+    client.unsubscribe_session(page_session);
+    client.disconnect();
+    let evaluated = vault_cli(scratch, &["eval", "window.vaultTransientCopy"]).await;
+    let requests = vault_cli(
+        scratch,
+        &["network", "requests", "--filter", "vault-transient"],
+    )
+    .await;
+    vault_cli(scratch, &["close"]).await;
+    let eval_masked = evaluated["result"] == "[redacted credential]";
+    let network_masked = requests["requests"].as_array().is_some_and(|requests| {
+        requests.len() == 1
+            && requests[0]["url"].as_str().is_some_and(|url| {
+                url.contains("[redacted credential]") && !url.contains("nosecret")
+            })
+    });
+    println!(
+        "VAULT_TRANSIENT_OUTPUT {}",
+        json!({"evalMasked":eval_masked,"networkMasked":network_masked})
+    );
+    assert!(
+        eval_masked && network_masked,
+        "the copied native credential stays masked after native removal"
+    );
 }
 
 fn vault_cli_profile(scratch: &std::path::Path) -> std::path::PathBuf {
@@ -2457,6 +2603,11 @@ async fn imported_vault_output_is_redacted(
         );
         let committed = change_owned_chromes_password(scratch, profile_name).await;
         println!("VAULT_RUNTIME_COMMIT {}", committed);
+        if std::env::var_os("AMBIT_VAULT_TRANSIENT_STORE_PROBE").is_some() {
+            vault_cli(scratch, &["network", "requests"]).await;
+            copied_vault_value_survives_native_removal(scratch, url).await;
+            return;
+        }
         println!("VAULT_RUNTIME_STAGE reopen_blank");
         vault_cli(scratch, &["open", "about:blank"]).await;
         println!("VAULT_RUNTIME_STAGE reopen_form");
@@ -2586,6 +2737,18 @@ async fn e2e_a_short_password_chrome_saved_on_a_host_stays_redacted() {
 async fn e2e_a_late_password_store_commit_stays_redacted_after_native_autofill() {
     let env = EnvGuard::new(&["AMBIT_VAULT_LATE_STORE_PROBE"]);
     env.set("AMBIT_VAULT_LATE_STORE_PROBE", "1");
+    vault_journey().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_a_removed_late_vault_value_copied_by_chrome_stays_redacted() {
+    let env = EnvGuard::new(&[
+        "AMBIT_VAULT_LATE_STORE_PROBE",
+        "AMBIT_VAULT_TRANSIENT_STORE_PROBE",
+    ]);
+    env.set("AMBIT_VAULT_LATE_STORE_PROBE", "1");
+    env.set("AMBIT_VAULT_TRANSIENT_STORE_PROBE", "1");
     vault_journey().await;
 }
 
