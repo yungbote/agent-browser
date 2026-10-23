@@ -1935,13 +1935,15 @@ fn e2e_agent_channel_input_targets_resolve_to_the_node_their_step_acts_on() {
     );
 
     // Focus moved on: the press bound to the field is refused, and nothing
-    // was pressed.
+    // was pressed. Focus reaches the button by Tab, as native focus reaches
+    // a tab stop that is not a text field.
     open(&mut channel);
     let (generation, nodes) = channel.resolve(&host, &["#item", "#note"]);
     focus_on(&mut channel, "#item", &generation, &nodes[0]);
     let (_, focused) = resolved(&mut channel, json!([{ "target": "focus" }]));
     assert_eq!(focused[0]["backendNodeId"], nodes[0], "{focused:?}");
     focus_on(&mut channel, "#note", &generation, &nodes[1]);
+    let before = page(&mut channel);
     let moved = run(
         &mut channel,
         json!([judged(
@@ -1961,7 +1963,7 @@ fn e2e_agent_channel_input_targets_resolve_to_the_node_their_step_acts_on() {
     );
     assert_eq!(refusal["data"]["observed"], nodes[1], "{refusal}");
     assert!(moved["steps"][0].get("landed").is_none(), "{moved}");
-    assert_eq!(page(&mut channel), json!([[], "", "/input-targets"]));
+    assert_eq!(page(&mut channel), before, "nothing was pressed");
 
     // The pointer over the button: its input target is the button, and a
     // press and release there under commit, bound to it, click it.
@@ -2007,7 +2009,10 @@ fn e2e_agent_channel_input_targets_resolve_to_the_node_their_step_acts_on() {
         ]),
     );
     assert_eq!(clicked["success"], true, "{clicked}");
-    assert_eq!(page(&mut channel), json!([[], "Noted", "/input-targets"]));
+    assert_eq!(
+        page(&mut channel),
+        json!([before[0], "Noted", "/input-targets"])
+    );
 
     let measured = json!({ "unfocused": unfocused[0], "focus": focus, "pointer": pointer,
         "focusMoved": refusal, "pressLanded": pressed["steps"][0]["landed"] });
