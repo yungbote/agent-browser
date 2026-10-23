@@ -1,6 +1,7 @@
 //! What a frame reads after its last executed step (agent-channel contract
 //! §5 "observation" and "Candidate", §4 "resolve"): the interactive nodes the
-//! page offers next, and the nodes the host's selectors resolve to.
+//! page offers next, and the nodes the host's `resolve` entries name, each
+//! found as a step finds its target.
 //!
 //! Candidates are the interactive nodes whose box meets the band, the layout
 //! viewport extended by one viewport height above and below: those inside
@@ -20,7 +21,8 @@ use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::target::{self, Accessibility, NodeFacts, Recorders, FACTS};
+use super::step::Target;
+use super::target::{self, Accessibility, Node, NodeFacts, Recorders, FACTS};
 use super::CANDIDATES;
 use crate::native::actions::DaemonState;
 use crate::native::cdp::client::CdpClient;
@@ -382,25 +384,33 @@ async fn identified(
     }
 }
 
-/// Resolves each selector as a step resolves it, its first match: the node
-/// as a candidate with how many nodes matched, or `{selector, matches: 0}`.
-/// A resolved node keeps its ref or gets the next one.
+/// Resolves each target as a step finds it (`target::find`): a selector to
+/// its first match, an input target to what has focus or what is under the
+/// pointer. Each resolution names its entry, `selector` or, for an input
+/// target, `target`, with how many nodes matched: the node as a candidate
+/// when there is one, `{selector, matches: 0}` or `{target, matches: 0}`
+/// when there is none. A resolved node keeps its ref or gets the next one.
 pub(crate) async fn resolutions(
     state: &mut DaemonState,
     recorders: &Recorders,
-    selectors: &[String],
+    targets: &[Target],
     identify: bool,
 ) -> Value {
     let mut resolved = Vec::new();
     let mut nodes = Vec::new();
-    for selector in selectors {
-        match resolve(state, recorders, selector).await {
-            Some((resolution, (session, node))) => {
-                nodes.push((resolved.len(), session, node));
-                resolved.push(resolution);
+    for target in targets {
+        let mut resolution = match resolve(state, recorders, target).await {
+            Some((candidate, node)) => {
+                nodes.push((resolved.len(), node.session, node.backend_node_id));
+                candidate
             }
-            None => resolved.push(json!({ "selector": selector, "matches": 0 })),
+            None => json!({ "matches": 0 }),
+        };
+        match target {
+            Target::Selector(selector) => resolution["selector"] = json!(selector),
+            input => resolution["target"] = json!(input.input()),
         }
+        resolved.push(resolution);
     }
     if identify {
         let nodes: Vec<(usize, &str, i64)> = nodes
@@ -412,45 +422,34 @@ pub(crate) async fn resolutions(
     Value::Array(resolved)
 }
 
-/// The node `selector` resolves to, as a resolution, and its session.
+/// The node `target` names, as a candidate with how many nodes matched:
+/// those a selector matches, or the one an input target names.
 async fn resolve(
     state: &mut DaemonState,
     recorders: &Recorders,
-    selector: &str,
-) -> Option<(Value, (String, i64))> {
+    target: &Target,
+) -> Option<(Value, Node)> {
+    let node = target::find(target, state, recorders)
+        .await
+        .ok()
+        .flatten()?;
     let page = page(state).ok()?;
     let client = page.client.clone();
-    crate::native::element::set_active_frame(state.active_frame.as_ref());
-    let (object, session) = crate::native::element::resolve_element_object_id(
-        &client,
-        &page.session,
-        &state.ref_map,
-        selector,
-        &state.iframe_sessions,
-    )
-    .await
-    .ok()?;
-    let described = client
-        .send_command(
-            "DOM.describeNode",
-            Some(json!({ "objectId": object })),
-            Some(&session),
-        )
-        .await
-        .ok()?;
-    let backend_node_id = described["node"]["backendNodeId"].as_i64()?;
-    let context = recorders.world(&client, &session).await.ok()?;
-    let node = target::node(&client, &session, context, backend_node_id)
-        .await
-        .ok()?;
     let facts = target::facts(&client, &node).await.ok()?;
-    let ax = target::accessibility(&client, &session, backend_node_id)
+    let ax = target::accessibility(&client, &node.session, node.backend_node_id)
         .await
         .unwrap_or_default();
-    let matches = matches(state, &client, &page.session, selector).await;
+    // A selector that is a ref names its node by that ref.
+    let (matches, named) = match target {
+        Target::Selector(selector) => (
+            matches(state, &client, &page.session, selector).await,
+            crate::native::element::parse_ref(selector),
+        ),
+        _ => (1, None),
+    };
     // A node of a child frame with a session of its own is named by that
     // frame, so a step resolves its ref in the right session.
-    let frame = (session != page.session)
+    let frame = (node.session != page.session)
         .then(|| {
             state
                 .active_frame
@@ -459,19 +458,18 @@ async fn resolve(
         })
         .flatten();
     let document = crate::native::element::page_document(&client, &page.session).await;
-    let ref_id = match crate::native::element::parse_ref(selector) {
+    let ref_id = match named {
         Some(existing) => existing,
         None => state.ref_map.observed(
-            backend_node_id,
+            node.backend_node_id,
             frame.as_deref(),
             (&ax.role, &ax.name),
             document.as_deref(),
         ),
     };
-    let mut resolution = candidate(&ref_id, backend_node_id, &facts, &ax);
-    resolution["selector"] = json!(selector);
+    let mut resolution = candidate(&ref_id, node.backend_node_id, &facts, &ax);
     resolution["matches"] = json!(matches.max(1));
-    Some((resolution, (session, backend_node_id)))
+    Some((resolution, node))
 }
 
 /// How many nodes a selector matches where a step looks for it: 1 for a ref,

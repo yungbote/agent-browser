@@ -345,8 +345,10 @@ pub(crate) async fn facts(client: &CdpClient, node: &Node) -> Result<NodeFacts, 
     serde_json::from_value(read["result"]["value"].clone()).map_err(|error| error.to_string())
 }
 
-/// The element a judged step acts on, found as the step finds it.
-async fn find(
+/// The element `target` names on the page as it is: the one a judged step
+/// acts on, and the one a resolution of `target` answers, so a resolution
+/// names exactly the node the step's check compares.
+pub(crate) async fn find(
     target: &Target,
     state: &DaemonState,
     recorders: &Recorders,

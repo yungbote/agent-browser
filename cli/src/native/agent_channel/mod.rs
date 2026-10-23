@@ -41,7 +41,7 @@ pub(crate) mod target;
 use frame::{Binding, ChannelId, Frame, FrameId, Hello, Invalid, OpStatus, Owner, Sequence};
 use ledger::{Arrival, Ledger, OtherAction};
 use reply::{Retained, Slot, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, RETAINED_ABOVE};
-use step::{PreparedStep, EXCLUDED_OPS};
+use step::{PreparedStep, Target, EXCLUDED_OPS};
 
 use crate::mcp::host_bound::{catalog_identity, HostFlags};
 use crate::native::daemon_namespace::DaemonNamespace;
@@ -55,9 +55,12 @@ pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 /// What this daemon adds to the operations it runs: the motion layer's
 /// glide, key cadence, per-sample interruption and end-of-travel hit test;
 /// a fill or type step's `credential` precondition (C-BS1-1), which a
-/// daemon without it refuses with the whole frame; and fenced native field
-/// reads (`fieldState`), whose identities a frame asks for (`identify`).
-pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState"];
+/// daemon without it refuses with the whole frame; fenced native field
+/// reads (`fieldState`), whose identities a frame asks for (`identify`);
+/// and input targets (`inputTargets`, C-AC-IT), the `resolve` entries
+/// naming what has focus and what is under the pointer, which a daemon
+/// without them refuses with the whole frame.
+pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState", "inputTargets"];
 
 /// What a browser host's daemon serves beside those, and no other: the
 /// host's whole profile in custody (`profile import|export|forget`, C-CD-P)
@@ -124,7 +127,7 @@ pub(crate) struct FrameContext<'a> {
 /// What a frame asks for after its last executed step.
 pub(crate) struct Asks<'a> {
     pub(crate) observe: bool,
-    pub(crate) resolve: &'a [String],
+    pub(crate) resolve: &'a [Target],
     pub(crate) fields: &'a [field_state::FieldRead],
     /// The native field identity of each node observed or resolved.
     pub(crate) identify: bool,

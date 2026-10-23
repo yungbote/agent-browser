@@ -12,13 +12,14 @@ use serde_json::Value;
 
 use super::ceiling::{Ceiling, Credential};
 use super::field_state::{FieldIdentity, FieldRead};
+use super::step::Target;
 use crate::native::theme::Theme;
 
 /// The one version of the channel this daemon serves.
 pub(crate) const PROTOCOL: u64 = 1;
 /// Steps in one `sequence`.
 pub(crate) const MAX_STEPS: usize = 30;
-/// Selectors one `sequence` resolves.
+/// Targets one `sequence` resolves, selectors and input targets alike.
 pub(crate) const MAX_RESOLVE: usize = 30;
 /// The longest an `op_status` holds a `running` answer.
 pub(crate) const MAX_WAIT_MS: u64 = 10_000;
@@ -115,7 +116,9 @@ pub(crate) struct Sequence {
     pub(crate) directory: PathBuf,
     pub(crate) steps: Vec<Step>,
     pub(crate) observe: bool,
-    pub(crate) resolve: Vec<String>,
+    /// What it resolves after its last executed step: selectors, and the
+    /// input targets a keyboard step or a pointer button acts on.
+    pub(crate) resolve: Vec<Target>,
     pub(crate) fields: Vec<FieldRead>,
     /// Whether what it observes and resolves carries each node's native
     /// field identity (`field`), read only for a frame that asks.
@@ -370,7 +373,7 @@ struct SequenceWire {
     #[serde(default)]
     observe: bool,
     #[serde(default)]
-    resolve: Vec<String>,
+    resolve: Vec<Target>,
     #[serde(default)]
     fields: Vec<FieldRead>,
     #[serde(default)]
@@ -395,7 +398,7 @@ impl SequenceWire {
         }
         if self.resolve.len() > MAX_RESOLVE {
             return Err(format!(
-                "A sequence resolves at most {MAX_RESOLVE} selectors."
+                "A sequence resolves at most {MAX_RESOLVE} targets."
             ));
         }
         if self.steps.is_empty()
@@ -660,7 +663,7 @@ mod tests {
         assert_eq!(judged.effects, Some(Ceiling::Read));
         assert_eq!(judged.bounds.unwrap().center(), (114.0, 630.0));
         assert!(frame.observe && frame.capture);
-        assert_eq!(frame.resolve, ["#q"]);
+        assert_eq!(frame.resolve, [Target::Selector("#q".into())]);
         // The theme push carries no owner.
         let mut push = sequence(json!({ "steps": [{ "op": "agent_browser_set_theme",
             "arguments": { "theme": "dark" } }] }));
@@ -725,12 +728,22 @@ mod tests {
     #[test]
     fn a_sequence_resolves_selectors_and_input_targets_under_one_bound() {
         let resolving = |entries: Value| sequence(json!({ "steps": [], "resolve": entries }));
-        Frame::parse(&resolving(json!([
+        let (_, Frame::Sequence(frame)) = Frame::parse(&resolving(json!([
             "#q",
             { "target": "focus" },
             { "target": "pointer" }
         ])))
-        .unwrap();
+        .unwrap() else {
+            panic!("not a sequence");
+        };
+        assert_eq!(
+            frame.resolve,
+            [
+                Target::Selector("#q".into()),
+                Target::Focus,
+                Target::Pointer
+            ]
+        );
         for entry in [
             json!({ "target": "other" }),
             json!({ "target": "focus", "x": 1 }),
