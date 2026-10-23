@@ -132,6 +132,14 @@ fn page(path: &str) -> (&'static str, String) {
             "<!doctype html><title>Other</title>{STYLE}<input id=otherpass type=password aria-label=\"Other pass\" autocomplete=current-password>\
              <script>addEventListener('focus',()=>otherpass.focus());otherpass.addEventListener('input',()=>parent.postMessage('typed','*'))</script>"
         ),
+        "/input-targets" => format!(
+            "<!doctype html><title>Input targets</title>{STYLE}<main style=\"padding:24px\">\
+             <form id=order action=\"/submit\" method=post><input id=item name=item aria-label=Item>\
+             <button id=place>Place order</button></form>\
+             <button id=note type=button style=\"position:absolute;left:24px;top:240px;width:180px;height:40px\" \
+             onclick=\"said.textContent='Noted'\">Note</button><p id=said></p></main>\
+             <script>window.__keys=[];addEventListener('keydown',e=>__keys.push(e.key),true)</script>"
+        ),
         "/results" => format!("<!doctype html><title>Results</title>{STYLE}<main><h1>Results</h1></main>"),
         "/submit" => format!("<!doctype html><title>Submitted</title>{STYLE}<main><h1>Submitted</h1></main>"),
         "/slow" => format!("<!doctype html><title>Slow</title>{STYLE}<main><h1>Slow</h1></main>"),
@@ -1820,6 +1828,193 @@ fn e2e_agent_channel_end_releases_the_keys_its_steps_held() {
     evidence("e2e-held-keys", &json!({ "keys": finally }));
 }
 
+/// Input targets (C-AC-IT): a `resolve` entry names what has focus or what
+/// is under the pointer, the nodes a keyboard step and a pointer button act
+/// on, found by the lookup the step's own check makes. A step under
+/// `commit` bound to the node its input target resolved to runs; bound to
+/// a node focus has since left, it is refused and nothing is pressed.
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_input_targets_resolve_to_the_node_their_step_acts_on() {
+    let host = Host::new();
+    let mut channel = host.channel();
+    let run = |channel: &mut Channel, steps: Value| channel.call(sequence(&host, steps)).0;
+    let open = |channel: &mut Channel| {
+        let opened = run(
+            channel,
+            json!([step(
+                "agent_browser_open",
+                json!({ "url": host.site.url("/input-targets") })
+            )]),
+        );
+        assert_eq!(opened["success"], true, "{opened}");
+    };
+    // The page generation and each entry's resolution.
+    let resolved = |channel: &mut Channel, entries: Value| {
+        let mut frame = sequence(&host, json!([]));
+        frame["resolve"] = entries;
+        let (reply, _) = channel.call(frame);
+        assert_eq!(reply["success"], true, "{reply}");
+        (
+            reply["browser"]["page"]["pageGeneration"].clone(),
+            reply["resolved"].as_array().unwrap().clone(),
+        )
+    };
+    let focus_on = |channel: &mut Channel, selector: &str, generation: &Value, node: &Value| {
+        let focused = run(
+            channel,
+            json!([judged(
+                "agent_browser_focus",
+                json!({ "selector": selector }),
+                generation,
+                node,
+                "read"
+            )]),
+        );
+        assert_eq!(focused["success"], true, "{focused}");
+    };
+    // The keys the page saw, the text the button writes, and where it is.
+    let page = |channel: &mut Channel| {
+        let script = "JSON.stringify([window.__keys, said.textContent, location.pathname])";
+        let read = run(
+            channel,
+            json!([step("agent_browser_eval", json!({ "script": script }))]),
+        );
+        serde_json::from_str::<Value>(response(&read, 0)["data"]["result"].as_str().unwrap())
+            .unwrap()
+    };
+
+    // Where nothing has focus, focus is the body.
+    open(&mut channel);
+    let (_, unfocused) = resolved(&mut channel, json!([{ "target": "focus" }, "body"]));
+    assert_eq!(unfocused[0]["target"], "focus", "{unfocused:?}");
+    assert_eq!(unfocused[0]["matches"], 1, "{unfocused:?}");
+    assert_eq!(
+        unfocused[0]["backendNodeId"], unfocused[1]["backendNodeId"],
+        "{unfocused:?}"
+    );
+
+    // Focus on the field: its input target and its selector name one node,
+    // and Enter under commit, bound to it, submits its POST form.
+    let (generation, nodes) = channel.resolve(&host, &["#item", "#note"]);
+    focus_on(&mut channel, "#item", &generation, &nodes[0]);
+    let (generation, focused) = resolved(&mut channel, json!([{ "target": "focus" }, "#item"]));
+    let focus = focused[0].clone();
+    assert_eq!(focus["target"], "focus", "{focus}");
+    assert_eq!(focus["matches"], 1, "{focus}");
+    assert_eq!(focus["backendNodeId"], nodes[0], "{focus}");
+    assert_eq!(focused[1]["backendNodeId"], nodes[0], "{focused:?}");
+    assert_eq!(focus["role"], "textbox", "{focus}");
+    assert_eq!(focus["name"], "Item", "{focus}");
+    let pressed = run(
+        &mut channel,
+        json!([judged(
+            "agent_browser_press",
+            json!({ "key": "Enter" }),
+            &generation,
+            &focus["backendNodeId"],
+            "commit"
+        )]),
+    );
+    assert_eq!(pressed["success"], true, "{pressed}");
+    let loaded = run(
+        &mut channel,
+        json!([
+            step(
+                "agent_browser_wait_for_load",
+                json!({ "state": "domcontentloaded", "timeoutMs": 10000 })
+            ),
+            step("agent_browser_get_title", json!({}))
+        ]),
+    );
+    assert_eq!(loaded["success"], true, "{loaded}");
+    assert_eq!(
+        response(&loaded, 1)["data"]["title"],
+        "Submitted",
+        "{pressed} {loaded}"
+    );
+
+    // Focus moved on: the press bound to the field is refused, and nothing
+    // was pressed.
+    open(&mut channel);
+    let (generation, nodes) = channel.resolve(&host, &["#item", "#note"]);
+    focus_on(&mut channel, "#item", &generation, &nodes[0]);
+    let (_, focused) = resolved(&mut channel, json!([{ "target": "focus" }]));
+    assert_eq!(focused[0]["backendNodeId"], nodes[0], "{focused:?}");
+    focus_on(&mut channel, "#note", &generation, &nodes[1]);
+    let moved = run(
+        &mut channel,
+        json!([judged(
+            "agent_browser_press",
+            json!({ "key": "Enter" }),
+            &generation,
+            &focused[0]["backendNodeId"],
+            "commit"
+        )]),
+    );
+    assert_eq!(moved["success"], false, "{moved}");
+    let refusal = response(&moved, 0).clone();
+    assert_eq!(refusal["code"], "browser_observation_stale", "{refusal}");
+    assert_eq!(
+        refusal["data"]["precondition"], "backendNodeId",
+        "{refusal}"
+    );
+    assert_eq!(refusal["data"]["observed"], nodes[1], "{refusal}");
+    assert!(moved["steps"][0].get("landed").is_none(), "{moved}");
+    assert_eq!(page(&mut channel), json!([[], "", "/input-targets"]));
+
+    // The pointer over the button: its input target is the button, and a
+    // press and release there under commit, bound to it, click it.
+    let (generation, note) = resolved(&mut channel, json!(["#note"]));
+    let bounds = &note[0]["box"];
+    let centre =
+        |at: &str, size: &str| bounds[at].as_f64().unwrap() + bounds[size].as_f64().unwrap() / 2.0;
+    let hovered = run(
+        &mut channel,
+        json!([step(
+            "agent_browser_mouse_move",
+            json!({ "x": centre("x", "width"), "y": centre("y", "height") })
+        )]),
+    );
+    assert_eq!(hovered["success"], true, "{hovered}");
+    let (_, pointed) = resolved(&mut channel, json!([{ "target": "pointer" }]));
+    let pointer = pointed[0].clone();
+    assert_eq!(pointer["target"], "pointer", "{pointer}");
+    assert_eq!(pointer["matches"], 1, "{pointer}");
+    assert_eq!(
+        pointer["backendNodeId"], note[0]["backendNodeId"],
+        "{pointer}"
+    );
+    assert_eq!(pointer["role"], "button", "{pointer}");
+    assert_eq!(pointer["name"], "Note", "{pointer}");
+    let clicked = run(
+        &mut channel,
+        json!([
+            judged(
+                "agent_browser_mouse_down",
+                json!({}),
+                &generation,
+                &pointer["backendNodeId"],
+                "commit"
+            ),
+            judged(
+                "agent_browser_mouse_up",
+                json!({}),
+                &generation,
+                &pointer["backendNodeId"],
+                "commit"
+            )
+        ]),
+    );
+    assert_eq!(clicked["success"], true, "{clicked}");
+    assert_eq!(page(&mut channel), json!([[], "Noted", "/input-targets"]));
+
+    let measured = json!({ "unfocused": unfocused[0], "focus": focus, "pointer": pointer,
+        "focusMoved": refusal, "pressLanded": pressed["steps"][0]["landed"] });
+    println!("{}", serde_json::to_string_pretty(&measured).unwrap());
+    evidence("e2e-input-targets", &measured);
+}
+
 /// The hello names what the daemon's role serves (C-CD-P): a conversation's
 /// lists the channel's features; a browser host's adds its profile custody
 /// and the private Program transport, which a host sends only to a daemon
@@ -1834,7 +2029,7 @@ fn e2e_agent_channel_only_a_browser_hosts_hello_lists_profile_custody() {
     };
     assert_eq!(
         features(&Host::new()),
-        json!(["motion", "credential", "fieldState"])
+        json!(["motion", "credential", "fieldState", "inputTargets"])
     );
     assert_eq!(
         features(&Host::browser_host()),
@@ -1842,6 +2037,7 @@ fn e2e_agent_channel_only_a_browser_hosts_hello_lists_profile_custody() {
             "motion",
             "credential",
             "fieldState",
+            "inputTargets",
             "profile",
             "browser-program-relay-v1"
         ])

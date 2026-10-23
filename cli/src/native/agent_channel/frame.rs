@@ -718,6 +718,52 @@ mod tests {
         assert!(Frame::parse(&sequence(json!({ "steps": many(30) }))).is_ok());
     }
 
+    /// A `resolve` entry is a selector, a string, or an input target: what
+    /// has focus, `{"target": "focus"}`, or what is under the pointer,
+    /// `{"target": "pointer"}`. Any other entry refuses the frame, and the
+    /// bound counts every entry, whatever it names.
+    #[test]
+    fn a_sequence_resolves_selectors_and_input_targets_under_one_bound() {
+        let resolving = |entries: Value| sequence(json!({ "steps": [], "resolve": entries }));
+        Frame::parse(&resolving(json!([
+            "#q",
+            { "target": "focus" },
+            { "target": "pointer" }
+        ])))
+        .unwrap();
+        for entry in [
+            json!({ "target": "other" }),
+            json!({ "target": "focus", "x": 1 }),
+            json!({}),
+            json!({ "target": "Focus" }),
+            json!({ "target": null }),
+            json!({ "selector": "#q" }),
+            json!(["focus"]),
+            json!(null),
+            json!(3),
+        ] {
+            assert_eq!(
+                refused(resolving(json!([entry.clone()]))).id,
+                Some(7),
+                "{entry}"
+            );
+        }
+        let mixed = |count: usize| -> Value {
+            (0..count)
+                .map(|index| match index % 3 {
+                    0 => json!("#a"),
+                    1 => json!({ "target": "focus" }),
+                    _ => json!({ "target": "pointer" }),
+                })
+                .collect()
+        };
+        Frame::parse(&resolving(mixed(30))).unwrap();
+        assert_eq!(
+            refused(resolving(mixed(31))).message,
+            "A sequence resolves at most 30 targets."
+        );
+    }
+
     #[test]
     fn an_op_status_names_its_owner_and_may_name_one_frame_and_a_wait() {
         let (id, Frame::OpStatus(query)) = Frame::parse(&line(json!({ "type": "op_status",
