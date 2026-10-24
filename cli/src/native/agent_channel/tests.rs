@@ -958,7 +958,7 @@ async fn a_registered_value_equal_to_the_protocols_vocabulary_leaves_it_as_it_is
     let (mut host, hello) = Host::hello(&endpoint, &browser, json!({})).await;
     assert_eq!(
         hello["data"]["features"],
-        json!(["motion", "credential", "fieldState"]),
+        json!(["motion", "credential", "fieldState", "inputTargets"]),
         "{hello}"
     );
     assert_eq!(
@@ -1136,8 +1136,9 @@ impl Drop for Devtools {
 
 /// What the page answers `command`: its main frame `F` of document `L`,
 /// the channel's world, a scan listing `fields` text fields, their handles,
-/// nodes and accessibility; an identity read of any nodes answers each
-/// available in the page's origin.
+/// nodes, facts and accessibility, focus on the third, nothing under the
+/// pointer; an identity read of any nodes answers each available in the
+/// page's origin.
 fn observed_page(command: &Value, fields: usize, identities: &StdMutex<Vec<usize>>) -> Value {
     let params = &command["params"];
     let node = |object: &Value| {
@@ -1155,6 +1156,10 @@ fn observed_page(command: &Value, fields: usize, identities: &StdMutex<Vec<usize
             let expression = params["expression"].as_str().unwrap_or_default();
             if expression == "globalThis.__ambitObserved" {
                 json!({"result":{"type":"object","objectId":"observed"}})
+            } else if expression == super::target::FOCUSED {
+                json!({"result":{"type":"object","subtype":"node","objectId":"element-3"}})
+            } else if expression.contains("':hover'") {
+                json!({"result":{"type":"object","subtype":"null","value":null}})
             } else if expression.contains("createTreeWalker") {
                 let facts: Vec<Value> = (1..=fields)
                     .map(|n| {
@@ -1182,6 +1187,14 @@ fn observed_page(command: &Value, fields: usize, identities: &StdMutex<Vec<usize
             json!({"object":{"objectId":format!("element-{}", params["backendNodeId"])}})
         }
         "Runtime.callFunctionOn" => {
+            let declaration = params["functionDeclaration"].as_str().unwrap_or_default();
+            if declaration.contains(super::target::FACTS) {
+                return json!({"result":{"type":"object","value":{"kind":"field","inputType":"text",
+                    "multiline":false,"secret":false,"documentOrigin":"https://example.test",
+                    "origin":null,"method":null,"autocomplete":null,"controls":false,
+                    "download":false,"text":"","frameOrigin":null,
+                    "box":{"x":10,"y":120,"width":200,"height":30}}}});
+            }
             let arguments = params["arguments"].as_array().cloned().unwrap_or_default();
             if !arguments
                 .iter()
@@ -1254,6 +1267,40 @@ async fn an_observation_reads_field_identity_only_when_its_frame_asks_and_then_o
     );
 }
 
+/// An input target resolves to the node its step's own check finds
+/// (`target::find`), as the candidate a selector's resolution carries, with
+/// its native field identity when the frame asks; one that finds no node,
+/// a pointer over nothing, answers that nothing matched.
+#[tokio::test]
+async fn an_input_target_resolves_to_the_node_its_step_acts_on_or_to_none() {
+    let devtools = Devtools::start(5).await;
+    let endpoint = endpoint();
+    let (_d, path) = directory();
+    let (mut host, hello) = Host::hello(&endpoint, &devtools.browser, json!({})).await;
+    assert_eq!(hello["success"], true, "{hello}");
+    let mut resolve = sequence(2, "41", json!([]), &path);
+    resolve["resolve"] = json!([{ "target": "focus" }, { "target": "pointer" }]);
+    resolve["identify"] = json!(true);
+    host.send(resolve).await;
+    let reply = host.reply().await;
+    assert_eq!(reply["success"], true, "{reply}");
+    let resolved = reply["resolved"].as_array().unwrap();
+    assert_eq!(resolved.len(), 2, "{reply}");
+    let mut focus = resolved[0].clone();
+    let field = focus.as_object_mut().unwrap().remove("field").unwrap();
+    assert_eq!(
+        focus,
+        json!({ "target": "focus", "matches": 1, "ref": "e1", "backendNodeId": 3,
+            "role": "textbox", "name": "Field 3", "states": {},
+            "box": { "x": 10.0, "y": 120.0, "width": 200.0, "height": 30.0 },
+            "effect": { "inputType": "text" } })
+    );
+    assert_eq!(field["backendNodeId"], 3, "{field}");
+    assert_eq!(field["origin"], "https://example.test", "{field}");
+    assert_eq!(resolved[1], json!({ "target": "pointer", "matches": 0 }));
+    assert_eq!(*devtools.identities.lock().unwrap(), [1]);
+}
+
 fn wait() -> Value {
     step("agent_browser_wait_ms", json!({ "ms": 1 }))
 }
@@ -1278,7 +1325,7 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
     assert_eq!(data["driverArtifactDigest"], DIGEST);
     assert_eq!(
         data["features"],
-        json!(["motion", "credential", "fieldState"])
+        json!(["motion", "credential", "fieldState", "inputTargets"])
     );
     assert_eq!(data["excludedOps"], json!(["agent_browser_run_playwright"]));
     assert_eq!(
@@ -1297,7 +1344,7 @@ async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transp
     let (_conversation, reply) = Host::hello(&endpoint_role(false), &browser, json!({})).await;
     assert_eq!(
         reply["data"]["features"],
-        json!(["motion", "credential", "fieldState"]),
+        json!(["motion", "credential", "fieldState", "inputTargets"]),
         "{reply}"
     );
     let (_host, reply) = Host::hello(
@@ -1312,6 +1359,7 @@ async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transp
             "motion",
             "credential",
             "fieldState",
+            "inputTargets",
             "profile",
             "browser-program-relay-v1"
         ]),

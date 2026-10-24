@@ -4,6 +4,7 @@
 //! the channel's own rules: the operations it excludes, and the
 //! preconditions a judged step must carry.
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::ceiling::{key_interaction, Ceiling, Credential, Interaction};
@@ -32,7 +33,7 @@ pub(crate) struct Judged {
     pub(crate) ceiling: Ceiling,
 }
 
-/// The element a judged step acts on.
+/// The element a judged step acts on, and what a `resolve` entry names.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Target {
     /// The node its `selector` resolves to (a CSS or XPath selector, or a ref).
@@ -41,6 +42,40 @@ pub(crate) enum Target {
     Focus,
     /// The node under the pointer: a button pressed or released in place.
     Pointer,
+}
+
+impl Target {
+    /// An input target's name, as its `resolve` entry and its resolution
+    /// give it (`{"target": "focus"}`); a selector has none.
+    pub(crate) fn input(&self) -> Option<&'static str> {
+        match self {
+            Target::Selector(_) => None,
+            Target::Focus => Some("focus"),
+            Target::Pointer => Some("pointer"),
+        }
+    }
+}
+
+/// A `resolve` entry: a string is a selector, and an object whose one
+/// member `target` names an input target is that target. Anything else
+/// refuses its frame.
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entry = Value::deserialize(deserializer)?;
+        if let Value::String(selector) = entry {
+            return Ok(Target::Selector(selector));
+        }
+        let named = entry
+            .as_object()
+            .filter(|members| members.len() == 1)
+            .and_then(|members| members.get("target")?.as_str());
+        [Target::Focus, Target::Pointer]
+            .into_iter()
+            .find(|input| input.input() == named)
+            .ok_or_else(|| {
+                serde::de::Error::custom("A resolve entry is a selector or an input target.")
+            })
+    }
 }
 
 /// A step refused before any step ran: which, and why.
