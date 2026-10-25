@@ -781,6 +781,10 @@ async fn handle_ws_client(
     let mut last_sent: Option<Instant> = None;
     // Only sequence and byte counts are retained here, never another payload
     // queue. Undelivered whole frames still replace one another in the watch.
+    // A frame stays owed until an acknowledgement releases it. The credit is
+    // forgotten only where the viewer and any relay between forget it too: at
+    // the video `started` this writer sends, after which the viewer
+    // acknowledges no frame, and when the viewer leaves ack pacing.
     let mut in_flight = InFlightFrames::default();
     let mut byte_blocked = false;
     let mut delivered_seq: Option<u64> = None;
@@ -832,7 +836,8 @@ async fn handle_ws_client(
             .set_rate(video.as_ref().and_then(VideoTrack::link_rate), now);
         // The viewer is served video while its track holds a subscription,
         // frames otherwise. Frames resume whole: nothing sent before the video
-        // is a base, and nothing in flight is awaited.
+        // is a base. What is still in flight stays owed: a subscription can
+        // end before its `started`.
         let serving_video = video.as_ref().is_some_and(VideoTrack::serving);
         let audience = if serving_video {
             Audience::Video
@@ -841,7 +846,6 @@ async fn handle_ws_client(
         };
         if seat.serve(audience) {
             framed = !serving_video;
-            in_flight.clear();
             byte_blocked = false;
             delivered_seq = None;
             pending_frame = false;
@@ -947,7 +951,9 @@ async fn handle_ws_client(
                 let fresh = track.current(config_rx.borrow().video_demand)
                     && !video_display.has_changed().unwrap_or(true);
                 let (records, message) = track.deliver(delivery, fresh);
+                let started = records.iter().any(|record| record["state"] == "started");
                 if !send_records(&mut ws_tx, records).await { break; }
+                if started { in_flight.clear(); }
                 let fresh = track.current(config_rx.borrow().video_demand)
                     && !video_display.has_changed().unwrap_or(true);
                 if let Some(message) = message.filter(|_| fresh) {
