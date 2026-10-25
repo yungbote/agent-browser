@@ -783,8 +783,8 @@ async fn handle_ws_client(
     // queue. Undelivered whole frames still replace one another in the watch.
     // A frame stays owed until an acknowledgement releases it. The credit is
     // forgotten only where the viewer and any relay between forget it too: at
-    // the video `started` this writer sends, after which the viewer
-    // acknowledges no frame, and when the viewer leaves ack pacing.
+    // the video `started` this writer sends, after which no acknowledgement of
+    // an earlier frame counts, and when the viewer leaves ack pacing.
     let mut in_flight = InFlightFrames::default();
     let mut byte_blocked = false;
     let mut delivered_seq: Option<u64> = None;
