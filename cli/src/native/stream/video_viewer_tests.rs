@@ -1,19 +1,23 @@
 //! A viewer on the stream's WebSocket negotiates video, is sent units instead
 //! of frames while subscribed, and returns to frames, whole, when it stops.
+//! A paced viewer acknowledges frames until `started`, so the frames in
+//! flight stay owed across a subscription that ends before its first unit.
 //! The display is played by the test: frames on its frame channel, pictures
 //! through the picture channel's fake with the real encoder.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::video::testing::{FakeScreen, RED};
-use super::{IdleActivity, StreamServer};
+use super::video::testing::{Change, FakeScreen, RED};
+use super::{FrameMetadata, IdleActivity, StreamServer};
+use crate::native::display::pictures::fake::FakeHelper;
 use crate::native::display::{DisplayClient, TestPictures};
 use crate::native::video::{encodes, VideoCodec};
 
@@ -29,14 +33,23 @@ enum Received {
 }
 
 async fn receive(viewer: &mut Viewer) -> Received {
+    receive_until(viewer, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("a message")
+}
+
+/// What arrives on the viewer's socket before `deadline`, if anything.
+async fn receive_until(viewer: &mut Viewer, deadline: Instant) -> Option<Received> {
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(5), viewer.next())
+        let message = tokio::time::timeout_at(deadline, viewer.next())
             .await
-            .expect("a message")
+            .ok()?
             .expect("an open socket")
             .unwrap();
         match message {
-            Message::Text(text) => return Received::Record(serde_json::from_str(&text).unwrap()),
+            Message::Text(text) => {
+                return Some(Received::Record(serde_json::from_str(&text).unwrap()))
+            }
             Message::Binary(bytes) => {
                 let end = 4 + u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
                 let header: Value = serde_json::from_slice(&bytes[4..end]).unwrap();
@@ -49,7 +62,7 @@ async fn receive(viewer: &mut Viewer) -> Received {
                         Some((bytes.len() - end) as u64)
                     );
                 }
-                return Received::Binary(header);
+                return Some(Received::Binary(header));
             }
             _ => continue,
         }
@@ -255,4 +268,231 @@ async fn a_video_viewer_is_sent_units_instead_of_frames_and_returns_to_frames_wh
         "frames are captured again"
     );
     server.shutdown().await;
+}
+
+/// The paced viewer's frame window (`frameWindow`), which the edge's window
+/// mirrors.
+const WINDOW: usize = 8;
+
+/// How long without a frame means the producer holds the next one.
+const HELD: Duration = Duration::from_secs(1);
+
+/// The next frame's sequence, if one arrives before `deadline`; a unit is a
+/// failure.
+async fn frame_until(viewer: &mut Viewer, deadline: Instant) -> Option<u64> {
+    loop {
+        match receive_until(viewer, deadline).await? {
+            Received::Binary(header) if header["type"] == "frame" => {
+                return Some(header["seq"].as_u64().expect("a frame's sequence"))
+            }
+            Received::Binary(header) => panic!("a unit while served frames: {header}"),
+            Received::Record(_) => continue,
+        }
+    }
+}
+
+/// The frames the producer's credit lets through: a new frame is published
+/// each time the last one arrived, until the producer holds one.
+async fn frames_until_held(server: &StreamServer, viewer: &mut Viewer) -> Vec<u64> {
+    let mut sent = Vec::new();
+    loop {
+        server.broadcast_screencast_frame("AA==", &FrameMetadata::default());
+        match frame_until(viewer, Instant::now() + HELD).await {
+            Some(seq) => sent.push(seq),
+            None => return sent,
+        }
+    }
+}
+
+/// The next video record. Units may precede it; a frame may not, since no
+/// frame is sent while a subscription is served.
+async fn video_record_while_served(viewer: &mut Viewer) -> Value {
+    loop {
+        match receive(viewer).await {
+            Received::Record(record) if record["type"] == "video" => return record,
+            Received::Binary(header) if header["type"] == "frame" => {
+                panic!("a frame while served video: {header}")
+            }
+            _ => continue,
+        }
+    }
+}
+
+/// Asks for video and waits until the subscription asks its helper for a
+/// picture: the producer serves the viewer video from then on.
+async fn subscribe(viewer: &mut Viewer, pictures: &mpsc::Receiver<Value>) {
+    send(
+        viewer,
+        json!({"type":"video","enabled":true,"generation":1}),
+    )
+    .await;
+    tokio::task::block_in_place(|| pictures.recv_timeout(Duration::from_secs(5)))
+        .expect("the subscription asks for a picture");
+}
+
+/// A paced video viewer of a stream whose display serves frames, with the
+/// frames delivered to it and not acknowledged.
+struct Owing {
+    server: StreamServer,
+    viewer: Viewer,
+    /// Oldest first.
+    owed: Vec<u64>,
+    _control: tokio::net::UnixStream,
+}
+
+impl Owing {
+    /// The viewer, owing three frames or more, and the display's picture
+    /// helper, which nothing has asked for a picture yet.
+    async fn connect() -> (Self, FakeHelper) {
+        let TestPictures {
+            display,
+            control,
+            frames,
+            helper,
+        } = DisplayClient::test_pictures();
+        serve_frames(frames, Arc::new(AtomicUsize::new(0)));
+        let (server, _) = StreamServer::start_without_client(
+            0,
+            "owed-frames".into(),
+            true,
+            Arc::new(IdleActivity::new()),
+        )
+        .await
+        .unwrap();
+        server.set_display(Some(display)).await;
+        let (mut viewer, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{}/?frames=binary&patches=1&cursor=viewer&visible=crop&video=av1,av1-444&pacing=ack&frameWindow={WINDOW}",
+            server.port()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            video_record(&mut viewer).await,
+            json!({"type":"video","state":"available","codec":"av1-444"})
+        );
+        // The display's whole frame for a new viewer, two more, and any
+        // other already on its way.
+        let mut owed = Vec::new();
+        while owed.len() < 3 {
+            if !owed.is_empty() {
+                server.broadcast_screencast_frame("AA==", &FrameMetadata::default());
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            owed.push(frame_until(&mut viewer, deadline).await.expect("a frame"));
+        }
+        while let Some(seq) = frame_until(&mut viewer, Instant::now() + HELD).await {
+            owed.push(seq);
+        }
+        let owing = Self {
+            server,
+            viewer,
+            owed,
+            _control: control,
+        };
+        (owing, helper)
+    }
+
+    /// After a subscription that ended before its first unit: frames resume
+    /// on the credit the frames in flight leave (the edge's window holds
+    /// them too), and a cumulative acknowledgement releases them.
+    async fn resume_owing(mut self) {
+        let resumed = frames_until_held(&self.server, &mut self.viewer).await;
+        assert_eq!(
+            resumed.len(),
+            WINDOW - self.owed.len(),
+            "frames {:?} were in flight when the viewer subscribed, then {resumed:?} were sent",
+            self.owed
+        );
+        let newest = resumed.last().or(self.owed.last()).copied();
+        send(&mut self.viewer, json!({"type":"ack","seq":newest})).await;
+        assert!(
+            !frames_until_held(&self.server, &mut self.viewer)
+                .await
+                .is_empty(),
+            "the acknowledgement of the newest frame releases every frame in flight"
+        );
+        self.server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_in_flight_stay_owed_when_the_viewer_stops_video_before_its_first_unit() {
+    if !encodes(VideoCodec::Av1Full) {
+        eprintln!("libaom.so.3 is absent: no encoder to serve video with");
+        return;
+    }
+    let (mut owing, mut helper) = Owing::connect().await;
+    // The helper answers no picture: the subscription has no first unit.
+    let (asked, pictures) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(request) = helper.next_request() {
+            if asked.send(request).is_err() {
+                return;
+            }
+        }
+    });
+    subscribe(&mut owing.viewer, &pictures).await;
+    send(
+        &mut owing.viewer,
+        json!({"type":"video","enabled":false,"generation":2}),
+    )
+    .await;
+    assert_eq!(
+        video_record_while_served(&mut owing.viewer).await,
+        json!({"type":"video","state":"stopped","codec":"av1-444","generation":2})
+    );
+    owing.resume_owing().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_in_flight_stay_owed_when_the_producer_ends_video_before_its_first_unit() {
+    if !encodes(VideoCodec::Av1Full) {
+        eprintln!("libaom.so.3 is absent: no encoder to serve video with");
+        return;
+    }
+    let (mut owing, helper) = Owing::connect().await;
+    // The helper's first answer contradicts itself, which ends every
+    // subscription before any unit.
+    let screen = FakeScreen::new(helper);
+    screen.changes.send(Change::Break).unwrap();
+    subscribe(&mut owing.viewer, &screen.requests).await;
+    assert_eq!(
+        video_record_while_served(&mut owing.viewer).await,
+        json!({"type":"video","state":"unavailable","codec":"av1-444","generation":1})
+    );
+    owing.resume_owing().await;
+}
+
+/// The viewer stops acknowledging frames at `started`, and the edge's
+/// window stops awaiting them there: frames resume on the whole window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_in_flight_are_forgotten_at_started() {
+    if !encodes(VideoCodec::Av1Full) {
+        eprintln!("libaom.so.3 is absent: no encoder to serve video with");
+        return;
+    }
+    let (mut owing, helper) = Owing::connect().await;
+    let screen = FakeScreen::new(helper);
+    subscribe(&mut owing.viewer, &screen.requests).await;
+    let started = video_record_while_served(&mut owing.viewer).await;
+    assert_eq!(started["state"], "started", "{started}");
+    let first = video_unit(&mut owing.viewer).await;
+    assert_eq!(first["streamId"], started["streamId"]);
+    send(
+        &mut owing.viewer,
+        json!({"type":"video","enabled":false,"generation":2}),
+    )
+    .await;
+    assert_eq!(
+        video_record_while_served(&mut owing.viewer).await,
+        json!({"type":"video","state":"stopped","codec":"av1-444","generation":2})
+    );
+    let resumed = frames_until_held(&owing.server, &mut owing.viewer).await;
+    assert_eq!(
+        resumed.len(),
+        WINDOW,
+        "frames {:?} were in flight at started, then {resumed:?} were sent",
+        owing.owed
+    );
+    owing.server.shutdown().await;
 }
