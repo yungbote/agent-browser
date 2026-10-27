@@ -9,7 +9,7 @@
 //! await. It is bounded, and an entry it no longer holds answers `unknown`,
 //! an answer that can never change.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::frame::{ActionId, ChannelId, FrameId, Owner};
+use super::holder::{Holder, HostGeneration, Phase, Status as HolderStatus};
 
 /// Frames whose outcome the ledger holds, oldest evicted first.
 pub(crate) const ENTRIES: usize = 256;
@@ -44,6 +45,42 @@ struct State {
     stopped: VecDeque<ChannelId>,
     fences: HashMap<ActionId, Fence>,
     clock: u64,
+    host: Option<Host>,
+}
+
+struct Host {
+    identity: HostGeneration,
+    current: Option<HolderAdmission>,
+}
+
+struct HolderAdmission {
+    holder: Holder,
+    draining: bool,
+    clean: bool,
+    /// Includes active serves until their complete work and cleanup return.
+    channels: HashSet<ChannelId>,
+    error: Option<String>,
+}
+
+impl Host {
+    fn status(&self) -> HolderStatus {
+        let current = self.current.as_ref();
+        HolderStatus {
+            host: self.identity.clone(),
+            holder: current.map(|current| current.holder.clone()),
+            phase: current.map(|current| {
+                if !current.draining {
+                    Phase::Active
+                } else if current.clean && current.error.is_none() {
+                    Phase::Clean
+                } else {
+                    Phase::Draining
+                }
+            }),
+            pending_channels: current.map_or(0, |current| current.channels.len()),
+            error: current.and_then(|current| current.error.clone()),
+        }
+    }
 }
 
 struct Entry {
@@ -160,6 +197,172 @@ impl Default for Ledger {
 }
 
 impl Ledger {
+    pub(crate) fn for_host(identity: HostGeneration) -> Self {
+        let ledger = Self::default();
+        ledger.update(|state| {
+            state.host = Some(Host {
+                identity,
+                current: None,
+            })
+        });
+        ledger
+    }
+
+    pub(crate) fn holder_status(
+        &self,
+        identity: &HostGeneration,
+    ) -> Result<HolderStatus, &'static str> {
+        self.read(|state| match &state.host {
+            Some(host) if host.identity == *identity => Ok(host.status()),
+            _ => Err("This is not the lifecycle-bound Host generation."),
+        })
+    }
+
+    /// A private lifecycle operation, never a side effect of a hello. One
+    /// clean predecessor CAS replaces an unbounded retired-holder registry.
+    pub(crate) fn activate_holder(
+        &self,
+        identity: &HostGeneration,
+        holder: &Holder,
+        previous: Option<&str>,
+    ) -> Result<HolderStatus, &'static str> {
+        holder.validate()?;
+        self.update(|state| {
+            let host = state
+                .host
+                .as_mut()
+                .filter(|host| host.identity == *identity)
+                .ok_or("This is not the lifecycle-bound Host generation.")?;
+            if holder.window_ref != host.identity.window_ref {
+                return Err("The holder belongs to another Host window.");
+            }
+            if let Some(current) = &host.current {
+                if current.holder == *holder {
+                    return Ok(host.status()); // Never reopen admission on retry.
+                }
+                if current.holder.id == holder.id
+                    || !current.draining
+                    || !current.clean
+                    || !current.channels.is_empty()
+                    || current.error.is_some()
+                    || previous != Some(current.holder.id.as_str())
+                {
+                    return Err("The exact predecessor holder has not been proved clean.");
+                }
+            } else if previous.is_some() {
+                return Err("The first holder has no predecessor.");
+            }
+            host.current = Some(HolderAdmission {
+                holder: holder.clone(),
+                draining: false,
+                clean: false,
+                channels: HashSet::new(),
+                error: None,
+            });
+            Ok(host.status())
+        })
+    }
+
+    pub(crate) async fn quiesce_holder(
+        &self,
+        identity: &HostGeneration,
+        holder: &Holder,
+    ) -> Result<HolderStatus, &'static str> {
+        let mut changed = self.changed.subscribe();
+        self.update(|state| {
+            let host = state
+                .host
+                .as_mut()
+                .filter(|host| host.identity == *identity)
+                .ok_or("This is not the lifecycle-bound Host generation.")?;
+            let current = host
+                .current
+                .as_mut()
+                .filter(|current| current.holder == *holder)
+                .ok_or("This is not the lifecycle-activated holder.")?;
+            current.draining = true;
+            let channels: Vec<_> = current.channels.iter().copied().collect();
+            for channel in channels {
+                state.stop(channel);
+            }
+            Ok::<(), &'static str>(())
+        })?;
+        loop {
+            let status = self.holder_status(identity)?;
+            if status.holder.as_ref() != Some(holder) {
+                return Err("The requested holder is no longer current.");
+            }
+            if status.pending_channels == 0 || status.error.is_some() {
+                return Ok(status);
+            }
+            changed
+                .changed()
+                .await
+                .map_err(|_| "The native holder ledger became unavailable.")?;
+        }
+    }
+
+    pub(crate) fn cleaned_holder(
+        &self,
+        identity: &HostGeneration,
+        holder: &Holder,
+    ) -> Result<HolderStatus, &'static str> {
+        self.update(|state| {
+            let host = state
+                .host
+                .as_mut()
+                .filter(|host| host.identity == *identity)
+                .ok_or("This is not the lifecycle-bound Host generation.")?;
+            let current = host
+                .current
+                .as_mut()
+                .filter(|current| current.holder == *holder)
+                .ok_or("This is not the lifecycle-activated holder.")?;
+            if !current.draining || !current.channels.is_empty() || current.error.is_some() {
+                return Err("Native holder cleanup has not completed successfully.");
+            }
+            current.clean = true;
+            Ok(host.status())
+        })
+    }
+
+    /// Wake a serve at the lifecycle fence, including an otherwise idle
+    /// socket. Action fencing still retains its ordinary recovery protocol.
+    pub(crate) async fn holder_stopped(&self, channel: Option<ChannelId>) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            if self.read(|state| {
+                state
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.current.as_ref())
+                    .is_some_and(|current| {
+                        current.draining
+                            && channel.is_some_and(|channel| current.channels.contains(&channel))
+                    })
+            }) {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn finished_channel(&self, channel: ChannelId, outcome: Result<(), String>) {
+        self.update(|state| {
+            if let Some(current) = state.host.as_mut().and_then(|host| host.current.as_mut()) {
+                if current.channels.remove(&channel) {
+                    if outcome.is_err() {
+                        current.error = Some(
+                            "Native channel or Program cleanup did not settle successfully.".into(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let result = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -181,9 +384,29 @@ impl Ledger {
     /// makes a fresh one for every open, and the ledger's key must not mix
     /// two connections' frames.
     pub(crate) fn open(&self, channel: ChannelId) -> bool {
+        self.open_bound(channel, None)
+    }
+
+    pub(crate) fn open_bound(&self, channel: ChannelId, holder: Option<&Holder>) -> bool {
         self.update(|state| {
             if state.channels.contains_key(&channel) {
                 return false;
+            }
+            match state.host.as_mut() {
+                Some(host) => {
+                    let Some(current) = host.current.as_mut() else {
+                        return false;
+                    };
+                    if current.draining
+                        || current.error.is_some()
+                        || holder != Some(&current.holder)
+                    {
+                        return false;
+                    }
+                    current.channels.insert(channel);
+                }
+                None if holder.is_some() => return false,
+                None => {}
             }
             state.channels.insert(
                 channel,
@@ -221,6 +444,13 @@ impl Ledger {
     /// channel that carried the Action under an older one.
     pub(crate) fn register(&self, channel: ChannelId, owner: Owner) -> Result<(), Fenced> {
         self.update(|state| {
+            if state
+                .channels
+                .get(&channel)
+                .is_none_or(|channel| channel.stopped)
+            {
+                return Err(Fenced);
+            }
             let now = state.clock;
             let raised = match state.fences.get_mut(&owner.action) {
                 Some(fence) if owner.generation < fence.generation => {

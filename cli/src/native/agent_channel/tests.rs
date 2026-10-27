@@ -55,6 +55,7 @@ struct Scripted {
     go: Notify,
     /// Each channel told it ended, with how many steps had run by then.
     ended: StdMutex<Vec<(String, usize)>>,
+    cleanup_fails: bool,
 }
 
 impl Scripted {
@@ -196,13 +197,291 @@ impl Browser for Scripted {
         self.custody_closed.notify_one();
     }
 
-    async fn end(&self, channel: ChannelId) {
+    async fn holder_clear(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    async fn end(&self, channel: ChannelId) -> Result<(), String> {
         let ran = self.ran.lock().unwrap().len();
         self.ended.lock().unwrap().push((channel.to_string(), ran));
+        if self.cleanup_fails {
+            Err("fixture cleanup failure".into())
+        } else {
+            Ok(())
+        }
     }
 }
 
 const DIGEST: &str = "sha256:540f433f3536f8432ca701d0bfea8b176fc630ca2120ff7ac22ac1082621c4a8";
+
+fn holder_fixture() -> (holder::HostGeneration, holder::Holder) {
+    let window_ref = format!("browser-view:bh-{CHANNEL_A}:native-view");
+    (
+        holder::HostGeneration {
+            id: CHANNEL_A.into(),
+            tenant_id: CHANNEL_B.into(),
+            profile_id: CHANNEL_C.into(),
+            generation: "9223372036854775807".into(),
+            authority_epoch: "9007199254740993".into(),
+            window_ref: window_ref.clone(),
+        },
+        holder::Holder {
+            id: ACTION.into(),
+            user_id: CHANNEL_B.into(),
+            run_id: CHANNEL_C.into(),
+            grant_id: CHANNEL_A.into(),
+            window_ref,
+        },
+    )
+}
+
+fn holder_endpoint(host: &holder::HostGeneration) -> Arc<Endpoint> {
+    let endpoint = Endpoint::for_host(
+        Identity {
+            namespace: DaemonNamespace::started_in(host.profile_id.replace('-', "")),
+            session: "browser".into(),
+            require_sandbox: true,
+            browser_host: true,
+        },
+        host.clone(),
+    )
+    .unwrap();
+    let _ = endpoint.artifact.value.set(Ok(DIGEST.into()));
+    Arc::new(endpoint)
+}
+
+fn holder_hello(
+    channel: &str,
+    host: &holder::HostGeneration,
+    holder: &holder::Holder,
+    action: &str,
+) -> Value {
+    hello(
+        channel,
+        json!({"actionId":action,"ownerGeneration":"1", "binding":{"version":1,"namespace":host.profile_id.replace('-', ""),"session":"browser","requireSandbox":true,"browserHost":true,"holder":holder}}),
+    )
+}
+
+#[tokio::test]
+async fn holder_quiescence_stops_different_actions_and_waits_for_actual_work() {
+    let (host, holder) = holder_fixture();
+    let endpoint = holder_endpoint(&host);
+    let browser = Arc::new(Scripted::default());
+    assert_eq!(
+        endpoint
+            .activate_holder(&host, &holder, None)
+            .unwrap()
+            .phase,
+        Some(holder::Phase::Active)
+    );
+    let (_directory, path) = directory();
+    let mut channels = Vec::new();
+    for (channel, action) in [(CHANNEL_A, ACTION), (CHANNEL_B, CHANNEL_C)] {
+        let mut connection = Host::open(
+            &endpoint,
+            &browser,
+            holder_hello(channel, &host, &holder, action),
+        )
+        .await;
+        assert_eq!(connection.reply().await["success"], true);
+        let mut frame = sequence(
+            2,
+            "1",
+            json!([step("agent_browser_wait_ms", json!({"ms":1})), title()]),
+            &path,
+        );
+        frame["actionId"] = json!(action);
+        connection.send(frame).await;
+        tokio::time::timeout(Duration::from_secs(5), browser.started.notified())
+            .await
+            .unwrap();
+        channels.push(connection);
+    }
+    let draining = {
+        let (endpoint, host, holder, browser) = (
+            endpoint.clone(),
+            host.clone(),
+            holder.clone(),
+            browser.clone(),
+        );
+        tokio::spawn(async move {
+            endpoint
+                .quiesce_holder(&host, &holder, browser.as_ref())
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), browser.custody_closed.notified())
+        .await
+        .unwrap();
+    let status = endpoint.holder_status(&host).unwrap();
+    assert_eq!(status.phase, Some(holder::Phase::Draining));
+    assert_eq!(status.pending_channels, 2);
+    assert!(!draining.is_finished());
+    assert_eq!(
+        endpoint
+            .activate_holder(&host, &holder, None)
+            .unwrap()
+            .phase,
+        Some(holder::Phase::Draining)
+    );
+    let mut successor = holder.clone();
+    successor.id = CHANNEL_C.into();
+    successor.run_id = CHANNEL_B.into();
+    assert!(endpoint
+        .activate_holder(&host, &successor, Some(&holder.id))
+        .is_err());
+    let mut late = Host::open(
+        &endpoint,
+        &browser,
+        holder_hello(CHANNEL_C, &host, &holder, ACTION),
+    )
+    .await;
+    assert_eq!(
+        late.reply().await["success"],
+        false,
+        "old holder cannot open another channel during drain"
+    );
+    late.writer.shutdown().await.unwrap();
+    drop(late.writer);
+    late.served.await.unwrap();
+    browser.go.notify_waiters();
+    let clean = tokio::time::timeout(Duration::from_secs(5), draining)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(clean.phase, Some(holder::Phase::Clean));
+    assert_eq!(clean.host, host);
+    assert_eq!(clean.holder, Some(holder.clone()));
+    assert_eq!(
+        browser.ran(),
+        vec!["agent_browser_wait_ms", "agent_browser_wait_ms"],
+        "neither queued step starts after the holder fence"
+    );
+    assert_eq!(browser.ended().len(), 2);
+    for channel in channels {
+        channel.served.await.unwrap();
+    }
+    assert_eq!(
+        endpoint
+            .quiesce_holder(&host, &holder, browser.as_ref())
+            .await
+            .unwrap(),
+        clean,
+        "lost acknowledgement is recoverable by exact replay"
+    );
+    assert!(endpoint.activate_holder(&host, &successor, None).is_err());
+    assert_eq!(
+        endpoint
+            .activate_holder(&host, &successor, Some(&holder.id))
+            .unwrap()
+            .holder,
+        Some(successor.clone())
+    );
+    assert!(
+        endpoint.activate_holder(&host, &holder, None).is_err(),
+        "delayed activation A after B must not reopen A"
+    );
+    assert!(endpoint
+        .quiesce_holder(&host, &holder, browser.as_ref())
+        .await
+        .is_err());
+    let mut stale = host.clone();
+    stale.generation = "1".into();
+    assert!(endpoint.holder_status(&stale).is_err());
+    assert!(endpoint
+        .activate_holder(&stale, &successor, Some(&holder.id))
+        .is_err());
+}
+
+#[tokio::test]
+async fn holder_cleanup_failure_is_retained_and_never_reopens_on_retry() {
+    let (host, holder) = holder_fixture();
+    let endpoint = holder_endpoint(&host);
+    let browser = Arc::new(Scripted {
+        cleanup_fails: true,
+        ..Default::default()
+    });
+    endpoint.activate_holder(&host, &holder, None).unwrap();
+    let mut channel = Host::open(
+        &endpoint,
+        &browser,
+        holder_hello(CHANNEL_A, &host, &holder, ACTION),
+    )
+    .await;
+    assert_eq!(channel.reply().await["success"], true);
+    let failed = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.quiesce_holder(&host, &holder, browser.as_ref()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(failed.phase, Some(holder::Phase::Draining));
+    assert!(failed.error.is_some());
+    assert_eq!(
+        endpoint
+            .quiesce_holder(&host, &holder, browser.as_ref())
+            .await
+            .unwrap(),
+        failed
+    );
+    assert_eq!(
+        endpoint.activate_holder(&host, &holder, None).unwrap(),
+        failed
+    );
+    let mut successor = holder.clone();
+    successor.id = CHANNEL_C.into();
+    assert!(endpoint
+        .activate_holder(&host, &successor, Some(&holder.id))
+        .is_err());
+    channel.served.await.unwrap();
+}
+
+#[tokio::test]
+async fn holder_coordinates_do_not_mint_lifecycle_authority_on_public_wire() {
+    let (host, holder) = holder_fixture();
+    let endpoint = holder_endpoint(&host);
+    let browser = Arc::new(Scripted::default());
+    let mut channel = Host::open(
+        &endpoint,
+        &browser,
+        holder_hello(CHANNEL_A, &host, &holder, ACTION),
+    )
+    .await;
+    assert_eq!(
+        channel.reply().await["success"],
+        false,
+        "hello must not activate a claimed Run"
+    );
+    channel.writer.shutdown().await.unwrap();
+    drop(channel.writer);
+    channel.served.await.unwrap();
+    for kind in ["holder.activate", "holder.quiesce", "holder.status"] {
+        assert!(Frame::parse(
+            &json!({"action":super::ACTION,"type":kind,"id":1,"host":host,"holder":holder,"trusted":true})
+        )
+        .is_err());
+    }
+    endpoint.activate_holder(&host, &holder, None).unwrap();
+    let mut forged = holder.clone();
+    forged.run_id = CHANNEL_B.into();
+    let mut channel = Host::open(
+        &endpoint,
+        &browser,
+        holder_hello(CHANNEL_B, &host, &forged, ACTION),
+    )
+    .await;
+    assert_eq!(
+        channel.reply().await["success"],
+        false,
+        "another Run cannot use the activated holder id"
+    );
+    channel.writer.shutdown().await.unwrap();
+    drop(channel.writer);
+    channel.served.await.unwrap();
+    assert!(browser.ran().is_empty());
+}
 
 fn endpoint() -> Arc<Endpoint> {
     endpoint_role(false)
@@ -2048,4 +2327,439 @@ async fn channel_eof_fences_custody_before_the_running_step_settles() {
         fenced.is_ok(),
         "custody authority must end on EOF while ordinary input still settles"
     );
+}
+
+/// Trusted lifecycle injection proves native mechanics; it does not prove
+/// production boot/IPC authentication, which is a separate release gate.
+#[test]
+#[ignore = "requires the qualified native Chrome image and display helper"]
+fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
+    crate::test_utils::e2e(|| async {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let (host, holder) = holder_fixture();
+        let (_directory, path) = directory();
+        let env = crate::test_utils::EnvGuard::new(&[
+            "AGENT_BROWSER_WINDOW_STREAM",
+            "DISPLAY",
+            "AGENT_BROWSER_SESSION",
+            "AGENT_BROWSER_NAMESPACE",
+            "AGENT_BROWSER_SOCKET_DIR",
+            "AGENT_BROWSER_REQUIRE_SANDBOX",
+            "AMBIT_WORKSPACE_ROLE",
+        ]);
+        env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+        env.set("DISPLAY", "");
+        env.set("AGENT_BROWSER_SESSION", "browser");
+        env.set("AGENT_BROWSER_NAMESPACE", &host.profile_id.replace('-', ""));
+        env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
+        env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+        env.set("AMBIT_WORKSPACE_ROLE", "browser_host");
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hold", listener.local_addr().unwrap());
+        let server = {
+            let (reached, release) = (reached.clone(), release.clone());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (reached, release) = (reached.clone(), release.clone());
+                    tokio::spawn(async move {
+                        let mut request = [0; 4096];
+                        let count = stream.read(&mut request).await.unwrap();
+                        if String::from_utf8_lossy(&request[..count]).starts_with("GET /hold ") {
+                            reached.notify_one();
+                            release.notified().await;
+                        }
+                        let html="<!doctype html><title>Old active settled</title><input><script>window.keys=[];addEventListener('keydown',e=>keys.push('down:'+e.key));addEventListener('keyup',e=>keys.push('up:'+e.key));</script>";
+                        let reply=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",html.len());
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+        let state = Arc::new(tokio::sync::Mutex::new(
+            crate::native::actions::DaemonState::new(),
+        ));
+        let custody = state.lock().await.site_custody.clone();
+        let browser = Arc::new(dispatch::DaemonBrowser::new(state.clone(), custody));
+        let endpoint = holder_endpoint(&host);
+        endpoint.activate_holder(&host, &holder, None).unwrap();
+        let mut a = Host::open(
+            &endpoint,
+            &browser,
+            holder_hello(CHANNEL_A, &host, &holder, ACTION),
+        )
+        .await;
+        assert_eq!(a.reply().await["success"], true);
+        a.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+            .await;
+        assert_eq!(a.reply().await["success"], true);
+        a.send(sequence(
+            3,
+            "1",
+            json!([step(
+                "agent_browser_open",
+                json!({"url":"data:text/html,<title>Initial</title>"})
+            )]),
+            &path,
+        ))
+        .await;
+        let opened = a.reply().await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let mut b = Host::open(
+            &endpoint,
+            &browser,
+            holder_hello(CHANNEL_B, &host, &holder, CHANNEL_C),
+        )
+        .await;
+        assert_eq!(b.reply().await["success"], true);
+        a.send(sequence(
+            4,
+            "1",
+            json!([
+                step("agent_browser_open", json!({"url":url})),
+                step(
+                    "agent_browser_open",
+                    json!({"url":"data:text/html,<title>STALE A</title>"})
+                )
+            ]),
+            &path,
+        ))
+        .await;
+        tokio::time::timeout(Duration::from_secs(20), reached.notified())
+            .await
+            .expect("Chrome reached the controlled navigation barrier");
+        let mut queued = sequence(
+            2,
+            "1",
+            json!([step(
+                "agent_browser_open",
+                json!({"url":"data:text/html,<title>STALE B</title>"})
+            )]),
+            &path,
+        );
+        queued["actionId"] = json!(CHANNEL_C);
+        b.send(queued).await;
+        b.send(json!({"type":"program.status","id":3,"actionId":CHANNEL_C,"ownerGeneration":"1","programId":CHANNEL_A})).await;
+        assert_eq!(
+            b.reply().await["id"],
+            3,
+            "independent metadata proves B's sequence is waiting behind A"
+        );
+        let drain = {
+            let (endpoint, host, holder, browser) = (
+                endpoint.clone(),
+                host.clone(),
+                holder.clone(),
+                browser.clone(),
+            );
+            tokio::spawn(async move {
+                endpoint
+                    .quiesce_holder(&host, &holder, browser.as_ref())
+                    .await
+            })
+        };
+        endpoint
+            .ledger
+            .holder_stopped(Some(ChannelId::parse(CHANNEL_A).unwrap()))
+            .await;
+        let pending = endpoint.holder_status(&host).unwrap();
+        assert_eq!(pending.phase, Some(holder::Phase::Draining));
+        assert_eq!(pending.pending_channels, 2);
+        assert!(!drain.is_finished());
+        let mut next = holder.clone();
+        next.id = CHANNEL_C.into();
+        next.run_id = CHANNEL_B.into();
+        assert!(endpoint
+            .activate_holder(&host, &next, Some(&holder.id))
+            .is_err());
+        release.notify_one();
+        let clean = tokio::time::timeout(Duration::from_secs(20), drain)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(clean.phase, Some(holder::Phase::Clean), "{clean:?}");
+        let old = a.reply().await;
+        let queued = b.reply().await;
+        assert_eq!(
+            old["steps"].as_array().unwrap().len(),
+            1,
+            "old second navigation never starts"
+        );
+        assert_eq!(
+            queued["steps"][0]["result"]["structuredContent"]["response"]["code"], FENCED,
+            "{queued}"
+        );
+        a.served.await.unwrap();
+        b.served.await.unwrap();
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .browser
+                .as_ref()
+                .unwrap()
+                .evaluate("document.title", None)
+                .await
+                .unwrap(),
+            json!("Old active settled")
+        );
+        println!("HR3_BARRIER {}", serde_json::to_string(&clean).unwrap());
+        endpoint
+            .activate_holder(&host, &next, Some(&holder.id))
+            .unwrap();
+        let mut c = Host::open(
+            &endpoint,
+            &browser,
+            holder_hello(CHANNEL_C, &host, &next, ACTION),
+        )
+        .await;
+        assert_eq!(c.reply().await["success"], true);
+        c.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+            .await;
+        assert_eq!(c.reply().await["success"], true);
+        c.send(json!({"type":"program.open","id":3,"actionId":ACTION,"ownerGeneration":"1","programId":CHANNEL_B,"timeoutMs":60000})).await;
+        let program = c.reply().await;
+        assert_eq!(program["success"], true, "{program}");
+        assert!(state.lock().await.playwright_operations.active());
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(program["data"]["endpoint"].as_str().unwrap())
+                .await
+                .unwrap();
+        for (id, method, params) in [
+            (1, "Browser.getVersion", json!({})),
+            (
+                2,
+                "Target.attachToTarget",
+                json!({"targetId":program["data"]["targetId"],"flatten":true}),
+            ),
+        ] {
+            socket
+                .send(Message::Text(
+                    json!({"id":id,"method":method,"params":params}).to_string(),
+                ))
+                .await
+                .unwrap();
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(text) = message {
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    if reply["id"] == id {
+                        assert!(reply.get("error").is_none(), "{reply}");
+                        if id == 2 {
+                            socket.send(Message::Text(json!({"id":3,"method":"Input.dispatchKeyEvent","sessionId":reply["result"]["sessionId"],"params":{"type":"keyDown","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"nativeVirtualKeyCode":16,"modifiers":8}}).to_string())).await.unwrap();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = message {
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                if reply["id"] == 3 {
+                    assert!(reply.get("error").is_none(), "{reply}");
+                    break;
+                }
+            }
+        }
+        let program_clean = tokio::time::timeout(
+            Duration::from_secs(20),
+            endpoint.quiesce_holder(&host, &next, browser.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            program_clean.phase,
+            Some(holder::Phase::Clean),
+            "{program_clean:?}"
+        );
+        c.served.await.unwrap();
+        let held_state = state.lock().await;
+        assert!(
+            !held_state.playwright_operations.active(),
+            "Program operation slot must be released before clean"
+        );
+        let keys = held_state
+            .browser
+            .as_ref()
+            .unwrap()
+            .evaluate("window.keys", None)
+            .await
+            .unwrap();
+        assert!(
+            keys.as_array().unwrap().contains(&json!("down:Shift")),
+            "{keys}"
+        );
+        assert!(
+            keys.as_array().unwrap().contains(&json!("up:Shift")),
+            "held native input must be released before clean: {keys}"
+        );
+        drop(held_state);
+        drop(socket);
+        println!(
+            "HR3_PROGRAM {}",
+            serde_json::to_string(&program_clean).unwrap()
+        );
+        let mut person = next.clone();
+        person.id = CHANNEL_B.into();
+        person.run_id = CHANNEL_A.into();
+        endpoint
+            .activate_holder(&host, &person, Some(&next.id))
+            .unwrap();
+        let control_command = |op: &str, controller: &str| {
+            let mut value = json!({"action":crate::native::browser_control::ACTION,"op":op,"controllerId":controller});
+            if op == "acquire" {
+                value["expiresAt"] = json!(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64
+                        + 20_000
+                );
+            }
+            crate::native::browser_control::ControlRequest::parse(&value).unwrap()
+        };
+        {
+            let held = state.lock().await;
+            let native = held.browser.as_ref().unwrap();
+            held.browser_control
+                .lock()
+                .await
+                .execute(
+                    control_command("acquire", CHANNEL_A),
+                    Some((&native.client, native.active_session_id().unwrap())),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            endpoint
+                .quiesce_holder(&host, &person, browser.as_ref())
+                .await
+                .is_err(),
+            "a person holding the window withholds Clean"
+        );
+        assert_eq!(
+            endpoint.holder_status(&host).unwrap().phase,
+            Some(holder::Phase::Draining)
+        );
+        {
+            let held = state.lock().await;
+            let native = held.browser.as_ref().unwrap();
+            held.browser_control
+                .lock()
+                .await
+                .execute(
+                    control_command("release", CHANNEL_A),
+                    Some((&native.client, native.active_session_id().unwrap())),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            endpoint
+                .quiesce_holder(&host, &person, browser.as_ref())
+                .await
+                .unwrap()
+                .phase,
+            Some(holder::Phase::Clean)
+        );
+        // Known boundary still open: native control has no holder coordinate.
+        // This positive exposure test blocks a release claim until the real
+        // private lifecycle/control admission is bound to the same holder.
+        {
+            let held = state.lock().await;
+            let native = held.browser.as_ref().unwrap();
+            let delayed = held
+                .browser_control
+                .lock()
+                .await
+                .execute(
+                    control_command("acquire", CHANNEL_B),
+                    Some((&native.client, native.active_session_id().unwrap())),
+                )
+                .await;
+            assert!(
+                delayed.is_ok(),
+                "record current unbound delayed control admission, not a claimed fix"
+            );
+            println!("HR3_OPEN_CONTROL_BOUNDARY delayed_control_after_clean_accepted=true release_go=false");
+            held.browser_control
+                .lock()
+                .await
+                .execute(
+                    control_command("release", CHANNEL_B),
+                    Some((&native.client, native.active_session_id().unwrap())),
+                )
+                .await
+                .unwrap();
+            held.browser_control.lock().await.observed();
+        }
+        // A real native CDP disconnect makes cleanup unknown/failed; it must
+        // never become a clean handoff merely because all awaits returned.
+        let mut failed = next.clone();
+        failed.id = CHANNEL_A.into();
+        failed.run_id = CHANNEL_A.into();
+        endpoint
+            .activate_holder(&host, &failed, Some(&person.id))
+            .unwrap();
+        let channel = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c44";
+        let mut d = Host::open(
+            &endpoint,
+            &browser,
+            holder_hello(channel, &host, &failed, ACTION),
+        )
+        .await;
+        assert_eq!(d.reply().await["success"], true);
+        d.send(sequence(2, "1", json!([title()]), &path)).await;
+        let read = d.reply().await;
+        assert_eq!(read["success"], true, "{read}");
+        {
+            let held_state = state.lock().await;
+            let native = held_state.browser.as_ref().unwrap();
+            held_state.browser_control.lock().await.agent_input("input_keyboard",json!({"type":"keyDown","key":"Shift","code":"ShiftLeft","windowsVirtualKeyCode":16,"nativeVirtualKeyCode":16,"modifiers":8}),&native.client,native.active_session_id().unwrap()).await.unwrap();
+            native.client.disconnect();
+        }
+        let refused = tokio::time::timeout(
+            Duration::from_secs(20),
+            endpoint.quiesce_holder(&host, &failed, browser.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refused.phase, Some(holder::Phase::Draining));
+        assert!(refused.error.is_some());
+        d.served.await.unwrap();
+        assert!(endpoint
+            .activate_holder(&host, &holder, Some(&failed.id))
+            .is_err());
+        println!(
+            "HR3_CLEANUP_FAILURE {}",
+            serde_json::to_string(&refused).unwrap()
+        );
+        let _ = Box::pin(crate::native::actions::execute_command(
+            &json!({"action":"close"}),
+            &mut *state.lock().await,
+        ))
+        .await;
+        server.abort();
+        let _ = server.await;
+    });
 }

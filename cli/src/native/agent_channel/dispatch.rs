@@ -470,6 +470,23 @@ impl Browser for DaemonBrowser {
         let asked = Instant::now();
         let mut state = self.state.lock().await;
         let held = Instant::now();
+        // A step may have waited behind another channel's command. The
+        // holder fence must still hold when it actually obtains custody.
+        if !frame.ledger.may_continue(frame.channel) {
+            let (result, succeeded) = tool_result(
+                json!({"success":false,"code":super::FENCED,"error":super::FENCED_MESSAGE}),
+            );
+            return StepRecord {
+                op: step.op.clone(),
+                result,
+                succeeded,
+                landed: None,
+                timing: StepTiming {
+                    queue_us: micros(held - asked),
+                    ..Default::default()
+                },
+            };
+        }
         *self.actor() = Some(frame.channel);
         let mut fence = StepFence {
             channel: frame.channel,
@@ -629,27 +646,39 @@ impl Browser for DaemonBrowser {
 
     async fn channel_closed(&self, channel: ChannelId) {
         self.custody.channel_closed(channel).await;
+        self.programs.stop_channel(channel).await;
     }
 
-    async fn end(&self, channel: ChannelId) {
-        self.programs.end(channel).await;
+    async fn holder_clear(&self) -> Result<(), &'static str> {
+        let state = self.state.lock().await;
+        let control = state.browser_control.lock().await;
+        if state.playwright_operations.active() || control.agent_error().is_some() {
+            return Err("The native window still has active operation or person custody; the holder remains draining.");
+        }
+        Ok(())
+    }
+
+    async fn end(&self, channel: ChannelId) -> Result<(), String> {
+        let programs = self.programs.end(channel).await;
         self.custody.end(channel).await;
         // Custody is held throughout: no step starts while the input its
         // channel left held is settled.
         let state = self.state.lock().await;
         if *self.actor() != Some(channel) {
-            return;
+            return programs;
         }
         *self.actor() = None;
         let Some(client) = state.browser.as_ref().map(|browser| browser.client.clone()) else {
-            return;
+            return programs;
         };
-        let _ = state
+        let input = state
             .browser_control
             .lock()
             .await
             .finish_agent_channel(&client)
-            .await;
+            .await
+            .map_err(|_| "Native channel input cleanup did not settle successfully.".to_owned());
+        programs.and(input)
     }
 }
 
@@ -664,6 +693,60 @@ mod tests {
     use crate::native::site_sessions::{custody::Custody, protocol::Request};
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_step_waiting_for_command_custody_reproves_the_channel_fence() {
+        let state = Arc::new(Mutex::new(DaemonState::new()));
+        let custody = state.lock().await.site_custody.clone();
+        let browser = DaemonBrowser::new(state.clone(), custody);
+        let ledger = Ledger::default();
+        let channel = ChannelId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        assert!(ledger.open(channel));
+        let binding = Binding {
+            namespace: "fixture".into(),
+            session: "browser".into(),
+            require_sandbox: true,
+            browser_host: true,
+            theme: None,
+            holder: None,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let context = FrameContext {
+            channel,
+            ledger: &ledger,
+            owner: None,
+            binding: &binding,
+            directory: directory.path(),
+            received_at: Instant::now(),
+        };
+        let flags =
+            crate::mcp::host_bound::HostFlags::new(Some("fixture"), "browser", None).unwrap();
+        let steps = crate::native::agent_channel::step::prepare(
+            &flags,
+            &[Step {
+                op: "agent_browser_get_title".into(),
+                arguments: json!({}),
+                preconditions: Default::default(),
+            }],
+        )
+        .unwrap();
+        let held = state.lock().await;
+        let waiting = browser.step(&context, &steps[0]);
+        tokio::pin!(waiting);
+        tokio::select! { biased; _=&mut waiting=>panic!("command custody is held"), _=tokio::task::yield_now()=>{} }
+        ledger.end(channel);
+        drop(held);
+        let refused = waiting.await;
+        assert!(!refused.succeeded);
+        assert_eq!(
+            refused.result["structuredContent"]["response"]["code"],
+            super::super::FENCED
+        );
+        assert!(
+            state.lock().await.browser.is_none(),
+            "a fenced queued step must not even launch a browser"
+        );
+    }
 
     #[tokio::test]
     async fn canceling_command_clears_its_native_action_projection() {
@@ -745,7 +828,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(registration["registered"], 1);
-        browser.end(channel).await;
+        browser.end(channel).await.unwrap();
         ledger.end(channel);
         files
             .paths_for(scope, owner, vec![receipt.path.clone()])
@@ -767,9 +850,11 @@ mod tests {
             require_sandbox: false,
             browser_host: true,
             theme: None,
+            holder: None,
         };
         let context = FrameContext {
             channel: later,
+            ledger: &ledger,
             owner: Some(owner),
             binding: &binding,
             directory: temporary.path(),
@@ -862,7 +947,7 @@ mod tests {
         );
         let refused = browser.step(&context, &steps[0]).await;
         assert!(!refused.succeeded);
-        browser.end(later).await;
+        browser.end(later).await.unwrap();
         let closed = Box::pin(crate::native::actions::execute_command(
             &json!({"action":"close"}),
             &mut *state.lock().await,

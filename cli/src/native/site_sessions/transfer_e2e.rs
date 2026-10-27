@@ -1147,8 +1147,9 @@ impl crate::native::agent_channel::Browser for NativeFixture {
     async fn channel_closed(&self, channel: ChannelId) {
         self.custody.channel_closed(channel).await;
     }
-    async fn end(&self, channel: ChannelId) {
+    async fn end(&self, channel: ChannelId) -> Result<(), String> {
         self.custody.end(channel).await;
+        Ok(())
     }
     async fn step(
         &self,

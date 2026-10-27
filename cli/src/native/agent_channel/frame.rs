@@ -101,6 +101,7 @@ pub(crate) struct Binding {
     pub(crate) require_sandbox: bool,
     pub(crate) browser_host: bool,
     pub(crate) theme: Option<Theme>,
+    pub(crate) holder: Option<super::holder::Holder>,
 }
 
 pub(crate) struct Hello {
@@ -327,6 +328,7 @@ struct BindingWire {
     #[serde(default)]
     browser_host: bool,
     theme: Option<Theme>,
+    holder: Option<super::holder::Holder>,
 }
 
 #[derive(Deserialize)]
@@ -346,6 +348,9 @@ impl HelloWire {
                 "This daemon serves agent channel protocol {PROTOCOL} with binding version 1."
             ));
         }
+        if let Some(holder) = &self.binding.holder {
+            holder.validate().map_err(str::to_owned)?;
+        }
         Ok(Hello {
             channel: ChannelId::parse(&self.channel)
                 .ok_or("channel must be a canonical lower-case UUID.")?,
@@ -355,6 +360,7 @@ impl HelloWire {
                 require_sandbox: self.binding.require_sandbox,
                 browser_host: self.binding.browser_host,
                 theme: self.binding.theme,
+                holder: self.binding.holder,
             },
             owner: owner(self.action_id, self.owner_generation)?,
         })
@@ -575,6 +581,7 @@ mod tests {
                 require_sandbox: true,
                 browser_host: false,
                 theme: None,
+                holder: None,
             }
         );
         assert!(greeting.owner.is_none());

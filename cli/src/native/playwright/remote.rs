@@ -50,6 +50,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn end_preserves_failed_or_missing_program_cleanup_evidence() {
+        for outcome in [
+            json!({"state":"closed","nativeInputSettled":false}),
+            json!({"state":"closed","nativeInputSettled":true,"error":"fixture transport cleanup failed"}),
+            json!({"state":"closed"}),
+        ] {
+            let programs = Programs::default();
+            let origin = channel();
+            let (stop, _) = watch::channel(None);
+            let (status, _) = watch::channel(outcome);
+            programs.leases.lock().await.push_back(Arc::new(Lease {
+                program: program(),
+                channel: origin,
+                owner: owner(1),
+                timeout_ms: 1000,
+                selected: None,
+                deadline: Instant::now(),
+                opened: json!({}),
+                stop,
+                status,
+                files: super::super::files::StagedFiles::default(),
+            }));
+            assert!(
+                programs.end(origin).await.is_err(),
+                "closed alone is not a clean receipt"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn transport_requires_the_exact_live_originating_owner_and_lease() {
         let programs = Programs::default();
         let ledger = crate::native::agent_channel::ledger::Ledger::default();
@@ -553,7 +583,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status["endpoint"], opened["endpoint"]);
-        programs.end(relay_channel).await;
+        programs.end(relay_channel).await.unwrap();
         assert!(
             operations.active(),
             "status reproof never adopts or cancels original ownership"
@@ -711,7 +741,7 @@ mod tests {
             )
             .await
             .unwrap();
-        programs.end(origin).await;
+        programs.end(origin).await.unwrap();
         let status = programs
             .request(
                 &state,
@@ -1004,7 +1034,14 @@ impl Programs {
         }
     }
 
-    pub(crate) async fn end(&self, channel: ChannelId) {
+    pub(crate) async fn stop_channel(&self, channel: ChannelId) {
+        let leases = self.leases.lock().await;
+        for lease in leases.iter().filter(|lease| lease.channel == channel) {
+            lease.stop(StopReason::Disconnected);
+        }
+    }
+
+    pub(crate) async fn end(&self, channel: ChannelId) -> Result<(), String> {
         let leases = self.leases.lock().await;
         let owned: Vec<_> = leases
             .iter()
@@ -1012,9 +1049,18 @@ impl Programs {
             .cloned()
             .collect();
         drop(leases);
+        let mut clean = true;
         for lease in owned {
             lease.stop(StopReason::Disconnected);
-            lease.closed().await;
+            let status = lease.closed().await;
+            clean &= status["state"] == "closed"
+                && status["nativeInputSettled"] == true
+                && status.get("error").is_none();
+        }
+        if clean {
+            Ok(())
+        } else {
+            Err("Native Program transport or input cleanup did not settle successfully.".into())
         }
     }
 
