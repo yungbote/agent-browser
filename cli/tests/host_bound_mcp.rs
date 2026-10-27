@@ -260,6 +260,24 @@ fn host_overrides_are_rejected_before_daemon_start() {
     assert_eq!(fs::read_dir(host.path("sockets")).unwrap().count(), 0);
 }
 
+/// A fractional viewport point, a number as the published schema says, is
+/// prepared and sent to the daemon as a whole-pixel one is. With no page
+/// open, the image fence answers both before anything starts a browser.
+#[test]
+fn host_fractional_point_reaches_the_daemon_as_a_whole_pixel_one_does() {
+    let host = Host::new();
+    host.configure(Some(json!({ "targetId": "unopened", "loaderId": "unopened",
+        "pageGeneration": "unopened", "geometrySha256": "sha256:unopened" })));
+    for point in [json!({ "x": 99, "y": 248 }), json!({ "x": 99.5, "y": 248.5 })] {
+        let moved = host.call("agent_browser_mouse_move", point);
+        assert_eq!(
+            moved["structuredContent"]["response"]["code"],
+            "browser_observation_stale",
+            "{moved}"
+        );
+    }
+}
+
 /// The theme operation acts on a running session only: with none it starts
 /// no daemon and captures nothing. The configuration's theme is validated
 /// when the host binding loads.

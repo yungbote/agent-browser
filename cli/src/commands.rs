@@ -5705,6 +5705,92 @@ mod tests {
     }
 
     #[test]
+    fn mouse_move_carries_a_fractional_point_as_its_f64() {
+        let cmd = parse_command(&args("mouse move 99.5 248.5"), &default_flags()).unwrap();
+        assert_eq!(
+            cmd,
+            json!({ "id": cmd["id"], "action": "mousemove", "x": 99.5, "y": 248.5 })
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_passes_fractional_deltas_through() {
+        let cmd = parse_command(&args("mouse wheel 12.5 -3.25"), &default_flags()).unwrap();
+        assert_eq!(
+            cmd,
+            json!({ "id": cmd["id"], "action": "wheel", "deltaX": -3.25, "deltaY": 12.5 })
+        );
+    }
+
+    /// A JSON integer and a JSON float are unequal values that serialize
+    /// differently (`99` and `99.0`), so these equalities pin the bytes a
+    /// whole-pixel point or delta sends, the defaults of an absent one's
+    /// included.
+    #[test]
+    fn mouse_integers_keep_their_integer_bytes() {
+        for (line, mut expected) in [
+            (
+                "mouse move 99 248",
+                json!({ "action": "mousemove", "x": 99, "y": 248 }),
+            ),
+            (
+                "mouse wheel",
+                json!({ "action": "wheel", "deltaX": 0, "deltaY": 100 }),
+            ),
+            (
+                "mouse wheel 50",
+                json!({ "action": "wheel", "deltaX": 0, "deltaY": 50 }),
+            ),
+            (
+                "mouse wheel -50 7",
+                json!({ "action": "wheel", "deltaX": 7, "deltaY": -50 }),
+            ),
+        ] {
+            let cmd = parse_command(&args(line), &default_flags()).unwrap();
+            expected["id"] = cmd["id"].clone();
+            assert_eq!(cmd, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn mouse_move_refuses_a_coordinate_that_is_not_a_finite_number() {
+        for (line, given) in [
+            ("mouse move NaN 1", "NaN"),
+            ("mouse move 1 inf", "inf"),
+            ("mouse move -inf 1", "-inf"),
+            ("mouse move abc 1", "abc"),
+        ] {
+            let error = parse_command(&args(line), &default_flags()).unwrap_err();
+            assert_eq!(
+                error.format(),
+                format!("Not a finite number: {given}\nUsage: agent-browser mouse move <x> <y>"),
+                "{line}"
+            );
+        }
+        assert!(matches!(
+            parse_command(&args("mouse move 1"), &default_flags()).unwrap_err(),
+            ParseError::MissingArguments { .. }
+        ));
+    }
+
+    #[test]
+    fn mouse_wheel_refuses_a_delta_that_is_not_a_finite_number() {
+        for (line, given) in [
+            ("mouse wheel abc", "abc"),
+            ("mouse wheel 50 x", "x"),
+            ("mouse wheel NaN", "NaN"),
+            ("mouse wheel 50 inf", "inf"),
+        ] {
+            let error = parse_command(&args(line), &default_flags()).unwrap_err();
+            assert_eq!(
+                error.format(),
+                format!("Not a finite number: {given}\nUsage: agent-browser mouse wheel <dy> [dx]"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn test_set_media() {
         let cmd = parse_command(&args("set media dark"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "emulatemedia");
