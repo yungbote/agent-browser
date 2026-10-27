@@ -222,58 +222,52 @@ async fn a_presentation_change_completes_the_native_pictures_in_flight_and_the_n
         viewer_id.to_string().parse().unwrap(),
     );
     let (mut viewer, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    loop {
-        let (record, _) = next(&mut viewer).await;
-        if record["type"] == "video" && record["state"] == "available" {
-            break;
-        }
-    }
-    viewer
-        .send(Message::Text(
-            json!({"type":"video","enabled":true,"generation":1}).to_string(),
-        ))
-        .await
-        .unwrap();
-    // Every part is taken as it arrives; its receipts wait until the layout
-    // has applied, so both pictures are still in flight when it does.
-    let mut painter = Painter::default();
-    let mut withheld = Vec::new();
-    let old_stream = loop {
-        let (record, body) = next(&mut viewer).await;
-        if record["type"] == "media" && record["track"] == "video" {
-            assert_eq!(record["offset"], 0);
-            assert!(record["byteLength"].as_u64().unwrap() > 3072);
-            assert!(!body.is_empty() && body.len() <= 1024);
-            withheld.extend(painter.take(&record, &body));
-            break record["streamId"].clone();
-        }
-    };
-    // A secondary B viewer declares no presenter identity and keeps its own
-    // picture in flight across the same layout.
+    // A secondary B viewer declares no presenter identity. Subscribed with
+    // the presenter, it shares its first picture, which both keep in flight
+    // across the same layout.
     let target = format!("ws://127.0.0.1:{}/?frames=binary&cursor=viewer&visible=crop&video=av1-444&videoCapacity=coded&videoFraming=chunks", server.port());
     let (mut secondary, _) = tokio_tungstenite::connect_async(target).await.unwrap();
-    loop {
-        let (record, _) = next(&mut secondary).await;
-        if record["type"] == "video" && record["state"] == "available" {
-            break;
+    for peer in [&mut viewer, &mut secondary] {
+        loop {
+            let (record, _) = next(peer).await;
+            if record["type"] == "video" && record["state"] == "available" {
+                break;
+            }
         }
     }
-    secondary
-        .send(Message::Text(
+    for peer in [&mut viewer, &mut secondary] {
+        peer.send(Message::Text(
             json!({"type":"video","enabled":true,"generation":1}).to_string(),
         ))
         .await
         .unwrap();
-    let mut secondary_painter = Painter::default();
-    let mut secondary_withheld = Vec::new();
-    let old_secondary = loop {
-        let (record, body) = next(&mut secondary).await;
-        if record["type"] == "media" && record["track"] == "video" {
-            assert_eq!(record["offset"], 0);
-            secondary_withheld.extend(secondary_painter.take(&record, &body));
-            break record["streamId"].clone();
+    }
+    // Every part is taken as it arrives; its receipts wait until the layout
+    // has applied, so both pictures are still in flight when it does.
+    let (mut painter, mut withheld) = (Painter::default(), Vec::new());
+    let (mut secondary_painter, mut secondary_withheld) = (Painter::default(), Vec::new());
+    let mut old_streams = Vec::new();
+    for (peer, painter, withheld) in [
+        (&mut viewer, &mut painter, &mut withheld),
+        (
+            &mut secondary,
+            &mut secondary_painter,
+            &mut secondary_withheld,
+        ),
+    ] {
+        loop {
+            let (record, body) = next(peer).await;
+            if record["type"] == "media" && record["track"] == "video" {
+                assert_eq!(record["offset"], 0);
+                assert!(record["byteLength"].as_u64().unwrap() > 3072);
+                assert!(!body.is_empty() && body.len() <= 1024);
+                withheld.extend(painter.take(&record, &body));
+                old_streams.push(record["streamId"].clone());
+                break;
+            }
         }
-    };
+    }
+    let (old_stream, old_secondary) = (old_streams[0].clone(), old_streams[1].clone());
     // No received-prefix or paint ACK exists. The live native writer must
     // still publish records and apply the real in-band presentation request.
     server
@@ -306,6 +300,13 @@ async fn a_presentation_change_completes_the_native_pictures_in_flight_and_the_n
             break;
         }
     }
+    // The receipts go out with the path's rate, as the media edge relays it:
+    // whole 16 KiB parts, so neither viewer falls a second behind the
+    // producer (that begins a new epoch for a reason of its own).
+    let rate = json!({"type":"rate","generation":1,"bitsPerSecond":226_188_078u64,
+        "burstBytes":7_068_377u64});
+    withheld.push(rate.clone());
+    secondary_withheld.push(rate);
     send_all(&mut viewer, withheld).await;
     send_all(&mut secondary, secondary_withheld).await;
     let followed = tokio::time::timeout(Duration::from_secs(10), async {
