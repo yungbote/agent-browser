@@ -185,8 +185,9 @@ const LISTENER_FILE: &str = "port";
 /// Every file a daemon keeps for its session besides its lock: the one it
 /// listens through, the metadata a client reads before it reuses the daemon,
 /// and what the daemon writes while it runs.
-const SESSION_FILES: [&str; 9] = [
+const SESSION_FILES: [&str; 10] = [
     LISTENER_FILE,
+    "lifecycle.sock",
     "pid",
     "version",
     "config",

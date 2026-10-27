@@ -197,8 +197,13 @@ impl Browser for Scripted {
         self.custody_closed.notify_one();
     }
 
-    async fn holder_clear(&self) -> Result<(), &'static str> {
-        Ok(())
+    async fn holder_clear(
+        &self,
+        ledger: &Ledger,
+        host: &holder::HostGeneration,
+        holder: &holder::Holder,
+    ) -> Result<holder::Status, &'static str> {
+        ledger.cleaned_holder(host, holder)
     }
 
     async fn end(&self, channel: ChannelId) -> Result<(), String> {
@@ -248,6 +253,29 @@ fn holder_endpoint(host: &holder::HostGeneration) -> Arc<Endpoint> {
     .unwrap();
     let _ = endpoint.artifact.value.set(Ok(DIGEST.into()));
     Arc::new(endpoint)
+}
+
+#[test]
+fn private_host_boot_requires_the_actual_role_namespace_session_and_sandbox() {
+    let (host, _) = holder_fixture();
+    let identity = Identity {
+        namespace: DaemonNamespace::started_in(host.profile_id.replace('-', "")),
+        session: "browser".into(),
+        require_sandbox: true,
+        browser_host: true,
+    };
+    assert!(Endpoint::for_boot(identity.clone(), host.boot()).is_ok());
+    let mut wrong_role = identity.clone();
+    wrong_role.browser_host = false;
+    let mut wrong_namespace = identity.clone();
+    wrong_namespace.namespace = DaemonNamespace::started_in("other");
+    let mut wrong_session = identity.clone();
+    wrong_session.session = "other".into();
+    let mut wrong_sandbox = identity;
+    wrong_sandbox.require_sandbox = false;
+    for invalid in [wrong_role, wrong_namespace, wrong_session, wrong_sandbox] {
+        assert!(Endpoint::for_boot(invalid, host.boot()).is_err());
+    }
 }
 
 #[test]
@@ -546,6 +574,35 @@ struct Host {
 }
 
 impl Host {
+    /// The real daemon channel owner, including its immutable boot policy.
+    async fn open_native(agents: &Arc<AgentChannels>, first: Value) -> Self {
+        let (host, daemon) = tokio::io::duplex(16 << 20);
+        let (lines, mut writer) = tokio::io::split(host);
+        writer.write_all(line(&first).as_bytes()).await.unwrap();
+        let agents = agents.clone();
+        let served = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(daemon);
+            let mut reader = BufReader::new(read);
+            let mut first = String::new();
+            reader.read_line(&mut first).await.unwrap();
+            agents
+                .serve(
+                    &crate::native::stream::IdleActivity::new(),
+                    first,
+                    &mut reader,
+                    &mut write,
+                    &mut VecDeque::new(),
+                    &mut Vec::new(),
+                )
+                .await;
+        });
+        Self {
+            lines: BufReader::new(lines),
+            writer,
+            served,
+        }
+    }
+
     /// Opens a connection whose first line is `first`.
     async fn open<B: Browser + Send + Sync + 'static>(
         endpoint: &Arc<Endpoint>,
@@ -2368,11 +2425,11 @@ async fn channel_eof_fences_custody_before_the_running_step_settles() {
     );
 }
 
-/// Trusted lifecycle injection proves native mechanics; it does not prove
-/// production boot/IPC authentication, which is a separate release gate.
+/// Strict boot and canonical native control custody, against actual Chrome.
+/// The composed Daytona proof separately establishes provider view/peer targeting.
 #[test]
 #[ignore = "requires the qualified native Chrome image and display helper"]
-fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
+fn e2e_private_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
     crate::test_utils::e2e(|| async {
         use futures_util::{SinkExt, StreamExt};
         use tokio::io::AsyncReadExt;
@@ -2387,6 +2444,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
             "AGENT_BROWSER_SOCKET_DIR",
             "AGENT_BROWSER_REQUIRE_SANDBOX",
             "AMBIT_WORKSPACE_ROLE",
+            lifecycle::BOOT_ENV,
         ]);
         env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
         env.set("DISPLAY", "");
@@ -2395,6 +2453,10 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         env.set("AGENT_BROWSER_SOCKET_DIR", path.to_str().unwrap());
         env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
         env.set("AMBIT_WORKSPACE_ROLE", "browser_host");
+        env.set(
+            lifecycle::BOOT_ENV,
+            &serde_json::to_string(&host.boot()).unwrap(),
+        );
         let reached = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2424,16 +2486,29 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         let state = Arc::new(tokio::sync::Mutex::new(
             crate::native::actions::DaemonState::new(),
         ));
-        let custody = state.lock().await.site_custody.clone();
-        let browser = Arc::new(dispatch::DaemonBrowser::new(state.clone(), custody));
-        let endpoint = holder_endpoint(&host);
+        let (custody, namespace, control, operations) = {
+            let state = state.lock().await;
+            (
+                state.site_custody.clone(),
+                state.namespace.clone(),
+                state.browser_control.clone(),
+                state.playwright_operations.clone(),
+            )
+        };
+        let agents = AgentChannels::for_daemon("browser", namespace, state.clone(), custody)
+            .await
+            .unwrap();
+        assert_eq!(
+            agents
+                .lifecycle_request(lifecycle::Request::Attach { host: host.clone() })
+                .await["success"],
+            true
+        );
+        let endpoint = &agents.endpoint;
+        let browser = &agents.browser;
         endpoint.activate_holder(&host, &holder, None).unwrap();
-        let mut a = Host::open(
-            &endpoint,
-            &browser,
-            holder_hello(CHANNEL_A, &host, &holder, ACTION),
-        )
-        .await;
+        let mut a =
+            Host::open_native(&agents, holder_hello(CHANNEL_A, &host, &holder, ACTION)).await;
         assert_eq!(a.reply().await["success"], true);
         a.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
             .await;
@@ -2450,12 +2525,8 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         .await;
         let opened = a.reply().await;
         assert_eq!(opened["success"], true, "{opened}");
-        let mut b = Host::open(
-            &endpoint,
-            &browser,
-            holder_hello(CHANNEL_B, &host, &holder, CHANNEL_C),
-        )
-        .await;
+        let mut b =
+            Host::open_native(&agents, holder_hello(CHANNEL_B, &host, &holder, CHANNEL_C)).await;
         assert_eq!(b.reply().await["success"], true);
         a.send(sequence(
             4,
@@ -2490,16 +2561,47 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
             3,
             "independent metadata proves B's sequence is waiting behind A"
         );
-        let drain = {
-            let (endpoint, host, holder, browser) = (
-                endpoint.clone(),
-                host.clone(),
-                holder.clone(),
-                browser.clone(),
+        // The exact old person's acquire is admitted while Active, then
+        // actually waits behind Chrome's held navigation. Its existing
+        // pending takeover must be visible before a drain can become Clean.
+        let mut pending = control.lock().await.interrupts().subscribe();
+        let queued_acquire = {
+            let (state, control, operations, agents) = (
+                state.clone(),
+                control.clone(),
+                operations.clone(),
+                agents.clone(),
             );
+            let binding = holder::Binding {
+                host: host.clone(),
+                holder: holder.clone(),
+            };
             tokio::spawn(async move {
-                endpoint
-                    .quiesce_holder(&host, &holder, browser.as_ref())
+                let command = json!({"action":crate::native::browser_control::ACTION,"op":"acquire","controllerId":CHANNEL_A,"expiresAt":crate::native::stream::timestamp_ms()+20_000});
+                crate::native::daemon::execute_control_command(
+                    &state,
+                    &control,
+                    &operations,
+                    &agents,
+                    &command,
+                    Some(&binding),
+                    std::time::Instant::now(),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), pending.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(control.lock().await.holder_has_custody());
+        assert!(!queued_acquire.is_finished());
+        let drain = {
+            let (agents, host, holder) = (agents.clone(), host.clone(), holder.clone());
+            tokio::spawn(async move {
+                agents
+                    .endpoint
+                    .quiesce_holder(&host, &holder, &agents.browser)
                     .await
             })
         };
@@ -2524,6 +2626,10 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
             .unwrap()
             .unwrap();
         assert_eq!(clean.phase, Some(holder::Phase::Clean), "{clean:?}");
+        let queued_acquire = queued_acquire.await.unwrap();
+        assert_eq!(queued_acquire["code"],"browser_control_stale","an acquire admitted before drain must recheck after native command custody: {queued_acquire}");
+        assert!(!control.lock().await.holder_has_custody());
+        println!("HR3_QUEUED_ACQUIRE {queued_acquire}");
         let old = a.reply().await;
         let queued = b.reply().await;
         assert_eq!(
@@ -2553,12 +2659,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         endpoint
             .activate_holder(&host, &next, Some(&holder.id))
             .unwrap();
-        let mut c = Host::open(
-            &endpoint,
-            &browser,
-            holder_hello(CHANNEL_C, &host, &next, ACTION),
-        )
-        .await;
+        let mut c = Host::open_native(&agents, holder_hello(CHANNEL_C, &host, &next, ACTION)).await;
         assert_eq!(c.reply().await["success"], true);
         c.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
             .await;
@@ -2619,7 +2720,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         }
         let program_clean = tokio::time::timeout(
             Duration::from_secs(20),
-            endpoint.quiesce_holder(&host, &next, browser.as_ref()),
+            endpoint.quiesce_holder(&host, &next, browser),
         )
         .await
         .unwrap()
@@ -2673,7 +2774,12 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
                         + 20_000
                 );
             }
-            crate::native::browser_control::ControlRequest::parse(&value).unwrap()
+            crate::native::browser_control::ControlRequest::parse(&value)
+                .unwrap()
+                .bind(holder::Binding {
+                    host: host.clone(),
+                    holder: person.clone(),
+                })
         };
         {
             let held = state.lock().await;
@@ -2690,7 +2796,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         }
         assert!(
             endpoint
-                .quiesce_holder(&host, &person, browser.as_ref())
+                .quiesce_holder(&host, &person, browser)
                 .await
                 .is_err(),
             "a person holding the window withholds Clean"
@@ -2714,15 +2820,14 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         }
         assert_eq!(
             endpoint
-                .quiesce_holder(&host, &person, browser.as_ref())
+                .quiesce_holder(&host, &person, browser)
                 .await
                 .unwrap()
                 .phase,
             Some(holder::Phase::Clean)
         );
-        // Known boundary still open: native control has no holder coordinate.
-        // This positive exposure test blocks a release claim until the real
-        // private lifecycle/control admission is bound to the same holder.
+        // Retaining the exact old scope cannot reopen human custody after
+        // Clean. A pre-check at link open alone would fail this test.
         {
             let held = state.lock().await;
             let native = held.browser.as_ref().unwrap();
@@ -2734,22 +2839,12 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
                     control_command("acquire", CHANNEL_B),
                     Some((&native.client, native.active_session_id().unwrap())),
                 )
-                .await;
-            assert!(
-                delayed.is_ok(),
-                "record current unbound delayed control admission, not a claimed fix"
-            );
-            println!("HR3_OPEN_CONTROL_BOUNDARY delayed_control_after_clean_accepted=true release_go=false");
-            held.browser_control
-                .lock()
                 .await
-                .execute(
-                    control_command("release", CHANNEL_B),
-                    Some((&native.client, native.active_session_id().unwrap())),
-                )
-                .await
-                .unwrap();
+                .unwrap_err();
+            assert_eq!(delayed.code, "browser_control_stale");
+            assert!(!held.browser_control.lock().await.holder_has_custody());
             held.browser_control.lock().await.observed();
+            println!("HR3_DELAYED_CONTROL_REFUSED code={}", delayed.code);
         }
         // A real native CDP disconnect makes cleanup unknown/failed; it must
         // never become a clean handoff merely because all awaits returned.
@@ -2760,12 +2855,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
             .activate_holder(&host, &failed, Some(&person.id))
             .unwrap();
         let channel = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c44";
-        let mut d = Host::open(
-            &endpoint,
-            &browser,
-            holder_hello(channel, &host, &failed, ACTION),
-        )
-        .await;
+        let mut d = Host::open_native(&agents, holder_hello(channel, &host, &failed, ACTION)).await;
         assert_eq!(d.reply().await["success"], true);
         d.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
             .await;
@@ -2781,7 +2871,7 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         }
         let refused = tokio::time::timeout(
             Duration::from_secs(20),
-            endpoint.quiesce_holder(&host, &failed, browser.as_ref()),
+            endpoint.quiesce_holder(&host, &failed, browser),
         )
         .await
         .unwrap()

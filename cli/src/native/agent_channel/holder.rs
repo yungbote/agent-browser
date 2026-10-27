@@ -8,6 +8,31 @@ use serde::{Deserialize, Serialize};
 
 use super::frame::ChannelId;
 
+/// Fixed by the lifecycle launch, before the provider has observed its view.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BootHost {
+    pub(crate) id: String,
+    pub(crate) tenant_id: String,
+    pub(crate) profile_id: String,
+    pub(crate) generation: String,
+    pub(crate) authority_epoch: String,
+}
+
+impl BootHost {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if [&self.id, &self.tenant_id, &self.profile_id]
+            .iter()
+            .any(|id| ChannelId::parse(id).is_none())
+            || !positive_decimal(&self.generation)
+            || !positive_decimal(&self.authority_epoch)
+        {
+            return Err("The browser Host launch coordinates are invalid.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HostGeneration {
@@ -21,15 +46,21 @@ pub(crate) struct HostGeneration {
 }
 
 impl HostGeneration {
+    pub(crate) fn boot(&self) -> BootHost {
+        BootHost {
+            id: self.id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            profile_id: self.profile_id.clone(),
+            generation: self.generation.clone(),
+            authority_epoch: self.authority_epoch.clone(),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        if [&self.id, &self.tenant_id, &self.profile_id]
-            .iter()
-            .any(|id| ChannelId::parse(id).is_none())
-            || !positive_decimal(&self.generation)
-            || !positive_decimal(&self.authority_epoch)
-            || !self
-                .window_ref
-                .starts_with(&format!("browser-view:bh-{}:", self.id))
+        self.boot().validate()?;
+        if !self
+            .window_ref
+            .starts_with(&format!("browser-view:bh-{}:", self.id))
             || self.window_ref.len() > 512
             || self.window_ref.chars().any(char::is_control)
             || self.window_ref.ends_with(':')
@@ -38,6 +69,15 @@ impl HostGeneration {
         }
         Ok(())
     }
+}
+
+/// A private provider connection captures this once. Public control command
+/// deserialization never supplies it, and an old connection never refreshes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Binding {
+    pub(crate) host: HostGeneration,
+    pub(crate) holder: Holder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

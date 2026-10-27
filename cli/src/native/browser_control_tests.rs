@@ -7,6 +7,175 @@ use tokio_tungstenite::tungstenite::Message;
 const OWNER: &str = "aabbccdd-1111-4222-8333-123456789abc";
 const OTHER: &str = "aabbccdd-1111-4222-8333-123456789abd";
 
+fn private_binding() -> super::super::agent_channel::holder::Binding {
+    use super::super::agent_channel::holder::{Binding, Holder, HostGeneration};
+    let window_ref = format!("browser-view:bh-{OWNER}:view");
+    Binding {
+        host: HostGeneration {
+            id: OWNER.into(),
+            tenant_id: OTHER.into(),
+            profile_id: OWNER.into(),
+            generation: "1".into(),
+            authority_epoch: "9007199254740993".into(),
+            window_ref: window_ref.clone(),
+        },
+        holder: Holder {
+            id: OTHER.into(),
+            user_id: OWNER.into(),
+            run_id: OWNER.into(),
+            grant_id: OTHER.into(),
+            window_ref,
+        },
+    }
+}
+
+#[test]
+fn public_control_fields_cannot_manufacture_a_private_binding() {
+    let valid = command("acquire", OWNER);
+    assert!(ControlRequest::parse(&valid).is_ok());
+    for field in ["binding", "holderBinding", "trusted", "host", "holder"] {
+        let mut forged = valid.clone();
+        forged[field] = json!(true);
+        assert!(ControlRequest::parse(&forged).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn draining_scope_only_attenuates_and_old_scope_cannot_release_successor() {
+    use super::super::agent_channel::{holder::Phase, ledger::Ledger};
+    let a = private_binding();
+    let ledger = Arc::new(Ledger::for_host(a.host.clone()));
+    ledger.activate_holder(&a.host, &a.holder, None).unwrap();
+    let mut control = BrowserControl::default();
+    control.bind_holder_ledger(ledger.clone()).unwrap();
+    assert!(
+        control.admit(&parse(command("acquire", OWNER))).is_err(),
+        "unscoped public commands remain untrusted"
+    );
+    assert!(control
+        .admit(&parse(command("acquire", OWNER)).bind(a.clone()))
+        .is_ok());
+    assert!(control.admit(&input(1).bind(a.clone())).is_ok());
+    assert_eq!(
+        ledger
+            .quiesce_holder(&a.host, &a.holder)
+            .await
+            .unwrap()
+            .phase,
+        Some(Phase::Draining)
+    );
+    for request in [
+        parse(command("acquire", OWNER)),
+        parse(command("renew", OWNER)),
+        input(1),
+    ] {
+        assert!(
+            control.admit(&request.bind(a.clone())).is_err(),
+            "a retained connection cannot start more forward work while draining"
+        );
+    }
+    assert!(control
+        .admit(&parse(command("release", OWNER)).bind(a.clone()))
+        .is_ok());
+    assert!(control
+        .admit(&parse(json!({"action":ACTION,"op":"inspect"})).bind(a.clone()))
+        .is_ok());
+    ledger.cleaned_holder(&a.host, &a.holder).unwrap();
+    assert!(control
+        .admit(&parse(command("acquire", OWNER)).bind(a.clone()))
+        .is_err());
+    let mut b = a.clone();
+    b.holder.id = OWNER.into();
+    b.holder.run_id = OTHER.into();
+    ledger
+        .activate_holder(&b.host, &b.holder, Some(&a.holder.id))
+        .unwrap();
+    assert!(
+        control
+            .admit(&parse(command("release", OWNER)).bind(a))
+            .is_err(),
+        "old A cannot release B even with the same controller id"
+    );
+    assert!(control
+        .admit(&parse(command("acquire", OWNER)).bind(b))
+        .is_ok());
+    assert!(
+        BrowserControl::default()
+            .admit(&parse(command("acquire", OWNER)))
+            .is_ok(),
+        "legacy CODE control keeps its existing contract"
+    );
+}
+
+#[tokio::test]
+async fn pending_acquire_is_owned_before_drain_and_never_raised_for_stale_scope() {
+    use super::super::agent_channel::ledger::Ledger;
+    let a = private_binding();
+    let ledger = Arc::new(Ledger::for_host(a.host.clone()));
+    ledger.activate_holder(&a.host, &a.holder, None).unwrap();
+    let mut control = BrowserControl::default();
+    control.bind_holder_ledger(ledger.clone()).unwrap();
+    let interrupts = control.interrupts();
+    let pending = ledger
+        .with_active_holder(&a, || interrupts.raise(InterruptReason::HumanControl))
+        .unwrap();
+    ledger.quiesce_holder(&a.host, &a.holder).await.unwrap();
+    assert!(
+        control.holder_has_custody(),
+        "an admitted acquire is still native pending work"
+    );
+    drop(pending);
+    assert!(!control.holder_has_custody());
+    assert!(ledger
+        .with_active_holder(&a, || interrupts.raise(InterruptReason::HumanControl))
+        .is_err());
+    assert!(
+        !control.holder_has_custody(),
+        "an old acquire must not interrupt a new holder before failing"
+    );
+}
+
+#[test]
+fn every_private_holder_coordinate_is_part_of_control_admission() {
+    use super::super::agent_channel::{holder::Binding, ledger::Ledger};
+    let binding = private_binding();
+    let ledger = Arc::new(Ledger::for_host(binding.host.clone()));
+    ledger
+        .activate_holder(&binding.host, &binding.holder, None)
+        .unwrap();
+    let mut control = BrowserControl::default();
+    control.bind_holder_ledger(ledger).unwrap();
+    for pointer in [
+        "/host/id",
+        "/host/tenantId",
+        "/host/profileId",
+        "/host/generation",
+        "/host/authorityEpoch",
+        "/host/windowRef",
+        "/holder/id",
+        "/holder/userId",
+        "/holder/runId",
+        "/holder/grantId",
+        "/holder/windowRef",
+    ] {
+        let mut forged = serde_json::to_value(&binding).unwrap();
+        let coordinate = forged.pointer_mut(pointer).unwrap();
+        let old = coordinate.as_str().unwrap();
+        let changed = if pointer.ends_with("windowRef") {
+            format!("{old}-other")
+        } else if pointer.ends_with("generation") || pointer.ends_with("authorityEpoch") {
+            "2".into()
+        } else if old == OWNER {
+            OTHER.into()
+        } else {
+            OWNER.into()
+        };
+        *coordinate = json!(changed);
+        let forged: Binding = serde_json::from_value(forged).unwrap();
+        assert!(control.admit(&input(1).bind(forged)).is_err(), "{pointer}");
+    }
+}
+
 fn expires() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1453,7 +1622,7 @@ async fn window_input_fast_path_serves_only_native_window_input() {
     let received = Instant::now();
     // No owned window: page input needs its DevTools session.
     assert!(
-        serve_window_input(&control, &batch(1, key.clone()), received)
+        serve_window_input(&control, &batch(1, key.clone()), received, None)
             .await
             .is_none()
     );
@@ -1467,14 +1636,14 @@ async fn window_input_fast_path_serves_only_native_window_input() {
         json!([]),
     ] {
         assert!(
-            serve_window_input(&control, &batch(1, events.clone()), received)
+            serve_window_input(&control, &batch(1, events.clone()), received, None)
                 .await
                 .is_none(),
             "{events}"
         );
     }
     for other in [command("renew", OWNER), command("release", OWNER)] {
-        assert!(serve_window_input(&control, &other, received)
+        assert!(serve_window_input(&control, &other, received, None)
             .await
             .is_none());
     }
@@ -1484,14 +1653,14 @@ async fn window_input_fast_path_serves_only_native_window_input() {
         0
     );
 
-    let applied = serve_window_input(&control, &batch(1, key.clone()), received)
+    let applied = serve_window_input(&control, &batch(1, key.clone()), received, None)
         .await
         .unwrap();
     assert_eq!(applied["success"], true, "{applied}");
     assert_eq!(applied["data"]["lastSequence"], 1);
     assert_eq!(ops.recv().await.unwrap()["op"], "input");
     // A replayed sequence is a duplicate, never a second keystroke.
-    let duplicate = serve_window_input(&control, &batch(1, key.clone()), received)
+    let duplicate = serve_window_input(&control, &batch(1, key.clone()), received, None)
         .await
         .unwrap();
     assert_eq!(duplicate["data"]["status"], "duplicate");
@@ -1499,7 +1668,7 @@ async fn window_input_fast_path_serves_only_native_window_input() {
     // A stale surface is refused by the same lease rules.
     let mut stale = batch(2, key.clone());
     stale["expectedSurfaceGeneration"] = json!(uuid::Uuid::new_v4().to_string());
-    let refused = serve_window_input(&control, &stale, received)
+    let refused = serve_window_input(&control, &stale, received, None)
         .await
         .unwrap();
     assert_eq!(refused["code"], "browser_control_surface_stale");
@@ -1520,7 +1689,7 @@ async fn window_input_fast_path_serves_only_native_window_input() {
         .as_mut()
         .unwrap()
         .idle_deadline = Instant::now();
-    assert!(serve_window_input(&control, &batch(3, key), received)
+    assert!(serve_window_input(&control, &batch(3, key), received, None)
         .await
         .is_none());
     assert!(ops.try_recv().is_err());

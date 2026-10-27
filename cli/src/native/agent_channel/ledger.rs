@@ -197,6 +197,7 @@ impl Default for Ledger {
 }
 
 impl Ledger {
+    #[cfg(test)]
     pub(crate) fn for_host(identity: HostGeneration) -> Self {
         let ledger = Self::default();
         ledger.update(|state| {
@@ -206,6 +207,73 @@ impl Ledger {
             })
         });
         ledger
+    }
+
+    /// Authenticated post-launch attachment. The provider owns the view ID;
+    /// this daemon pins it once rather than inventing a parallel identity.
+    pub(crate) fn attach_host(
+        &self,
+        identity: &HostGeneration,
+    ) -> Result<HolderStatus, &'static str> {
+        identity.validate()?;
+        self.update(|state| {
+            if let Some(host) = &state.host {
+                return if host.identity == *identity {
+                    Ok(host.status())
+                } else {
+                    Err("This daemon already has another Host attachment.")
+                };
+            }
+            state.host = Some(Host {
+                identity: identity.clone(),
+                current: None,
+            });
+            Ok(state.host.as_ref().unwrap().status())
+        })
+    }
+
+    pub(crate) fn has_host(&self) -> bool {
+        self.read(|state| state.host.is_some())
+    }
+
+    pub(crate) fn binding_status(
+        &self,
+        binding: &super::holder::Binding,
+    ) -> Result<HolderStatus, &'static str> {
+        let status = self.holder_status(&binding.host)?;
+        if status.holder.as_ref() != Some(&binding.holder) {
+            return Err("This is not the lifecycle-activated holder.");
+        }
+        Ok(status)
+    }
+
+    pub(crate) fn admit_holder(
+        &self,
+        binding: &super::holder::Binding,
+    ) -> Result<(), &'static str> {
+        self.with_active_holder(binding, || ())
+    }
+
+    /// Atomically checks admission and raises an existing native pending-work
+    /// guard. The callback is synchronous; no browser work/await holds this lock.
+    pub(crate) fn with_active_holder<T>(
+        &self,
+        binding: &super::holder::Binding,
+        admit: impl FnOnce() -> T,
+    ) -> Result<T, &'static str> {
+        self.read(|state| {
+            let current = state
+                .host
+                .as_ref()
+                .filter(|host| host.identity == binding.host)
+                .and_then(|host| host.current.as_ref())
+                .filter(|current| current.holder == binding.holder)
+                .ok_or("This is not the lifecycle-activated holder.")?;
+            if current.draining || current.error.is_some() {
+                return Err("The browser holder is no longer active.");
+            }
+            Ok(admit())
+        })
     }
 
     pub(crate) fn holder_status(
@@ -322,6 +390,27 @@ impl Ledger {
                 return Err("Native holder cleanup has not completed successfully.");
             }
             current.clean = true;
+            Ok(host.status())
+        })
+    }
+
+    pub(crate) fn failed_holder(
+        &self,
+        identity: &HostGeneration,
+        holder: &Holder,
+    ) -> Result<HolderStatus, &'static str> {
+        self.update(|state| {
+            let host = state
+                .host
+                .as_mut()
+                .filter(|host| host.identity == *identity)
+                .ok_or("This is not the lifecycle-bound Host generation.")?;
+            let current = host
+                .current
+                .as_mut()
+                .filter(|current| current.holder == *holder)
+                .ok_or("This is not the lifecycle-activated holder.")?;
+            current.error = Some("Native holder input cleanup did not settle successfully.".into());
             Ok(host.status())
         })
     }

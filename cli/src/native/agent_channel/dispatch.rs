@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 
 use super::frame::ChannelId;
 use super::landed::{self, Landing, PersonWatch};
+use super::ledger::Ledger;
 use super::observe;
 use super::step::{self, PreparedStep};
 use super::target::{self, Recorders};
@@ -649,13 +650,25 @@ impl Browser for DaemonBrowser {
         self.programs.stop_channel(channel).await;
     }
 
-    async fn holder_clear(&self) -> Result<(), &'static str> {
+    async fn holder_clear(
+        &self,
+        ledger: &Ledger,
+        host: &super::holder::HostGeneration,
+        holder: &super::holder::Holder,
+    ) -> Result<super::holder::Status, &'static str> {
         let state = self.state.lock().await;
-        let control = state.browser_control.lock().await;
-        if state.playwright_operations.active() || control.agent_error().is_some() {
+        let mut control = state.browser_control.lock().await;
+        if state.playwright_operations.active() || control.holder_has_custody() {
             return Err("The native window still has active operation or person custody; the holder remains draining.");
         }
-        Ok(())
+        if let Some(browser) = &state.browser {
+            if control.finish_agent_program(&browser.client).await.is_err() {
+                return ledger.failed_holder(host, holder);
+            }
+        }
+        // The same custody serializes Acquire's final holder check. Neither
+        // it nor Clean may pass while the other is waiting for this gate.
+        ledger.cleaned_holder(host, holder)
     }
 
     async fn end(&self, channel: ChannelId) -> Result<(), String> {

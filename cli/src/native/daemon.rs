@@ -253,7 +253,14 @@ async fn run_socket_server(
         )
     };
     namespace.lives_in(home.clone());
-    let agents = AgentChannels::new(session, namespace.clone(), state.clone(), custody);
+    let agents =
+        AgentChannels::for_daemon(session, namespace.clone(), state.clone(), custody).await?;
+    #[cfg(unix)]
+    let lifecycle_listener = if agents.strict_host() {
+        Some(agent_channel::lifecycle::listener(home)?)
+    } else {
+        None
+    };
 
     // Notifier used by handle_connection to signal the daemon loop to exit
     // after a "close" command, instead of calling process::exit() which skips
@@ -264,6 +271,17 @@ async fn run_socket_server(
     // shutdown, cancellation releases those locks before browser teardown.
     let mut tasks = JoinSet::new();
     tasks.spawn(maintain_browser(state.clone(), autosave_interval_ms));
+    #[cfg(unix)]
+    if let Some(listener) = lifecycle_listener {
+        tasks.spawn(serve_lifecycle_listener(
+            listener,
+            agents.clone(),
+            state.clone(),
+            browser_control.clone(),
+            playwright_operations.clone(),
+            idle_activity.clone(),
+        ));
+    }
 
     let idle_sleep = idle_timeout_ms.map(|ms| tokio::time::sleep(Duration::from_millis(ms)));
     let mut idle_sleep_pin = idle_sleep.map(Box::pin);
@@ -524,10 +542,18 @@ async fn handle_connection<S>(
                     return;
                 }
 
-                // A person's window input never waits for command custody.
-                if let Some(response) =
-                    serve_window_input(&browser_control, &cmd, received_at).await
-                {
+                if action == super::browser_control::ACTION {
+                    let response = execute_control_command(
+                        &state,
+                        &browser_control,
+                        &playwright_operations,
+                        &agents,
+                        &cmd,
+                        None,
+                        received_at,
+                    )
+                    .await;
+                    idle_activity.mark();
                     let mut resp = serde_json::to_string(&response).unwrap_or_default();
                     resp.push('\n');
                     if writer.write_all(resp.as_bytes()).await.is_err() {
@@ -602,6 +628,193 @@ async fn handle_connection<S>(
     }
 }
 
+/// The existing control dispatch with a connection-owned private scope.
+/// Window input keeps its independent native gate; Acquire's pending guard
+/// and final execution check share the actual holder authority.
+pub(super) async fn execute_control_command(
+    state: &tokio::sync::Mutex<DaemonState>,
+    control: &tokio::sync::Mutex<BrowserControl>,
+    operations: &Operations,
+    agents: &AgentChannels,
+    command: &Value,
+    binding: Option<&agent_channel::holder::Binding>,
+    received_at: std::time::Instant,
+) -> Value {
+    let refused = |code: &str, error: &str| serde_json::json!({"id":command["id"],"success":false,"code":code,"error":error});
+    if agents.strict_host() && binding.is_none() {
+        return refused(
+            "browser_control_stale",
+            "Browser Host control requires its private lifecycle-bound connection.",
+        );
+    }
+    if let Some(binding) = binding {
+        if agents.bind_control(binding).is_err() {
+            return refused(
+                "browser_control_stale",
+                "This connection no longer belongs to the current browser holder.",
+            );
+        }
+    }
+    if let Some(response) = serve_window_input(control, command, received_at, binding).await {
+        return response;
+    }
+    let mut request = match super::browser_control::ControlRequest::parse(command) {
+        Ok(request) => request,
+        Err(error) => return refused(error.code, &error.message),
+    };
+    if let Some(binding) = binding {
+        request = request.bind(binding.clone());
+    }
+    let acquires = request.acquires();
+    let _stop = if acquires {
+        Some(match binding {
+            Some(binding) => match agents.pending_control_acquire(binding, operations) {
+                Ok(stop) => stop,
+                Err(_) => {
+                    return refused(
+                        "browser_control_stale",
+                        "The browser holder is no longer active.",
+                    )
+                }
+            },
+            None => operations.interrupt(InterruptReason::HumanControl),
+        })
+    } else {
+        None
+    };
+    let mut state = if acquires {
+        match tokio::time::timeout(Duration::from_secs(2),async {operations.settled().await;state.lock().await}).await {
+            Ok(state)=>state,
+            Err(_)=>return refused("browser_control_unavailable","The browser is finishing its current operation. Try taking control again when it finishes."),
+        }
+    } else {
+        state.lock().await
+    };
+    let admitted_at = std::time::Instant::now();
+    let mut response = Box::pin(super::actions::execute_control_request(request, &mut state)).await;
+    attach_input_timing(command, &mut response, received_at, admitted_at);
+    response
+}
+
+#[cfg(unix)]
+async fn serve_lifecycle_listener(
+    listener: tokio::net::UnixListener,
+    agents: Arc<AgentChannels>,
+    state: Arc<tokio::sync::Mutex<DaemonState>>,
+    control: Arc<tokio::sync::Mutex<BrowserControl>>,
+    operations: Operations,
+    idle: Arc<IdleActivity>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted=listener.accept()=>{
+                let Ok((stream,_))=accepted else {return;};
+                let (agents,state,control,operations,idle)=(agents.clone(),state.clone(),control.clone(),operations.clone(),idle.clone());
+                connections.spawn(async move {serve_lifecycle(stream,agents,state,control,operations,idle).await;});
+            }
+            _=connections.join_next(), if !connections.is_empty()=>{}
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn serve_lifecycle(
+    stream: tokio::net::UnixStream,
+    agents: Arc<AgentChannels>,
+    state: Arc<tokio::sync::Mutex<DaemonState>>,
+    control: Arc<tokio::sync::Mutex<BrowserControl>>,
+    operations: Operations,
+    idle: Arc<IdleActivity>,
+) {
+    use tokio::io::AsyncReadExt;
+    // SAFETY: geteuid has no arguments or memory preconditions. The peer UID
+    // is supplied by the kernel, never by the lifecycle JSON document.
+    let own_uid = unsafe { libc::geteuid() };
+    let Ok(peer) = stream.peer_cred() else {
+        return;
+    };
+    if !agent_channel::lifecycle::allowed_peer(peer.uid(), own_uid) {
+        return;
+    }
+    let (read, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read);
+    let mut first = String::new();
+    let read = (&mut reader)
+        .take(agent_channel::lifecycle::MAX_LINE_BYTES as u64 + 1)
+        .read_line(&mut first)
+        .await;
+    let request = if read.is_ok()
+        && first.len() <= agent_channel::lifecycle::MAX_LINE_BYTES
+        && first.ends_with('\n')
+    {
+        serde_json::from_str::<agent_channel::lifecycle::Request>(&first).ok()
+    } else {
+        None
+    };
+    let Some(request) = request else {
+        let _=writer.write_all(b"{\"success\":false,\"code\":\"browser_host_lifecycle_refused\",\"error\":\"The private lifecycle request is invalid.\"}\n").await;
+        return;
+    };
+    let binding = if let agent_channel::lifecycle::Request::ControlBind { binding } = request {
+        if agents.bind_control(&binding).is_err() {
+            let _=writer.write_all(b"{\"success\":false,\"code\":\"browser_host_lifecycle_refused\",\"error\":\"This is not the current Host holder.\"}\n").await;
+            return;
+        }
+        if writer
+            .write_all(b"{\"success\":true,\"data\":{\"bound\":true}}\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        binding
+    } else {
+        let response = agents.lifecycle_request(request).await;
+        idle.mark();
+        let mut encoded = response.to_string();
+        encoded.push('\n');
+        let _ = writer.write_all(encoded.as_bytes()).await;
+        return;
+    };
+    loop {
+        let mut line = String::new();
+        let read = (&mut reader)
+            .take(super::browser_control::MAX_PASTE_REQUEST_BYTES as u64 + 1)
+            .read_line(&mut line)
+            .await;
+        if !matches!(read, Ok(1..))
+            || !line.ends_with('\n')
+            || line.len() > super::browser_control::MAX_PASTE_REQUEST_BYTES
+        {
+            return;
+        }
+        let command = match serde_json::from_str::<Value>(&line) {
+            Ok(command) => command,
+            Err(_) => return,
+        };
+        if command["action"] != super::browser_control::ACTION {
+            return;
+        }
+        let response = execute_control_command(
+            &state,
+            &control,
+            &operations,
+            &agents,
+            &command,
+            Some(&binding),
+            std::time::Instant::now(),
+        )
+        .await;
+        idle.mark();
+        let mut encoded = response.to_string();
+        encoded.push('\n');
+        if writer.write_all(encoded.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Preserve pipelined requests while observing EOF during a long operation.
 /// Input is bounded so a peer cannot turn cancellation detection into a queue.
 async fn read_until_disconnect<R: tokio::io::AsyncRead + Unpin>(
@@ -672,18 +885,7 @@ async fn command_state<'a>(
     command: &Value,
     operations: &Operations,
 ) -> Result<tokio::sync::MutexGuard<'a, DaemonState>, Value> {
-    if command["action"] == super::browser_control::ACTION && command["op"] == "acquire" {
-        let _stop = super::browser_control::ControlRequest::parse(command)
-            .ok()
-            .map(|_| operations.interrupt(InterruptReason::HumanControl));
-        tokio::time::timeout(Duration::from_secs(2),async {
-            operations.settled().await;
-            state.lock().await
-        }).await.map_err(|_| serde_json::json!({
-            "id": command["id"], "success": false, "code": "browser_control_unavailable",
-            "error": "The browser is finishing its current operation. Try taking control again when it finishes.",
-        }))
-    } else if matches!(command["action"].as_str(), Some("close"))
+    if matches!(command["action"].as_str(), Some("close"))
         || command["action"] == INTERNAL_DAEMON_SHUTDOWN_ACTION
     {
         let _stop = operations.interrupt(InterruptReason::Shutdown);
@@ -839,20 +1041,289 @@ mod tests {
         assert!(state.blocks_default_idle_shutdown());
     }
 
+    /// A separate process gives this test the same immutable role capture as
+    /// the daemon, without changing any other test's process-start identity.
+    #[cfg(unix)]
+    #[test]
+    fn private_lifecycle_socket_captures_boot_and_never_rebinds_old_control() {
+        use serde_json::json;
+        const TEST: &str = "native::daemon::tests::private_lifecycle_socket_captures_boot_and_never_rebinds_old_control";
+        const CHILD: &str = "AMBIT_HR3_PRIVATE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("AMBIT_WORKSPACE_ROLE", "browser_host")
+                .env_remove(agent_channel::lifecycle::BOOT_ENV)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        crate::test_utils::e2e(|| async {
+            use std::os::unix::fs::PermissionsExt;
+            async fn request(path: &std::path::Path, value: Value) -> Value {
+                let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+                stream
+                    .write_all(format!("{value}\n").as_bytes())
+                    .await
+                    .unwrap();
+                reply(&mut BufReader::new(stream)).await
+            }
+            // The remote runner's TMPDIR is longer than a Unix listener's
+            // pathname budget once the canonical namespace suffix is added.
+            let directory = tempfile::Builder::new()
+                .prefix("hr3-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let env = crate::test_utils::EnvGuard::new(&[
+                agent_channel::lifecycle::BOOT_ENV,
+                "AGENT_BROWSER_SOCKET_DIR",
+                "AGENT_BROWSER_NAMESPACE",
+                "AGENT_BROWSER_REQUIRE_SANDBOX",
+            ]);
+            let host = json!({"id":"11111111-1111-4111-8111-111111111111","tenantId":"22222222-2222-4222-8222-222222222222","profileId":"33333333-3333-4333-8333-333333333333","generation":"1","authorityEpoch":"9007199254740993","windowRef":"browser-view:bh-11111111-1111-4111-8111-111111111111:provider-owned-view"});
+            let mut boot = host.clone();
+            boot.as_object_mut().unwrap().remove("windowRef");
+            env.set(agent_channel::lifecycle::BOOT_ENV, &boot.to_string());
+            env.set(
+                "AGENT_BROWSER_SOCKET_DIR",
+                directory.path().to_str().unwrap(),
+            );
+            env.set(
+                "AGENT_BROWSER_NAMESPACE",
+                "33333333333343338333333333333333",
+            );
+            env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+            let holder = json!({"id":"44444444-4444-4444-8444-444444444444","userId":host["id"],"runId":host["tenantId"],"grantId":host["profileId"],"windowRef":host["windowRef"]});
+            let owner = DaemonSession::acquire("browser", true).unwrap();
+            let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
+            let (control, operations, custody, namespace) = {
+                let state = state.lock().await;
+                (
+                    state.browser_control.clone(),
+                    state.playwright_operations.clone(),
+                    state.site_custody.clone(),
+                    state.namespace.clone(),
+                )
+            };
+            let agents = AgentChannels::for_daemon("browser", namespace, state.clone(), custody)
+                .await
+                .unwrap();
+            // Mutating launch environment after construction cannot change
+            // the accepted immutable Host coordinates.
+            let mut changed = boot.clone();
+            changed["generation"] = json!("2");
+            env.set(agent_channel::lifecycle::BOOT_ENV, &changed.to_string());
+            // This protocol test runs in a large unoptimized unit executable.
+            // Qualify its real bytes once before timing Unix message replies;
+            // the normal CLI artifact is independently checked by the provider.
+            let started = std::time::Instant::now();
+            let qualified = tokio::time::timeout(
+                Duration::from_secs(60),
+                agents.lifecycle_request(
+                    serde_json::from_value(json!({"op":"status","host":host})).unwrap(),
+                ),
+            )
+            .await
+            .expect("cold unit-executable qualification finishes");
+            assert_eq!(qualified["success"], true, "{qualified}");
+            eprintln!(
+                "HR3_UNIT_QUALIFICATION bytes={} elapsed_ms={}",
+                std::fs::metadata(std::env::current_exe().unwrap())
+                    .unwrap()
+                    .len(),
+                started.elapsed().as_millis()
+            );
+            let listener = agent_channel::lifecycle::listener(owner.files()).unwrap();
+            let path = owner.files().path("lifecycle.sock");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let server = tokio::spawn(serve_lifecycle_listener(
+                listener,
+                agents.clone(),
+                state.clone(),
+                control.clone(),
+                operations.clone(),
+                Arc::new(IdleActivity::new()),
+            ));
+            let status = request(&path, json!({"op":"status","host":host})).await;
+            assert_eq!(
+                status, qualified,
+                "the private wire uses the same native metadata owner"
+            );
+            assert_eq!(status["success"], true, "{status}");
+            assert!(status["data"]["status"].is_null());
+            assert!(status["data"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(agent_channel::lifecycle::FEATURE)));
+            assert!(status["data"]["driverArtifactDigest"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:"));
+            for wrong in [
+                json!({"op":"attach","host":host,"trusted":true}),
+                json!({"op":"activate","host":host,"holder":holder}),
+                json!({"op":"control.bind","binding":{"host":host,"holder":holder}}),
+            ] {
+                let refused = request(&path, wrong).await;
+                assert_eq!(refused["success"], false, "{refused}");
+                assert!(
+                    refused.get("data").is_none(),
+                    "a failure cannot carry a Clean receipt"
+                );
+            }
+            let mut wrong = host.clone();
+            wrong["generation"] = json!("2");
+            assert_eq!(
+                request(&path, json!({"op":"status","host":wrong})).await["success"],
+                false
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    request(&path, json!({"op":"attach","host":host})).await["success"],
+                    true
+                );
+            }
+            let mut wrong_window = host.clone();
+            wrong_window["windowRef"] =
+                json!(format!("{}-other", host["windowRef"].as_str().unwrap()));
+            assert_eq!(
+                request(&path, json!({"op":"attach","host":wrong_window})).await["success"],
+                false
+            );
+            assert_eq!(request(&path,json!({"op":"activate","host":host,"holder":holder,"expectedPreviousHolderId":null})).await["success"],true);
+            let mut bound = tokio::net::UnixStream::connect(&path).await.unwrap();
+            bound
+                .write_all(
+                    format!(
+                        "{}\n",
+                        json!({"op":"control.bind","binding":{"host":host,"holder":holder}})
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let (read, mut write) = tokio::io::split(bound);
+            let mut read = BufReader::new(read);
+            assert_eq!(
+                reply(&mut read).await,
+                json!({"success":true,"data":{"bound":true}})
+            );
+            let public = json!({"action":super::super::browser_control::ACTION,"op":"inspect"});
+            let refused = execute_control_command(
+                &state,
+                &control,
+                &operations,
+                &agents,
+                &public,
+                None,
+                std::time::Instant::now(),
+            )
+            .await;
+            assert_eq!(refused["code"], "browser_control_stale");
+            let clean = request(&path, json!({"op":"quiesce","host":host,"holder":holder})).await;
+            assert_eq!(clean["data"]["status"]["phase"], "clean", "{clean}");
+            let replay=request(&path,json!({"op":"activate","host":host,"holder":holder,"expectedPreviousHolderId":null})).await;
+            assert_eq!(
+                replay["data"]["status"]["phase"], "clean",
+                "replay must not reopen admission"
+            );
+            let acquire = json!({"id":"delayed","action":super::super::browser_control::ACTION,"op":"acquire","controllerId":holder["id"],"expiresAt":crate::native::stream::timestamp_ms()+20_000});
+            write
+                .write_all(format!("{acquire}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(reply(&mut read).await["code"], "browser_control_stale");
+            let mut successor = holder.clone();
+            successor["id"] = host["id"].clone();
+            successor["runId"] = holder["id"].clone();
+            let activated=request(&path,json!({"op":"activate","host":host,"holder":successor,"expectedPreviousHolderId":holder["id"]})).await;
+            assert_eq!(
+                activated["data"]["status"]["phase"], "active",
+                "{activated}"
+            );
+            for op in ["acquire", "renew", "input", "release", "inspect"] {
+                let mut command = acquire.clone();
+                command["op"] = json!(op);
+                write
+                    .write_all(format!("{command}\n").as_bytes())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    reply(&mut read).await["code"],
+                    "browser_control_stale",
+                    "{op}"
+                );
+            }
+            let stale = request(&path, json!({"op":"quiesce","host":host,"holder":holder})).await;
+            assert_eq!(stale["success"], false);
+            assert!(stale.get("data").is_none());
+            assert_eq!(request(&path,json!({"op":"activate","host":host,"holder":holder,"expectedPreviousHolderId":null})).await["success"],false);
+            assert!(!control.lock().await.holder_has_custody());
+            assert!(
+                state.lock().await.browser.is_none(),
+                "all forgery and stale cases finished before Chrome or input effects"
+            );
+            write.shutdown().await.unwrap();
+            drop(read);
+            server.abort();
+            let _ = server.await;
+            drop(owner);
+            assert!(
+                !path.exists(),
+                "the canonical daemon owner removes its private socket"
+            );
+        });
+    }
+
     #[tokio::test]
     async fn acquire_busy_refuses_without_late_custody() {
-        let state = tokio::sync::Mutex::new(DaemonState::new());
+        let state = Arc::new(tokio::sync::Mutex::new(DaemonState::new()));
         let held = state.lock().await;
-        let command =
-            serde_json::json!({ "action": super::super::browser_control::ACTION, "op": "acquire" });
-        let operations = Operations::default();
-        let response = match command_state(&state, &command, &operations).await {
-            Ok(_) => panic!("acquisition passed an active command"),
-            Err(response) => response,
-        };
+        let command = serde_json::json!({"action":super::super::browser_control::ACTION,"op":"acquire","controllerId":"aabbccdd-1111-4222-8333-123456789abc","expiresAt":crate::native::stream::timestamp_ms()+20_000});
+        let operations = held.playwright_operations.clone();
+        let control = held.browser_control.clone();
+        let agents = AgentChannels::new(
+            "default",
+            held.namespace.clone(),
+            state.clone(),
+            held.site_custody.clone(),
+        );
+        let response = execute_control_command(
+            &state,
+            &control,
+            &operations,
+            &agents,
+            &command,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
         assert_eq!(response["code"], "browser_control_unavailable");
         drop(held);
-        assert!(command_state(&state, &command, &operations).await.is_ok());
+        let response = execute_control_command(
+            &state,
+            &control,
+            &operations,
+            &agents,
+            &command,
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            response["code"], "browser_control_unavailable",
+            "the test has no browser to acquire, and no timed-out acquisition remains queued"
+        );
         assert!(state
             .lock()
             .await
@@ -896,6 +1367,13 @@ mod tests {
             };
             // An agent command holds command custody.
             let held = state.lock().await;
+            let agents = AgentChannels::new(
+                "default",
+                held.namespace.clone(),
+                state.clone(),
+                held.site_custody.clone(),
+            );
+            let mut raised = control.lock().await.interrupts().subscribe();
             let acquire = serde_json::json!({
                 "action": super::super::browser_control::ACTION, "op": "acquire",
                 "controllerId": "aabbccdd-1111-4222-8333-123456789abc",
@@ -903,21 +1381,34 @@ mod tests {
             });
             let waiting = tokio::spawn({
                 let state = state.clone();
-                async move { command_state(&state, &acquire, &operations).await.is_ok() }
-            });
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while control.lock().await.agent_error().is_none() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                let control = control.clone();
+                async move {
+                    execute_control_command(
+                        &state,
+                        &control,
+                        &operations,
+                        &agents,
+                        &acquire,
+                        None,
+                        std::time::Instant::now(),
+                    )
+                    .await
                 }
-            })
-            .await
-            .expect("the agent is held back while the takeover waits");
+            });
+            tokio::time::timeout(Duration::from_secs(1), raised.changed())
+                .await
+                .expect("the agent is held back while the takeover waits")
+                .unwrap();
             assert_eq!(
                 control.lock().await.agent_error().unwrap().code,
                 "browser_controlled_by_user"
             );
             drop(held);
-            assert!(waiting.await.unwrap(), "the takeover gets command custody");
+            assert_eq!(
+                waiting.await.unwrap()["code"],
+                "browser_control_unavailable",
+                "the request got command custody, but this test has no browser to acquire"
+            );
             // Nothing was acquired here: the waiting request's hold ends with
             // its wait, and the acquisition itself decides custody after it.
             assert!(control.lock().await.agent_error().is_none());
@@ -1022,7 +1513,7 @@ mod tests {
         (BufReader::new(client), task)
     }
 
-    async fn reply(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+    async fn reply<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Value {
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
             .await
