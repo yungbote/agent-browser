@@ -98,14 +98,6 @@ impl Parts {
         self.first_at
     }
 
-    pub(super) fn follows(
-        &self,
-        surface: &crate::native::display::Surface,
-        window: (u32, u32),
-    ) -> bool {
-        self.unit.follows(surface, window)
-    }
-
     /// Reserve the exact receivable endpoint before I/O. A receipt may arrive
     /// before send completion, but the outstanding I/O reservation still
     /// prevents another message. Failure/retirement drops this transfer.

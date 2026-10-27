@@ -315,7 +315,6 @@ pub(super) struct VideoTrack {
     /// The viewer draws exact units (`videoExact=png`).
     exact: bool,
     parts: Option<Parts>,
-    layout: Option<super::presentation::Applied>,
     acks: u64,
     receipts: u64,
     hub: Arc<VideoHub>,
@@ -356,7 +355,6 @@ impl VideoTrack {
             chunked: false,
             exact: false,
             parts: None,
-            layout: None,
             acks: 0,
             receipts: 0,
             hub,
@@ -430,7 +428,6 @@ impl VideoTrack {
     /// under its own generation.
     pub(super) fn bind(&mut self, display: Option<Arc<DisplayClient>>) -> Vec<Value> {
         drop(self.retire());
-        self.layout = None;
         self.display = display;
         let mut records = Vec::new();
         self.serve(&mut records);
@@ -490,7 +487,9 @@ impl VideoTrack {
     /// epoch's first unit, which is a key unit. A unit the wire refuses, or
     /// a subscription the producer ended, ends the request as unavailable. A
     /// unit that is not `fresh` (the viewer's request or the display moved
-    /// on, which the writer applies next) is not written.
+    /// on, which the writer applies next) is not written. A layout applied
+    /// since a unit's capture never withholds it: each picture paints under
+    /// its own geometry, and the next capture follows the new layout.
     pub(super) fn deliver(
         &mut self,
         delivery: Delivery,
@@ -511,16 +510,6 @@ impl VideoTrack {
             }
             Delivery::Ended(_) => return self.refused(),
         };
-        // A key that was already encoding before an applied layout must not
-        // start its replacement epoch. End that subscription's chain and ask
-        // the same producer for the actual current geometry instead.
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|applied| !unit.follows(&applied.surface, applied.window))
-        {
-            return (self.restart(), None);
-        }
         if !self.coded_capacity && unit.data.len() > super::wire::LEGACY_VIDEO_BYTES {
             // Before started or any body: preserve the established track-only
             // unsupported transition, leaving the peer's audio/input intact.
@@ -597,37 +586,6 @@ impl VideoTrack {
     /// browser-presentation-units); without it the producer sends none.
     pub(super) fn declare_exact(&mut self, supported: bool) {
         self.exact = supported;
-    }
-
-    /// An actual layout can make a partial picture obsolete before it could
-    /// paint. Retake the same standing subscription, retaining its producer
-    /// while the replacement is taken; started/seq1 names the new key epoch.
-    pub(super) fn applied(&mut self, applied: &super::presentation::Applied) -> Vec<Value> {
-        if !self.chunked
-            || self
-                .display
-                .as_ref()
-                .is_some_and(|display| display.surface().generation != applied.surface.generation)
-        {
-            return Vec::new();
-        }
-        self.layout = Some(applied.clone());
-        if self
-            .parts
-            .as_ref()
-            .is_none_or(|parts| parts.follows(&applied.surface, applied.window))
-        {
-            return Vec::new();
-        }
-        self.restart()
-    }
-
-    fn restart(&mut self) -> Vec<Value> {
-        let previous = self.retire();
-        let mut records = Vec::new();
-        self.serve(&mut records);
-        drop(previous);
-        records
     }
 
     pub(super) async fn part_ready(&self) {
@@ -1023,10 +981,11 @@ mod tests {
         }
     }
 
-    /// A layout change never retires a picture. One in flight when the
-    /// window narrows completes, one encoded under the previous window is
-    /// still delivered, each under its own geometry, and the next, under the
-    /// new window, follows them in the same epoch.
+    /// A layout change never retires a picture: it reaches the producer's
+    /// next capture, never the track. One in flight when the window narrows
+    /// completes, one encoded under the previous window is still delivered,
+    /// each under its own geometry, and the next, under the new window,
+    /// follows them in the same epoch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_layout_change_never_retires_a_picture_encoded_or_in_flight() {
         if !encoder() {
@@ -1038,17 +997,12 @@ mod tests {
         let _screen = FakeScreen::new(helper);
         let (mut track, inbox, feedback) = served_chunk_track(&display);
         let surface = display.surface();
-        let narrowed = super::super::presentation::Applied {
-            surface: surface.clone(),
-            window: (1600, 1888),
-        };
 
         let (records, _) = track.deliver(Delivery::Unit(picture(&surface, 1, true, 1840)), true);
         assert_eq!(records[0]["state"], "started");
         let stream = records[0]["streamId"].clone();
         let first = header(&track.part().expect("the first part"));
         track.part_sent();
-        assert!(track.applied(&narrowed).is_empty(), "no record");
         assert!(
             track.parts.is_some(),
             "a layout change retired the picture in flight"

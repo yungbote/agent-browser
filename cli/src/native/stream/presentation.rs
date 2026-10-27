@@ -156,13 +156,6 @@ impl Presentation {
         self.cell.subscribe()
     }
 
-    /// The current owner's actually applied layout, never merely requested
-    /// dimensions. Media retirement and the public acknowledgement read the
-    /// same canonical attempt.
-    pub(crate) fn applied(&self) -> Option<Applied> {
-        self.cell.borrow().current_attempt()?.applied.clone()
-    }
-
     pub(crate) fn configured(&self) -> bool {
         self.cell.borrow().owner.is_some()
     }

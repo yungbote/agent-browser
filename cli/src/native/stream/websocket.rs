@@ -967,23 +967,17 @@ async fn handle_ws_client(
                 }
                 pending_frame = true;
             }
-            changed = presentation_rx.changed(), if initial_config.presentation.is_some()
-                || (initial_config.video_chunks && initial_config.video_coded_capacity) => {
+            changed = presentation_rx.changed(), if initial_config.presentation.is_some() => {
                 if changed.is_err() { break; }
                 let config = config_rx.borrow().presentation;
                 if let Some(config) = config {
                     presentation.claim_if_available(connection_id, config);
                 }
                 presentation_rx.borrow_and_update();
-                let records = match (video.as_mut(), presentation.applied()) {
-                    (Some(track), Some(applied)) => track.applied(&applied),
-                    _ => Vec::new(),
-                };
                 next_allowed = deadline_from(last_sent, presentation.client_fps(connection_id, config_rx.borrow().max_fps, controlled));
                 if let Some(config) = config {
                     if ws_tx.send(Message::Text(presentation.acknowledgment(connection_id, config).to_string())).await.is_err() { break; }
                 }
-                if !send_records(&mut ws_tx, records).await { break; }
             }
             changed = custody_rx.changed() => {
                 if changed.is_err() { break; }
