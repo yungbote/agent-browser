@@ -278,6 +278,165 @@ fn private_host_boot_requires_the_actual_role_namespace_session_and_sandbox() {
     }
 }
 
+/// Reader-first compatibility is explicit: an old Host is not an HR3 Host.
+/// Role capture is process-start state, so exercise each role in its own
+/// process as the existing workspace-role tests do.
+#[test]
+fn legacy_roles_cannot_adopt_private_holder_authority_without_boot() {
+    const TEST: &str = "native::agent_channel::tests::legacy_roles_cannot_adopt_private_holder_authority_without_boot";
+    const CHILD: &str = "AMBIT_HR3_LEGACY_ROLE_TEST_CHILD";
+    let role = match std::env::var(CHILD) {
+        Ok(role) => role,
+        Err(_) => {
+            for role in ["browser_host", "code", "absent"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, role)
+                    .env_remove(lifecycle::BOOT_ENV);
+                if role == "absent" {
+                    child.env_remove("AMBIT_WORKSPACE_ROLE");
+                } else {
+                    child.env("AMBIT_WORKSPACE_ROLE", role);
+                }
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{role}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+    };
+    crate::test_utils::e2e(move || async move {
+        let (host, holder) = holder_fixture();
+        let env = crate::test_utils::EnvGuard::new(&[
+            lifecycle::BOOT_ENV,
+            "AGENT_BROWSER_REQUIRE_SANDBOX",
+            "AGENT_BROWSER_NAMESPACE",
+        ]);
+        env.remove(lifecycle::BOOT_ENV);
+        env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+        env.set("AGENT_BROWSER_NAMESPACE", &host.profile_id.replace('-', ""));
+        let state = Arc::new(tokio::sync::Mutex::new(
+            crate::native::actions::DaemonState::new(),
+        ));
+        let (namespace, custody, control, operations) = {
+            let state = state.lock().await;
+            (
+                state.namespace.clone(),
+                state.site_custody.clone(),
+                state.browser_control.clone(),
+                state.playwright_operations.clone(),
+            )
+        };
+        let agents =
+            AgentChannels::for_daemon("browser", namespace.clone(), state.clone(), custody.clone())
+                .await
+                .unwrap();
+        // The daemon's sole lifecycle listener branch is gated by this value.
+        assert!(!agents.strict_host());
+        let _ = agents.endpoint.artifact.value.set(Ok(DIGEST.into()));
+        agents.endpoint.artifact.started.call_once(|| {});
+        let binding = json!({"version":1,"namespace":host.profile_id.replace('-',""),"session":"browser","requireSandbox":true,"browserHost":role=="browser_host"});
+        let first = hello(CHANNEL_A, json!({"binding":binding}));
+        let mut public = Host::open_native(&agents, first.clone()).await;
+        let greeting = public.reply().await;
+        assert_eq!(greeting["success"], true, "{role}: {greeting}");
+        assert!(!greeting["data"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(lifecycle::FEATURE)));
+        let inspected = crate::native::daemon::execute_control_command(
+            &state,
+            &control,
+            &operations,
+            &agents,
+            &json!({"action":crate::native::browser_control::ACTION,"op":"inspect"}),
+            None,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(
+            inspected["success"], true,
+            "legacy public control stays usable: {inspected}"
+        );
+        let private = holder::Binding {
+            host: host.clone(),
+            holder: holder.clone(),
+        };
+        assert!(agents.bind_control(&private).is_err());
+        assert!(agents
+            .pending_control_acquire(&private, &operations)
+            .is_err());
+        let mut claimed = first;
+        claimed["channel"] = json!(CHANNEL_B);
+        claimed["binding"]["holder"] = json!(holder);
+        let mut refused = Host::open_native(&agents, claimed).await;
+        assert_eq!(
+            refused.reply().await["success"],
+            false,
+            "a legacy channel cannot infer a current holder"
+        );
+        let _ = refused.writer.shutdown().await;
+        refused.served.await.unwrap();
+        for request in [
+            lifecycle::Request::Attach { host: host.clone() },
+            lifecycle::Request::Status { host: host.clone() },
+            lifecycle::Request::Activate {
+                host: host.clone(),
+                holder: holder.clone(),
+                expected_previous_holder_id: None,
+            },
+            lifecycle::Request::Quiesce {
+                host: host.clone(),
+                holder: holder.clone(),
+            },
+        ] {
+            let refused = agents.lifecycle_request(request).await;
+            assert_eq!(refused["success"], false);
+            assert!(refused.get("data").is_none());
+        }
+        let valid = serde_json::to_value(host.boot()).unwrap();
+        let mut partial = valid.clone();
+        partial.as_object_mut().unwrap().remove("authorityEpoch");
+        let mut numeric = valid.clone();
+        numeric["generation"] = json!(1);
+        for malformed in [
+            "".to_owned(),
+            "{}".into(),
+            "null".into(),
+            partial.to_string(),
+            numeric.to_string(),
+            serde_json::to_string(&host).unwrap(),
+        ] {
+            env.set(lifecycle::BOOT_ENV, &malformed);
+            assert!(
+                AgentChannels::for_daemon(
+                    "browser",
+                    namespace.clone(),
+                    state.clone(),
+                    custody.clone()
+                )
+                .await
+                .is_err(),
+                "a supplied invalid/partial Boot never falls back: role={role}"
+            );
+        }
+        // Even changing the environment to a valid Boot cannot promote an
+        // already constructed legacy daemon into the new protocol.
+        env.set(lifecycle::BOOT_ENV, &valid.to_string());
+        assert!(!agents.strict_host());
+        assert!(agents.bind_control(&private).is_err());
+        assert!(!control.lock().await.holder_has_custody());
+        assert!(state.lock().await.browser.is_none());
+        public.writer.shutdown().await.unwrap();
+        public.served.await.unwrap();
+    });
+}
+
 #[test]
 fn unfinished_stopped_channel_cannot_be_reopened_after_ledger_eviction() {
     let (host, holder) = holder_fixture();
