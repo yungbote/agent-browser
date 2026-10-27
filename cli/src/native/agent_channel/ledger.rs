@@ -397,6 +397,11 @@ impl Ledger {
                     let Some(current) = host.current.as_mut() else {
                         return false;
                     };
+                    // A stopped descriptor can be evicted before its serve
+                    // finishes. The holder inventory still owns that id.
+                    if current.channels.contains(&channel) {
+                        return false;
+                    }
                     if current.draining
                         || current.error.is_some()
                         || holder != Some(&current.holder)

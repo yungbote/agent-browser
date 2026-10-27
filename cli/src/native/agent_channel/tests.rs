@@ -250,6 +250,24 @@ fn holder_endpoint(host: &holder::HostGeneration) -> Arc<Endpoint> {
     Arc::new(endpoint)
 }
 
+#[test]
+fn unfinished_stopped_channel_cannot_be_reopened_after_ledger_eviction() {
+    let (host, holder) = holder_fixture();
+    let endpoint = holder_endpoint(&host);
+    endpoint.activate_holder(&host, &holder, None).unwrap();
+    let unfinished = ChannelId::parse(CHANNEL_A).unwrap();
+    assert!(endpoint.ledger.open_bound(unfinished, Some(&holder)));
+    endpoint.ledger.end(unfinished); // Stop is not serve/cleanup completion.
+    for number in 1..=1024 {
+        let channel = ChannelId::parse(&uuid::Uuid::from_u128(number).to_string()).unwrap();
+        assert!(endpoint.ledger.open_bound(channel, Some(&holder)));
+        endpoint.ledger.end(channel);
+        endpoint.ledger.finished_channel(channel, Ok(()));
+    }
+    assert_eq!(endpoint.holder_status(&host).unwrap().pending_channels, 1);
+    assert!(!endpoint.ledger.open_bound(unfinished,Some(&holder)),"forgetting a stopped descriptor must not admit a second serve into the same pending inventory slot");
+}
+
 fn holder_hello(
     channel: &str,
     host: &holder::HostGeneration,
