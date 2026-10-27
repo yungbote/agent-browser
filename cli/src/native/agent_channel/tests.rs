@@ -344,12 +344,29 @@ async fn holder_quiescence_stops_different_actions_and_waits_for_actual_work() {
     late.writer.shutdown().await.unwrap();
     drop(late.writer);
     late.served.await.unwrap();
+    draining.abort();
+    assert!(
+        draining.await.unwrap_err().is_cancelled(),
+        "losing the lifecycle caller cannot cancel old native work or make it clean"
+    );
     browser.go.notify_waiters();
-    let clean = tokio::time::timeout(Duration::from_secs(5), draining)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    for channel in channels {
+        channel.served.await.unwrap();
+    }
+    assert_eq!(
+        endpoint.holder_status(&host).unwrap().phase,
+        Some(holder::Phase::Draining)
+    );
+    assert!(endpoint
+        .activate_holder(&host, &successor, Some(&holder.id))
+        .is_err());
+    let clean = tokio::time::timeout(
+        Duration::from_secs(5),
+        endpoint.quiesce_holder(&host, &holder, browser.as_ref()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(clean.phase, Some(holder::Phase::Clean));
     assert_eq!(clean.host, host);
     assert_eq!(clean.holder, Some(holder.clone()));
@@ -359,9 +376,6 @@ async fn holder_quiescence_stops_different_actions_and_waits_for_actual_work() {
         "neither queued step starts after the holder fence"
     );
     assert_eq!(browser.ended().len(), 2);
-    for channel in channels {
-        channel.served.await.unwrap();
-    }
     assert_eq!(
         endpoint
             .quiesce_holder(&host, &holder, browser.as_ref())
@@ -391,6 +405,13 @@ async fn holder_quiescence_stops_different_actions_and_waits_for_actual_work() {
     assert!(endpoint.holder_status(&stale).is_err());
     assert!(endpoint
         .activate_holder(&stale, &successor, Some(&holder.id))
+        .is_err());
+    let mut stale_window = host.clone();
+    stale_window.window_ref.push_str("-other");
+    assert!(endpoint.holder_status(&stale_window).is_err());
+    assert!(endpoint
+        .quiesce_holder(&stale_window, &successor, browser.as_ref())
+        .await
         .is_err());
 }
 
@@ -2728,7 +2749,10 @@ fn e2e_holder_quiescence_real_chrome_barrier_program_and_cleanup_failure() {
         )
         .await;
         assert_eq!(d.reply().await["success"], true);
-        d.send(sequence(2, "1", json!([title()]), &path)).await;
+        d.send(json!({"type":"site_sessions.offer","id":2,"sites":[]}))
+            .await;
+        assert_eq!(d.reply().await["success"], true);
+        d.send(sequence(3, "1", json!([title()]), &path)).await;
         let read = d.reply().await;
         assert_eq!(read["success"], true, "{read}");
         {

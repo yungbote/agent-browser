@@ -90,3 +90,30 @@ fn positive_decimal(value: &str) -> bool {
         && value.bytes().all(|byte| byte.is_ascii_digit())
         && value.parse::<i64>().is_ok_and(|number| number > 0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bigint_coordinates_keep_canonical_string_identity() {
+        for value in ["1", "9007199254740993", "9223372036854775807"] {
+            assert!(positive_decimal(value));
+        }
+        for value in [
+            "",
+            "0",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1.0",
+            "1e3",
+            "9223372036854775808",
+            "１２",
+        ] {
+            assert!(!positive_decimal(value), "{value:?}");
+        }
+    }
+}
