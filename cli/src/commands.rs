@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 use std::io::{self, BufRead, Read};
 
 use crate::color;
@@ -3263,31 +3263,38 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     }
 }
 
+/// The number a command-line argument gives, as the command's JSON carries
+/// it: an integer stays an integer (`99`, never `99.0`), and any other
+/// finite value is the `f64` it reads as. Text, NaN and the infinities
+/// refuse with `usage`: the published schema's numbers and CDP's doubles
+/// are finite.
+fn finite_number(given: &str, usage: &'static str) -> Result<Number, ParseError> {
+    given
+        .parse::<i64>()
+        .map(Number::from)
+        .ok()
+        .or_else(|| given.parse::<f64>().ok().and_then(Number::from_f64))
+        .ok_or_else(|| ParseError::InvalidValue {
+            message: format!("Not a finite number: {given}"),
+            usage,
+        })
+}
+
 fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     const VALID: &[&str] = &["move", "down", "up", "wheel"];
+    const MOVE: &str = "mouse move <x> <y>";
+    const WHEEL: &str = "mouse wheel <dy> [dx]";
 
     match rest.first().copied() {
         Some("move") => {
-            let x_str = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
-                context: "mouse move".to_string(),
-                usage: "mouse move <x> <y>",
-            })?;
-            let y_str = rest.get(2).ok_or_else(|| ParseError::MissingArguments {
-                context: "mouse move".to_string(),
-                usage: "mouse move <x> <y>",
-            })?;
-            let x = x_str
-                .parse::<i32>()
-                .map_err(|_| ParseError::MissingArguments {
+            let coordinate = |index: usize| match rest.get(index) {
+                Some(given) => finite_number(given, MOVE),
+                None => Err(ParseError::MissingArguments {
                     context: "mouse move".to_string(),
-                    usage: "mouse move <x> <y>",
-                })?;
-            let y = y_str
-                .parse::<i32>()
-                .map_err(|_| ParseError::MissingArguments {
-                    context: "mouse move".to_string(),
-                    usage: "mouse move <x> <y>",
-                })?;
+                    usage: MOVE,
+                }),
+            };
+            let (x, y) = (coordinate(1)?, coordinate(2)?);
             Ok(json!({ "id": id, "action": "mousemove", "x": x, "y": y }))
         }
         Some("down") => {
@@ -3297,11 +3304,11 @@ fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
             Ok(json!({ "id": id, "action": "mouseup", "button": rest.get(1).unwrap_or(&"left") }))
         }
         Some("wheel") => {
-            let dy = rest
-                .get(1)
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(100);
-            let dx = rest.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let delta = |index: usize, absent: i64| match rest.get(index) {
+                Some(given) => finite_number(given, WHEEL),
+                None => Ok(Number::from(absent)),
+            };
+            let (dy, dx) = (delta(1, 100)?, delta(2, 0)?);
             Ok(json!({ "id": id, "action": "wheel", "deltaX": dx, "deltaY": dy }))
         }
         Some(sub) => Err(ParseError::UnknownSubcommand {

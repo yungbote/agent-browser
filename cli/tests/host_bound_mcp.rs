@@ -266,13 +266,16 @@ fn host_overrides_are_rejected_before_daemon_start() {
 #[test]
 fn host_fractional_point_reaches_the_daemon_as_a_whole_pixel_one_does() {
     let host = Host::new();
-    host.configure(Some(json!({ "targetId": "unopened", "loaderId": "unopened",
-        "pageGeneration": "unopened", "geometrySha256": "sha256:unopened" })));
-    for point in [json!({ "x": 99, "y": 248 }), json!({ "x": 99.5, "y": 248.5 })] {
+    let unopened = json!({ "targetId": "unopened", "loaderId": "unopened",
+        "pageGeneration": "unopened", "geometrySha256": "sha256:unopened" });
+    host.configure(Some(unopened));
+    for point in [
+        json!({ "x": 99, "y": 248 }),
+        json!({ "x": 99.5, "y": 248.5 }),
+    ] {
         let moved = host.call("agent_browser_mouse_move", point);
         assert_eq!(
-            moved["structuredContent"]["response"]["code"],
-            "browser_observation_stale",
+            moved["structuredContent"]["response"]["code"], "browser_observation_stale",
             "{moved}"
         );
     }
