@@ -52,8 +52,75 @@ async fn next(viewer: &mut Viewer) -> (Value, Vec<u8>) {
     }
 }
 
+/// A chunked page's video receiver: a `received` receipt for every part and
+/// an ACK once a picture is whole, as the page sends them.
+#[derive(Default)]
+struct Painter {
+    /// The first part's header of the picture being received.
+    picture: Value,
+    received: usize,
+    /// The first part's header of each picture painted, in order.
+    painted: Vec<Value>,
+}
+
+impl Painter {
+    /// One part of the picture being received: the replies it is owed.
+    fn take(&mut self, part: &Value, body: &[u8]) -> Vec<Value> {
+        if part["offset"] == 0 {
+            self.picture = part.clone();
+            self.received = 0;
+        }
+        assert_eq!(
+            (&part["streamId"], &part["seq"]),
+            (&self.picture["streamId"], &self.picture["seq"]),
+            "one picture at a time"
+        );
+        assert_eq!(part["offset"], self.received, "contiguous parts");
+        self.received += body.len();
+        let (stream, seq) = (&part["streamId"], &part["seq"]);
+        let mut replies = vec![json!({"type":"received","track":"video",
+            "streamId":stream,"seq":seq,"offset":self.received})];
+        if self.picture["byteLength"] == self.received {
+            replies.push(json!({"type":"ack","track":"video","streamId":stream,"seq":seq}));
+            self.painted.push(self.picture.clone());
+        }
+        replies
+    }
+}
+
+async fn send_all(viewer: &mut Viewer, replies: Vec<Value>) {
+    for reply in replies {
+        viewer.send(Message::Text(reply.to_string())).await.unwrap();
+    }
+}
+
+/// Receives the viewer's video as the page does until the first part of a
+/// picture of `window`, and returns that part. No picture is ever retired,
+/// so no `started` may come.
+async fn paint_until(viewer: &mut Viewer, painter: &mut Painter, window: (u32, u32)) -> Value {
+    loop {
+        let (record, body) = next(viewer).await;
+        assert_ne!(
+            (&record["type"], &record["state"]),
+            (&json!("video"), &json!("started")),
+            "a layout change retired a picture: {record}"
+        );
+        if record["type"] != "media" || record["track"] != "video" {
+            continue;
+        }
+        if record["offset"] == 0
+            && (&record["visible"]["width"], &record["visible"]["height"])
+                == (&json!(window.0), &json!(window.1))
+        {
+            return record;
+        }
+        let replies = painter.take(&record, &body);
+        send_all(viewer, replies).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_progress() {
+async fn a_presentation_change_completes_the_native_pictures_in_flight_and_the_next_follows_it() {
     assert!(crate::native::video::encodes(
         crate::native::video::VideoCodec::Av1Full
     ));
@@ -167,17 +234,22 @@ async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_
         ))
         .await
         .unwrap();
+    // Every part is taken as it arrives; its receipts wait until the layout
+    // has applied, so both pictures are still in flight when it does.
+    let mut painter = Painter::default();
+    let mut withheld = Vec::new();
     let old_stream = loop {
         let (record, body) = next(&mut viewer).await;
         if record["type"] == "media" && record["track"] == "video" {
             assert_eq!(record["offset"], 0);
             assert!(record["byteLength"].as_u64().unwrap() > 3072);
             assert!(!body.is_empty() && body.len() <= 1024);
-            break record["streamId"].as_str().unwrap().to_owned();
+            withheld.extend(painter.take(&record, &body));
+            break record["streamId"].clone();
         }
     };
-    // A secondary B viewer declares no presenter identity. It still follows
-    // the same applied window and must retire its own held first picture.
+    // A secondary B viewer declares no presenter identity and keeps its own
+    // picture in flight across the same layout.
     let target = format!("ws://127.0.0.1:{}/?frames=binary&cursor=viewer&visible=crop&video=av1-444&videoCapacity=coded&videoFraming=chunks", server.port());
     let (mut secondary, _) = tokio_tungstenite::connect_async(target).await.unwrap();
     loop {
@@ -192,11 +264,14 @@ async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_
         ))
         .await
         .unwrap();
+    let mut secondary_painter = Painter::default();
+    let mut secondary_withheld = Vec::new();
     let old_secondary = loop {
-        let (record, _) = next(&mut secondary).await;
+        let (record, body) = next(&mut secondary).await;
         if record["type"] == "media" && record["track"] == "video" {
             assert_eq!(record["offset"], 0);
-            break record["streamId"].as_str().unwrap().to_owned();
+            secondary_withheld.extend(secondary_painter.take(&record, &body));
+            break record["streamId"].clone();
         }
     };
     // No received-prefix or paint ACK exists. The live native writer must
@@ -206,7 +281,10 @@ async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_
         .send(json!({"type":"activity","sample":"during-partial"}).to_string())
         .unwrap();
     loop {
-        let (record, _) = next(&mut viewer).await;
+        let (record, body) = next(&mut viewer).await;
+        if record["type"] == "media" && record["track"] == "video" {
+            withheld.extend(painter.take(&record, &body));
+        }
         if record["type"] == "activity" {
             assert_eq!(record["sample"], "during-partial");
             break;
@@ -219,72 +297,31 @@ async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_
         ))
         .await
         .unwrap();
-    let mut successor_part_ms = None;
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut applied = false;
-        let mut started = None;
-        loop {
-            let (record, body) = next(&mut viewer).await;
-            if record["type"] == "presentation" && record["applied"]["width"] == 320 {
-                applied = true;
-            }
-            if record["type"] == "video"
-                && record["state"] == "started"
-                && record["streamId"] != old_stream
-            {
-                assert!(applied);
-                assert_eq!(record["generation"], 1);
-                started = Some(record["streamId"].clone());
-            }
-            if record["type"] == "media"
-                && record["track"] == "video"
-                && record["streamId"] != old_stream
-            {
-                assert!(applied, "applied geometry precedes successor pixels");
-                assert_eq!(started.as_ref(), Some(&record["streamId"]));
-                assert_eq!(record["seq"], 1);
-                assert_eq!(record["key"], true);
-                assert_eq!(record["offset"], 0);
-                assert_eq!(record["visible"]["width"], 320);
-                assert_eq!(record["visible"]["height"], 240);
-                assert!(!body.is_empty());
-                successor_part_ms = Some(presentation_at.elapsed().as_secs_f64() * 1000.0);
-                return;
-            }
+    loop {
+        let (record, body) = next(&mut viewer).await;
+        if record["type"] == "media" && record["track"] == "video" {
+            withheld.extend(painter.take(&record, &body));
         }
+        if record["type"] == "presentation" && record["applied"]["width"] == 320 {
+            break;
+        }
+    }
+    send_all(&mut viewer, withheld).await;
+    send_all(&mut secondary, secondary_withheld).await;
+    let followed = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            paint_until(&mut viewer, &mut painter, (320, 240)),
+            paint_until(&mut secondary, &mut secondary_painter, (320, 240)),
+        )
     })
     .await;
-    let secondary_result = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut started = None;
-        loop {
-            let (record, _) = next(&mut secondary).await;
-            if record["type"] == "video"
-                && record["state"] == "started"
-                && record["streamId"] != old_secondary
-            {
-                assert_eq!(record["generation"], 1);
-                started = Some(record["streamId"].clone());
-            }
-            if record["type"] == "media"
-                && record["track"] == "video"
-                && record["streamId"] != old_secondary
-            {
-                assert_eq!(started.as_ref(), Some(&record["streamId"]));
-                assert_eq!(record["seq"], 1);
-                assert_eq!(record["offset"], 0);
-                assert_eq!(record["visible"]["width"], 320);
-                assert_eq!(record["visible"]["height"], 240);
-                return;
-            }
-        }
-    })
-    .await;
+    let next_window_ms = presentation_at.elapsed().as_secs_f64() * 1000.0;
     let applied_window = display.window();
     println!(
         "NATIVE_B_PRESENTATION {}",
-        json!({"appliedWindow":applied_window,
-        "layoutEpoch":display.layout_epoch(),"successorBeforePaint":result.is_ok(),
-        "secondarySuccessorBeforePaint":secondary_result.is_ok(),"successorFirstPartMs":successor_part_ms})
+        json!({"appliedWindow":applied_window,"layoutEpoch":display.layout_epoch(),
+        "painted":painter.painted.len(),"secondaryPainted":secondary_painter.painted.len(),
+        "nextWindowFirstPartMs":followed.is_ok().then_some(next_window_ms)})
     );
     let _ = viewer.close(None).await;
     let _ = secondary.close(None).await;
@@ -301,12 +338,40 @@ async fn presentation_retires_a_native_partial_picture_before_any_paint_or_byte_
         (320, 240),
         "the native layout itself applied"
     );
-    assert!(
-        result.is_ok(),
-        "applied presentation did not retire held partial before paint"
-    );
-    assert!(
-        secondary_result.is_ok(),
-        "nonpresenting B viewer also retires obsolete partial"
-    );
+    let (next_picture, next_secondary) =
+        followed.expect("the next capture follows the applied window");
+    for (painter, next, stream) in [
+        (&painter, &next_picture, &old_stream),
+        (&secondary_painter, &next_secondary, &old_secondary),
+    ] {
+        let held = painter.painted.first().expect("a picture painted");
+        assert_eq!(
+            (&held["streamId"], &held["seq"]),
+            (stream, &json!(1)),
+            "the picture in flight completed and was painted"
+        );
+        assert_eq!(
+            (&held["visible"]["width"], &held["visible"]["height"]),
+            (&json!(640), &json!(480)),
+            "under its own geometry"
+        );
+        for (index, picture) in painter.painted.iter().enumerate() {
+            assert_eq!(
+                (&picture["streamId"], &picture["seq"]),
+                (stream, &json!(index + 1))
+            );
+        }
+        assert_eq!(
+            (&next["streamId"], &next["seq"]),
+            (stream, &json!(painter.painted.len() + 1)),
+            "the next capture continues the epoch"
+        );
+        if painter
+            .painted
+            .last()
+            .is_some_and(|last| last["coded"] != next["coded"])
+        {
+            assert_eq!(next["key"], true, "a new coded size begins at a key unit");
+        }
+    }
 }

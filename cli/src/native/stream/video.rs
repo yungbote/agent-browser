@@ -800,6 +800,73 @@ mod tests {
         &bytes[end..]
     }
 
+    /// A chunked viewer served from `display`, its request enabled.
+    fn served_chunk_track(
+        display: &Arc<DisplayClient>,
+    ) -> (VideoTrack, VideoInbox, watch::Receiver<Feedback>) {
+        let (mut track, inbox, feedback) =
+            VideoTrack::new(hub(Some(display.clone())), declared("av1-444"), true, 0);
+        track.declare_coded_capacity(true);
+        track.declare_chunks(true);
+        track.bind(Some(display.clone()));
+        assert!(
+            track.request(demand(true, 7)).is_empty(),
+            "answered by started"
+        );
+        (track, inbox, feedback)
+    }
+
+    /// A picture of `surface` captured at `ts`, its window `width` wide.
+    fn picture(
+        surface: &crate::native::display::Surface,
+        ts: u64,
+        key: bool,
+        width: u32,
+    ) -> Arc<Unit> {
+        Arc::new(Unit {
+            ts,
+            key,
+            visible: crate::native::display::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height: 1888,
+            },
+            surface: surface.clone(),
+            codec_string: key.then(|| "av01.1.12M.08".into()),
+            ..Arc::try_unwrap(chunk_unit()).expect("its only owner")
+        })
+    }
+
+    /// The viewer receives every remaining part of the held picture as it is
+    /// written, then paints it. Returns the header of each part it received.
+    fn paint(
+        track: &mut VideoTrack,
+        inbox: &VideoInbox,
+        feedback: &watch::Receiver<Feedback>,
+    ) -> Vec<Value> {
+        let mut parts = Vec::new();
+        while let Some(part) = track.part() {
+            let fields = header(&part);
+            let end = fields["offset"].as_u64().unwrap() as usize + part_payload(&part).len();
+            track.part_sent();
+            inbox.received(&json!({"type":"received","track":"video",
+                "streamId":fields["streamId"],"seq":fields["seq"],"offset":end}));
+            track.feedback(*feedback.borrow());
+            parts.push(fields);
+        }
+        assert!(
+            track.parts.as_ref().is_some_and(Parts::complete),
+            "written in full"
+        );
+        let last = parts.last().expect("a part received");
+        inbox.acknowledge(&json!({"type":"ack","track":"video",
+            "streamId":last["streamId"],"seq":last["seq"]}));
+        track.feedback(*feedback.borrow());
+        assert!(track.parts.is_none(), "painted");
+        parts
+    }
+
     /// With diagnostics on, a unit's stages are logged once, when its last
     /// part is written, with the write time after every producer stage; a
     /// unit recorded without them logs nothing.
@@ -954,6 +1021,111 @@ mod tests {
             assert_eq!(track.parts.as_ref().unwrap().in_flight(), pending);
             assert_eq!(track.flow.last_sent(), None);
         }
+    }
+
+    /// A layout change never retires a picture. One in flight when the
+    /// window narrows completes, one encoded under the previous window is
+    /// still delivered, each under its own geometry, and the next, under the
+    /// new window, follows them in the same epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_layout_change_never_retires_a_picture_encoded_or_in_flight() {
+        if !encoder() {
+            return;
+        }
+        let crate::native::display::TestPictures {
+            display, helper, ..
+        } = DisplayClient::test_pictures();
+        let _screen = FakeScreen::new(helper);
+        let (mut track, inbox, feedback) = served_chunk_track(&display);
+        let surface = display.surface();
+        let narrowed = super::super::presentation::Applied {
+            surface: surface.clone(),
+            window: (1600, 1888),
+        };
+
+        let (records, _) = track.deliver(Delivery::Unit(picture(&surface, 1, true, 1840)), true);
+        assert_eq!(records[0]["state"], "started");
+        let stream = records[0]["streamId"].clone();
+        let first = header(&track.part().expect("the first part"));
+        track.part_sent();
+        assert!(track.applied(&narrowed).is_empty(), "no record");
+        assert!(
+            track.parts.is_some(),
+            "a layout change retired the picture in flight"
+        );
+        let rest = paint(&mut track, &inbox, &feedback);
+        assert_eq!(
+            (
+                &first["streamId"],
+                &first["seq"],
+                &first["visible"]["width"]
+            ),
+            (&stream, &json!(1), &json!(1840))
+        );
+        assert!(rest
+            .iter()
+            .all(|part| part["streamId"] == stream && part["seq"] == 1));
+
+        let (records, _) = track.deliver(Delivery::Unit(picture(&surface, 2, false, 1840)), true);
+        assert!(
+            track.parts.is_some(),
+            "a layout change discarded a picture of the previous window"
+        );
+        assert!(records.is_empty(), "in the same epoch");
+        let parts = paint(&mut track, &inbox, &feedback);
+        assert_eq!(
+            (
+                &parts[0]["streamId"],
+                &parts[0]["seq"],
+                &parts[0]["visible"]["width"]
+            ),
+            (&stream, &json!(2), &json!(1840))
+        );
+
+        let (records, _) = track.deliver(Delivery::Unit(picture(&surface, 3, false, 1600)), true);
+        assert!(records.is_empty(), "the new window, in the same epoch");
+        let parts = paint(&mut track, &inbox, &feedback);
+        assert_eq!(
+            (
+                &parts[0]["streamId"],
+                &parts[0]["seq"],
+                &parts[0]["visible"]["width"]
+            ),
+            (&stream, &json!(3), &json!(1600))
+        );
+    }
+
+    /// A replaced display is another surface generation, whose pictures can
+    /// never continue the previous display's stream: binding it retires the
+    /// picture in flight, and its first key unit begins a new epoch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_display_retires_the_picture_in_flight_and_begins_a_new_epoch() {
+        if !encoder() {
+            return;
+        }
+        let previous = DisplayClient::test_pictures();
+        let replacement = DisplayClient::test_pictures();
+        let _screens = (
+            FakeScreen::new(previous.helper),
+            FakeScreen::new(replacement.helper),
+        );
+        let (old, new) = (previous.display.surface(), replacement.display.surface());
+        assert_ne!(old.generation, new.generation);
+        let (mut track, _inbox, _feedback) = served_chunk_track(&previous.display);
+        let held = picture(&old, 1, true, 1840);
+        let (records, _) = track.deliver(Delivery::Unit(held.clone()), true);
+        let stream = records[0]["streamId"].clone();
+        track.part().expect("the first part");
+        track.part_sent();
+        assert!(track.bind(Some(replacement.display.clone())).is_empty());
+        assert!(track.parts.is_none());
+        assert_eq!(Arc::strong_count(&held), 1, "its storage released");
+        let (records, _) = track.deliver(Delivery::Unit(picture(&new, 2, true, 1840)), true);
+        assert_eq!(
+            (&records[0]["state"], &records[0]["generation"]),
+            (&json!("started"), &json!(7))
+        );
+        assert_ne!(records[0]["streamId"], stream, "a new epoch");
     }
 
     #[test]
