@@ -3263,21 +3263,28 @@ fn parse_find(rest: &[&str], id: &str) -> Result<Value, ParseError> {
     }
 }
 
-/// The number a command-line argument gives, as the command's JSON carries
-/// it: an integer stays an integer (`99`, never `99.0`), and any other
-/// finite value is the `f64` it reads as. Text, NaN and the infinities
-/// refuse with `usage`: the published schema's numbers and CDP's doubles
-/// are finite.
-fn finite_number(given: &str, usage: &'static str) -> Result<Number, ParseError> {
+/// The finite number a command-line argument gives, as the float it reads
+/// as. Text, NaN and the infinities refuse with `usage`: the published
+/// schema's numbers and CDP's doubles are finite.
+fn finite_float(given: &str, usage: &'static str) -> Result<Number, ParseError> {
     given
-        .parse::<i64>()
-        .map(Number::from)
+        .parse::<f64>()
         .ok()
-        .or_else(|| given.parse::<f64>().ok().and_then(Number::from_f64))
+        .and_then(Number::from_f64)
         .ok_or_else(|| ParseError::InvalidValue {
             message: format!("Not a finite number: {given}"),
             usage,
         })
+}
+
+/// The number a command-line argument gives, as the command's JSON carries
+/// it: an integer stays an integer (`99`, never `99.0`), and any other
+/// value is its `finite_float`.
+fn finite_number(given: &str, usage: &'static str) -> Result<Number, ParseError> {
+    given
+        .parse::<i64>()
+        .map(Number::from)
+        .or_else(|_| finite_float(given, usage))
 }
 
 fn parse_mouse(rest: &[&str], id: &str) -> Result<Value, ParseError> {
@@ -3359,14 +3366,9 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                     usage: "set viewport <width> <height> [scale]",
                 })?;
             let mut cmd = json!({ "id": id, "action": "viewport", "width": w, "height": h });
-            if let Some(scale_str) = rest.get(3) {
-                let scale = scale_str
-                    .parse::<f64>()
-                    .map_err(|_| ParseError::MissingArguments {
-                        context: "set viewport".to_string(),
-                        usage: "set viewport <width> <height> [scale]",
-                    })?;
-                cmd["deviceScaleFactor"] = json!(scale);
+            if let Some(scale) = rest.get(3) {
+                cmd["deviceScaleFactor"] =
+                    json!(finite_float(scale, "set viewport <width> <height> [scale]")?);
             }
             Ok(cmd)
         }
@@ -3386,18 +3388,8 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 context: "set geo".to_string(),
                 usage: "set geo <latitude> <longitude>",
             })?;
-            let lat = lat_str
-                .parse::<f64>()
-                .map_err(|_| ParseError::MissingArguments {
-                    context: "set geo".to_string(),
-                    usage: "set geo <latitude> <longitude>",
-                })?;
-            let lng = lng_str
-                .parse::<f64>()
-                .map_err(|_| ParseError::MissingArguments {
-                    context: "set geo".to_string(),
-                    usage: "set geo <latitude> <longitude>",
-                })?;
+            let lat = finite_float(lat_str, "set geo <latitude> <longitude>")?;
+            let lng = finite_float(lng_str, "set geo <latitude> <longitude>")?;
             Ok(json!({ "id": id, "action": "geolocation", "latitude": lat, "longitude": lng }))
         }
         Some("offline") => {
