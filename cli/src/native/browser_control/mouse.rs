@@ -30,6 +30,7 @@ use crate::native::activity::{InputSource, NativePointer};
 use crate::native::cdp::client::CdpClient;
 use crate::native::cdp::types::CdpEvent;
 use crate::native::display::{AtomicInput, DisplayClient, DisplayInfo, Surface};
+use crate::native::input::admit_mouse;
 
 const GEOMETRY: &str = "({scale:devicePixelRatio*(visualViewport?.scale??1),width:innerWidth,height:innerHeight,offsetX:visualViewport?.offsetLeft??0,offsetY:visualViewport?.offsetTop??0})";
 
@@ -441,22 +442,16 @@ impl<'a> Pacing<'a> {
     }
 }
 
-/// Page coordinates of a mouse event: both finite, or both absent where the
-/// event lands wherever the pointer is (a button pressed in place, a wheel).
+/// Page coordinates of an admitted mouse event (`admit_mouse`): both given,
+/// or both absent where the event lands wherever the pointer is (a button
+/// pressed in place, a wheel).
 fn coordinates(params: &Value) -> Result<Option<(f64, f64)>, String> {
-    let absent = |key: &str| params.get(key).is_none_or(Value::is_null);
-    if absent("x") && absent("y") {
-        return Ok(None);
+    match (params["x"].as_f64(), params["y"].as_f64()) {
+        (Some(x), Some(y)) => Ok(Some((x, y))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err("Invalid mouse x".into()),
+        (Some(_), None) => Err("Invalid mouse y".into()),
     }
-    let x = params["x"]
-        .as_f64()
-        .filter(|x| x.is_finite())
-        .ok_or("Invalid mouse x")?;
-    let y = params["y"]
-        .as_f64()
-        .filter(|y| y.is_finite())
-        .ok_or("Invalid mouse y")?;
-    Ok(Some((x, y)))
 }
 
 /// The modifier bit (Alt 1, Control 2, Meta 4, Shift 8) a key event's key
@@ -1193,6 +1188,7 @@ impl NativeMouse {
         allow_release_cleanup: bool,
         interrupts: &Interrupts,
     ) -> Result<bool, CommandError> {
+        admit_mouse(&params)?;
         // Do not turn another command into a retry of an unconfirmed reset.
         self.require_known()?;
         let result = self
@@ -1236,16 +1232,12 @@ impl NativeMouse {
             .ok_or("Unsupported mouse event type")?
             .to_owned();
         let point = coordinates(&params)?;
-        let notches = match event_type.as_str() {
-            "mouseWheel" => Some(
-                motion::notches((
-                    params["deltaX"].as_f64().unwrap_or(0.0),
-                    params["deltaY"].as_f64().unwrap_or(0.0),
-                ))
-                .ok_or("Invalid wheel delta: each axis must be finite and at most 32768")?,
-            ),
-            _ => None,
-        };
+        let notches = (event_type == "mouseWheel").then(|| {
+            motion::notches((
+                params["deltaX"].as_f64().unwrap_or(0.0),
+                params["deltaY"].as_f64().unwrap_or(0.0),
+            ))
+        });
         // A resize since the page was proven refuses before anything is sent.
         self.same_layout(display)?;
         if let Some(reason) = interrupts.pending() {

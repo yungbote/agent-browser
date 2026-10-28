@@ -35,9 +35,6 @@ pub(crate) const PASTE_ABOVE_CHARS: usize = 8;
 /// 100 of delta and keeps any remainder for the wheel's next event.
 pub(crate) const NOTCH_DELTA: f64 = 100.0;
 
-/// The most delta one wheel may carry on an axis: the helper's own bound.
-const MOST_WHEEL_DELTA: f64 = 32768.0;
-
 /// The longest a scroll turns the wheel, from its first notch until the
 /// scroller settles. A held gesture keeps its native input device; a longer
 /// distance turns more notches per event and fails if readback cannot prove
@@ -182,33 +179,29 @@ fn entered(event: &Value) -> usize {
 
 /// A wheel of `delta` per axis as the helper events that turn it, one per
 /// frame: each carries at most one notch per axis, and together they carry
-/// exactly `delta`. A wheel with no delta is one event. `None` when a delta
-/// is not finite or is beyond the helper's bound.
-pub(crate) fn notches(delta: (f64, f64)) -> Option<Vec<(f64, f64)>> {
+/// exactly `delta`. A wheel with no delta is one event. Each axis is within
+/// the bound every leg admits (`input::admit_mouse`), the helper's own.
+pub(crate) fn notches(delta: (f64, f64)) -> Vec<(f64, f64)> {
     let axis = |delta: f64| {
-        (delta.is_finite() && delta.abs() <= MOST_WHEEL_DELTA).then(|| {
-            let notch = NOTCH_DELTA.copysign(delta);
-            let whole = (delta.abs() / NOTCH_DELTA).floor() as usize;
-            let mut events = vec![notch; whole];
-            let rest = delta - notch * whole as f64;
-            if rest != 0.0 {
-                events.push(rest);
-            }
-            events
-        })
+        let notch = NOTCH_DELTA.copysign(delta);
+        let whole = (delta.abs() / NOTCH_DELTA).floor() as usize;
+        let mut events = vec![notch; whole];
+        let rest = delta - notch * whole as f64;
+        if rest != 0.0 {
+            events.push(rest);
+        }
+        events
     };
-    let (x, y) = (axis(delta.0)?, axis(delta.1)?);
+    let (x, y) = (axis(delta.0), axis(delta.1));
     let count = x.len().max(y.len()).max(1);
-    Some(
-        (0..count)
-            .map(|index| {
-                (
-                    x.get(index).copied().unwrap_or(0.0),
-                    y.get(index).copied().unwrap_or(0.0),
-                )
-            })
-            .collect(),
-    )
+    (0..count)
+        .map(|index| {
+            (
+                x.get(index).copied().unwrap_or(0.0),
+                y.get(index).copied().unwrap_or(0.0),
+            )
+        })
+        .collect()
 }
 
 /// How a round of `notches` goes out in at most `frames` wheel events, one
@@ -370,21 +363,17 @@ mod tests {
     fn a_wheel_turns_at_most_one_notch_per_axis_per_event() {
         assert_eq!(
             notches((250.0, -120.0)),
-            Some(vec![(100.0, -100.0), (100.0, -20.0), (50.0, 0.0)])
+            [(100.0, -100.0), (100.0, -20.0), (50.0, 0.0)]
         );
-        assert_eq!(notches((0.0, 300.0)), Some(vec![(0.0, 100.0); 3]));
-        assert_eq!(notches((0.0, 40.0)), Some(vec![(0.0, 40.0)]));
+        assert_eq!(notches((0.0, 300.0)), [(0.0, 100.0); 3]);
+        assert_eq!(notches((0.0, 40.0)), [(0.0, 40.0)]);
         // A wheel with no delta still goes, as one event.
-        assert_eq!(notches((0.0, 0.0)), Some(vec![(0.0, 0.0)]));
-        assert_eq!(notches((-0.0, 0.0)), Some(vec![(0.0, 0.0)]));
-        let longest = notches((0.0, -32768.0)).unwrap();
+        assert_eq!(notches((0.0, 0.0)), [(0.0, 0.0)]);
+        assert_eq!(notches((-0.0, 0.0)), [(0.0, 0.0)]);
+        let longest = notches((0.0, -32768.0));
         assert_eq!(longest.len(), 328);
         assert!(longest.iter().all(|(x, y)| *x == 0.0 && y.abs() <= 100.0));
         assert_eq!(longest.iter().map(|(_, y)| y).sum::<f64>(), -32768.0);
-        // The helper's bound and non-finite deltas refuse the wheel.
-        assert_eq!(notches((0.0, 32768.5)), None);
-        assert_eq!(notches((f64::NAN, 100.0)), None);
-        assert_eq!(notches((0.0, f64::INFINITY)), None);
     }
 
     /// A long scroll speeds up with more notches per event, never with more

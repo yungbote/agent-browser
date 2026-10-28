@@ -167,6 +167,34 @@ impl HeldInputs {
     }
 }
 
+/// The most a mouse event carries on an axis: a coordinate from 0 to it, a
+/// wheel delta up to it either way. The owned window's display helper takes
+/// nothing beyond it and the control protocol publishes it, so no leg does.
+const MOST_ON_AN_AXIS: f64 = 32768.0;
+
+/// Refuses the mouse event `params` (DevTools' shape or the stream's) when a
+/// coordinate it gives is not a number from 0 to 32768 or a wheel delta it
+/// gives is not a number within 32768 either way, in the words every leg
+/// refuses it in. Each leg applies it where the event enters, before
+/// anything is sent; what the leg's own geometry admits (the visible page,
+/// the window) is that leg's own check.
+pub(crate) fn admit_mouse(params: &Value) -> Result<(), &'static str> {
+    let within = |key: &str, least: f64| {
+        params.get(key).is_none_or(|value| {
+            value
+                .as_f64()
+                .is_some_and(|number| (least..=MOST_ON_AN_AXIS).contains(&number))
+        })
+    };
+    if !(within("x", 0.0) && within("y", 0.0)) {
+        return Err("Invalid mouse point: each coordinate must be finite and from 0 to 32768");
+    }
+    if !(within("deltaX", -MOST_ON_AN_AXIS) && within("deltaY", -MOST_ON_AN_AXIS)) {
+        return Err("Invalid wheel delta: each axis must be finite and at most 32768");
+    }
+    Ok(())
+}
+
 pub(crate) fn stream_event(kind: &str, params: &Value) -> Value {
     let mut event = params.clone();
     event["eventType"] = event["type"].clone();

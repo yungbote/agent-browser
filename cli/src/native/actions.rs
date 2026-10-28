@@ -704,6 +704,9 @@ pub struct DaemonState {
     /// Background task that auto-accepts `alert` and `beforeunload` dialogs
     /// so they never block the agent.
     dialog_handler_task: Option<tokio::task::JoinHandle<()>>,
+    /// Where the agent's DevTools mouse input last went and the buttons it
+    /// holds: it moves only once an event is sent, so a refused one leaves
+    /// the next in-place event where it was.
     pub mouse_state: MouseState,
     /// Tracks the currently open JavaScript dialog (alert/confirm/prompt), if any.
     pub pending_dialog: Option<PendingDialog>,
@@ -13893,8 +13896,9 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("mouseMoved");
+    let mut pointer = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut pointer,
         event_type,
         cmd.get("x").and_then(|v| v.as_f64()),
         cmd.get("y").and_then(|v| v.as_f64()),
@@ -13923,6 +13927,7 @@ async fn handle_input_mouse(cmd: &Value, state: &mut DaemonState) -> Result<Valu
             &session_id,
         )
         .await?;
+    state.mouse_state = pointer;
     Ok(json!({ "dispatched": event_type }))
 }
 
@@ -14061,8 +14066,9 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     let session_id = mgr.active_session_id()?.to_string();
     let x = cmd.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let y = cmd.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mut pointer = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut pointer,
         "mouseMoved",
         Some(x),
         Some(y),
@@ -14085,6 +14091,7 @@ async fn handle_mousemove(cmd: &Value, state: &mut DaemonState) -> Result<Value,
             &session_id,
         )
         .await?;
+    state.mouse_state = pointer;
     Ok(json!({ "moved": true }))
 }
 
@@ -14110,8 +14117,9 @@ async fn button_in_place(
 ) -> Result<(), CommandError> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+    let mut pointer = state.mouse_state;
     let params = build_mouse_event_params(
-        &mut state.mouse_state,
+        &mut pointer,
         event_type,
         None,
         None,
@@ -14132,7 +14140,9 @@ async fn button_in_place(
     }
     control
         .agent_input("input_mouse", params, &mgr.client, &session_id)
-        .await
+        .await?;
+    state.mouse_state = pointer;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

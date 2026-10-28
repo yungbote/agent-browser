@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::agent_channel::ceiling::Credential;
 use super::agent_channel::target::Recorders;
 use super::cdp::client::{CdpClient, PendingCommand};
-use super::input::{input_command, presses, stream_event, HeldInputs};
+use super::input::{admit_mouse, input_command, presses, stream_event, HeldInputs};
 use super::secret_fields::FocusedField;
 use tokio::sync::watch;
 
@@ -1041,7 +1041,9 @@ impl BrowserControl {
 
     /// Stateful low-level agent input shares custody and held-input tracking
     /// with dashboard input. Complete gestures keep their interaction helpers.
-    /// A press is refused while the page shows Chrome's error page.
+    /// A press is refused while the page shows Chrome's error page, and a
+    /// mouse value beyond the bound every leg admits is refused on either
+    /// leg before anything is sent (`admit_mouse`).
     pub(crate) async fn agent_input(
         &mut self,
         kind: &str,
@@ -1070,6 +1072,9 @@ impl BrowserControl {
                 .await;
             self.observe_native_result(&result);
             return result.map(|_| ());
+        }
+        if kind == "input_mouse" {
+            admit_mouse(&params)?;
         }
         let event = stream_event(kind, &params);
         if presses(&event) {
@@ -1318,6 +1323,9 @@ impl BrowserControl {
             return Err(ControlError::invalid(
                 "Native window input requires the current controller and input sequence.",
             ));
+        }
+        if kind == "input_mouse" {
+            admit_mouse(event).map_err(ControlError::invalid)?;
         }
         self.expire(Some((client, session_id.unwrap_or_default())))
             .await?;
@@ -2162,14 +2170,15 @@ fn validate_event(event: &Value) -> Result<(), ControlError> {
                 &["none", "left", "middle", "right", "back", "forward"],
                 false,
             )?;
+            // A person's mouse event always names its point.
             for key in ["x", "y"] {
-                number(event, key, 0.0, 32768.0, false, true)?;
+                if event.get(key).is_none() {
+                    return Err(ControlError::invalid(format!("Invalid input {}.", key)));
+                }
             }
+            admit_mouse(event).map_err(ControlError::invalid)?;
             number(event, "buttons", 0.0, 31.0, true, false)?;
             number(event, "clickCount", 0.0, 3.0, true, false)?;
-            for key in ["deltaX", "deltaY"] {
-                number(event, key, -32768.0, 32768.0, false, false)?;
-            }
         }
         Some("input_keyboard") => {
             if event["eventType"] == "insertText" {
