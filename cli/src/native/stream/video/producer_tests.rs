@@ -697,6 +697,12 @@ async fn cancelled_snapshot_demand_has_no_plan_and_stopped_or_failed_producers_r
     assert!(rig.producer.snapshot(0).is_err());
 }
 
+/// On a constrained path a still picture is refined in steps, each a
+/// dependent unit of its capture, and new damage preempts the sweep: a unit
+/// of the newer capture comes before the sweep ends. A viewer that has not
+/// read a step a second older than that unit begins a new epoch at a key
+/// unit of it (`RESYNC_AFTER`), as the real track does; only an epoch begins
+/// with a key unit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn constrained_refinement_steps_keep_the_reference_chain_and_new_damage_preempts_them() {
     let rig = rig();
@@ -730,11 +736,21 @@ async fn constrained_refinement_steps_keep_the_reference_chain_and_new_damage_pr
     assert_eq!(next.ts, first.ts);
     decoder.decode(&next.data);
     rig.paint(100, 140, RED);
+    let mut began = false;
     for _ in 0..30 {
-        let unit = unit(&subscription).await;
+        let unit = match delivery(&subscription).await {
+            Delivery::Unit(unit) => unit,
+            Delivery::NewEpoch => {
+                decoder = Decoder::new();
+                began = true;
+                continue;
+            }
+            other => panic!("the constrained stream ended: {other:?}"),
+        };
         decoder.decode(&unit.data);
+        assert_eq!(unit.key, std::mem::take(&mut began), "only an epoch begins with a key unit");
         if unit.quality == Quality::Motion {
-            assert!(unit.ts > first.ts && !unit.key);
+            assert!(unit.ts > first.ts);
             return;
         }
         assert_eq!(unit.ts, first.ts);
@@ -1296,40 +1312,37 @@ async fn pictures_never_carry_the_pointer() {
 
 /// Viewers of another codec or another rate get their own encoding. The
 /// helper reports a change once, to whichever picture comes next; an
-/// encoding that picture was not for catches up from the slot when it is
-/// due, by a capture of its own with no more damage. However late the
-/// threads run, the change reaches both viewers, no picture is doubled or
-/// goes back in time, and each still picture is refined. That no wait for
-/// damage holds the catch-up back is
+/// encoding that picture was not for (here its viewer's path had no room)
+/// catches up from the slot when it is due, by a capture of its own with no
+/// more damage. The change reaches both viewers, no picture is doubled or
+/// goes back in time, and each still picture is refined. Each viewer holds
+/// its refined picture before the change, so nothing it has not read is
+/// older than what comes next, however late its thread runs. That no wait
+/// for damage holds the catch-up back is
 /// `a_wait_for_damage_ends_when_another_encoding_owes_a_picture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encoding_a_picture_was_not_for_catches_up_when_due() {
     let rig = rig();
-    let mut fast = Viewer::new(rig.subscribe_to(VideoCodec::Av1Full, 60));
-    // A second's period: a change right after its picture reaches only the
-    // fast encoding.
     let mut slow = Viewer::new(rig.subscribe_to(VideoCodec::Av1, 1));
-    fast.motion().await;
     slow.motion().await;
-    for colour in [RED, BLUE, GREEN] {
-        rig.paint(200, 220, colour);
-        let alone = fast.until_shows(210, colour).await;
-        let caught_up = slow.until_shows(210, colour).await;
-        if caught_up.ts <= alone.ts {
-            // A thread ran a second late and the slow encoding was due when
-            // the change came, so it took the change itself: again, right
-            // after that picture.
-            continue;
-        }
-        assert!(!caught_up.key, "a catch-up is a dependent unit");
-        for viewer in [&mut fast, &mut slow] {
-            viewer.refined().await;
-            viewer.assert_ordered();
-            assert!(near(viewer.painted(210), colour));
-        }
-        return;
+    slow.refined().await;
+    slow.subscription.set_ready(false);
+    // Every picture the fast encoding takes from here on is asked after the
+    // slow path lost its room, so none is for the slow encoding.
+    let mut fast = Viewer::new(rig.subscribe_to(VideoCodec::Av1Full, 60));
+    fast.motion().await;
+    fast.refined().await;
+    rig.paint(200, 220, RED);
+    let alone = fast.until_shows(210, RED).await;
+    slow.subscription.set_ready(true);
+    let caught_up = slow.until_shows(210, RED).await;
+    assert!(caught_up.ts > alone.ts, "a capture of its own");
+    assert!(!caught_up.key, "a catch-up is a dependent unit");
+    for viewer in [&mut fast, &mut slow] {
+        viewer.refined().await;
+        viewer.assert_ordered();
+        assert!(near(viewer.painted(210), RED));
     }
-    panic!("the slow encoding was due for every change");
 }
 
 /// The capture thread serves one request at a time, so a wait for damage
