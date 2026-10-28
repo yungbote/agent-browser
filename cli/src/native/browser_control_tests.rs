@@ -253,6 +253,43 @@ fn control_requests_enforce_bounds_and_reject_untrusted_fields() {
     assert!(ControlRequest::parse(&inspect).is_err());
 }
 
+/// A person's mouse event beyond the bound every leg admits refuses in the
+/// words the agent's does: on the page stream before anything reaches the
+/// browser, and in a control batch before it is routed to either leg.
+#[tokio::test]
+async fn a_persons_mouse_value_beyond_the_bound_refuses_in_the_words_every_leg_uses() {
+    const POINT: &str = "Invalid mouse point: each coordinate must be finite and from 0 to 32768";
+    const WHEEL: &str = "Invalid wheel delta: each axis must be finite and at most 32768";
+    let mut browser = Browser::new().await;
+    let mut control = BrowserControl::default();
+    for (event, words) in [
+        (
+            json!({ "type": "input_mouse", "eventType": "mouseMoved", "x": 40000, "y": 2 }),
+            POINT,
+        ),
+        (
+            json!({ "type": "input_mouse", "eventType": "mouseMoved", "x": "1", "y": 2 }),
+            POINT,
+        ),
+        (
+            json!({ "type": "input_mouse", "eventType": "mouseWheel", "x": 1, "y": 2, "deltaY": 1e12 }),
+            WHEEL,
+        ),
+    ] {
+        let streamed = control
+            .stream_input("input_mouse", &event, &browser.client, Some("page"))
+            .await
+            .map_err(|error| (error.code, error.message));
+        assert_eq!(
+            streamed,
+            Err(("browser_control_invalid", words.to_owned())),
+            "{event}"
+        );
+        assert_eq!(validate_event(&event).unwrap_err().message, words, "{event}");
+    }
+    assert!(browser.commands.try_recv().is_err());
+}
+
 #[test]
 fn controller_viewport_is_a_bounded_css_geometry_event() {
     for (width, height) in [(1, 1), (640, 480), (32768, 32768)] {

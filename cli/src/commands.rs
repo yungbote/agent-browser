@@ -5798,6 +5798,54 @@ mod tests {
     }
 
     #[test]
+    fn set_viewport_and_geo_refuse_a_number_that_is_not_finite() {
+        const VIEWPORT: &str = "set viewport <width> <height> [scale]";
+        const GEO: &str = "set geo <latitude> <longitude>";
+        for (line, given, usage) in [
+            ("set viewport 800 600 NaN", "NaN", VIEWPORT),
+            ("set viewport 800 600 inf", "inf", VIEWPORT),
+            ("set geo NaN 1", "NaN", GEO),
+            ("set geo 1 -inf", "-inf", GEO),
+            ("set geolocation abc 1", "abc", GEO),
+        ] {
+            let error = parse_command(&args(line), &default_flags()).unwrap_err();
+            assert_eq!(
+                error.format(),
+                format!("Not a finite number: {given}\nUsage: agent-browser {usage}"),
+                "{line}"
+            );
+        }
+    }
+
+    /// A scale and a geolocation stay the floats they always were, so a
+    /// whole number keeps its float bytes (`2.0`, never `2`).
+    #[test]
+    fn set_viewport_and_geo_keep_their_float_bytes() {
+        for (line, mut expected) in [
+            (
+                "set viewport 800 600 2",
+                json!({ "action": "viewport", "width": 800, "height": 600, "deviceScaleFactor": 2.0 }),
+            ),
+            (
+                "set viewport 800 600 1.5",
+                json!({ "action": "viewport", "width": 800, "height": 600, "deviceScaleFactor": 1.5 }),
+            ),
+            (
+                "set geo 37 -122",
+                json!({ "action": "geolocation", "latitude": 37.0, "longitude": -122.0 }),
+            ),
+            (
+                "set geo 37.7749 -122.4194",
+                json!({ "action": "geolocation", "latitude": 37.7749, "longitude": -122.4194 }),
+            ),
+        ] {
+            let cmd = parse_command(&args(line), &default_flags()).unwrap();
+            expected["id"] = cmd["id"].clone();
+            assert_eq!(cmd, expected, "{line}");
+        }
+    }
+
+    #[test]
     fn test_set_media() {
         let cmd = parse_command(&args("set media dark"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "emulatemedia");

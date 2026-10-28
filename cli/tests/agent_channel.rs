@@ -140,6 +140,12 @@ fn page(path: &str) -> (&'static str, String) {
              onclick=\"said.textContent='Noted'\">Note</button><p id=said></p></main>\
              <script>window.__keys=[];addEventListener('keydown',e=>__keys.push(e.key),true)</script>"
         ),
+        "/pointer" => format!(
+            "<!doctype html><title>Pointer</title>{STYLE}<main style=\"height:100000px\"></main>\
+             <script>window.__seen=[];\
+             addEventListener('mousemove',e=>__seen.push(['move',e.clientX,e.clientY]),true);\
+             addEventListener('wheel',e=>__seen.push(['wheel',e.deltaX,e.deltaY]),true)</script>"
+        ),
         "/results" => format!("<!doctype html><title>Results</title>{STYLE}<main><h1>Results</h1></main>"),
         "/submit" => format!("<!doctype html><title>Submitted</title>{STYLE}<main><h1>Submitted</h1></main>"),
         "/slow" => format!("<!doctype html><title>Slow</title>{STYLE}<main><h1>Slow</h1></main>"),
@@ -187,6 +193,9 @@ struct Host {
     /// Whether its daemon runs in a browser host's workspace role, which
     /// its channels' hellos state.
     browser_host: bool,
+    /// Whether its browser has an owned window, whose display helper takes
+    /// the pointer; without one, input goes over DevTools.
+    owned_window: bool,
 }
 
 impl Host {
@@ -207,14 +216,26 @@ impl Host {
         Self::opened(false, true)
     }
 
+    /// A host whose browser has no owned window: its input goes over
+    /// DevTools.
+    fn devtools() -> Self {
+        let mut host = Self::empty();
+        host.owned_window = false;
+        host.open()
+    }
+
     fn opened(debug: bool, browser_host: bool) -> Self {
         let mut host = Self::empty();
         host.debug = debug;
         host.browser_host = browser_host;
-        host.write_config(CONFIG, Some(NAMESPACE));
-        let opened = host.mcp("agent_browser_open", json!({ "url": host.site.url("/") }));
+        host.open()
+    }
+
+    fn open(self) -> Self {
+        self.write_config(CONFIG, Some(NAMESPACE));
+        let opened = self.mcp("agent_browser_open", json!({ "url": self.site.url("/") }));
         assert_eq!(opened["isError"], false, "{opened}");
-        host
+        self
     }
 
     /// A pooled browser's host (D127): the pool worker's config names no
@@ -234,6 +255,7 @@ impl Host {
             site: Site::start(),
             debug: false,
             browser_host: false,
+            owned_window: true,
         };
         fs::create_dir(host.path("captures")).unwrap();
         fs::create_dir(host.path("sockets")).unwrap();
@@ -275,12 +297,14 @@ impl Host {
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
             .env("AGENT_BROWSER_IDLE_TIMEOUT", "120s")
-            .env("AGENT_BROWSER_WINDOW_STREAM", "1")
             .env("DISPLAY", "")
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if self.owned_window {
+            command.env("AGENT_BROWSER_WINDOW_STREAM", "1");
+        }
         if let Ok(chrome) = std::env::var("AMBIT_TEST_CHROME_EXECUTABLE") {
             command.env("AGENT_BROWSER_EXECUTABLE_PATH", chrome);
         }
@@ -2047,6 +2071,61 @@ fn e2e_agent_channel_only_a_browser_hosts_hello_lists_profile_custody() {
             "browser-program-relay-v1"
         ])
     );
+}
+
+/// A mouse value beyond the bound every leg admits (a coordinate outside 0
+/// to 32768, a wheel delta beyond 32768 either way) refuses before anything
+/// reaches the page, in the same words on the owned window as over
+/// DevTools, and leaves no trace: the page has not scrolled or seen a
+/// wheel, and the next wheel, which names no point, turns where it would
+/// have. The evidence keeps what each leg answered and what the page saw.
+#[test]
+#[ignore = "requires AMBIT_TEST_CHROME_EXECUTABLE, Xvfb and AGENT_BROWSER_DISPLAY_HELPER"]
+fn e2e_agent_channel_a_mouse_value_beyond_the_bound_refuses_on_both_legs() {
+    const TURNED: &str = "scrollY > 0 && __seen.some(event => event[0] === 'wheel')";
+    let mut legs = serde_json::Map::new();
+    for (leg, host) in [("ownedWindow", Host::new()), ("devtools", Host::devtools())] {
+        let mut channel = host.channel();
+        let mut run = |op: &str, arguments: Value| {
+            let reply = channel.run(&host, json!([step(op, arguments)]));
+            response(&reply, 0).clone()
+        };
+        let opened = run("agent_browser_open", json!({ "url": host.site.url("/pointer") }));
+        assert_eq!(opened["success"], true, "{opened}");
+        let page = json!({ "script": "JSON.stringify([scrollY, __seen])" });
+        let wheel = run("agent_browser_mouse_wheel", json!({ "dy": 1e12 }));
+        let point = run("agent_browser_mouse_move", json!({ "x": 1e9, "y": 10 }));
+        let refused = run("agent_browser_eval", page.clone())["data"]["result"].clone();
+        let turned = run("agent_browser_mouse_wheel", json!({ "dy": 100 }));
+        let settled = run("agent_browser_wait_for_function", json!({ "expression": TURNED }));
+        let after = run("agent_browser_eval", page)["data"]["result"].clone();
+        legs.insert(
+            leg.into(),
+            json!({ "wheel": wheel, "point": point, "refused": refused, "turned": turned,
+                "settled": settled, "after": after }),
+        );
+    }
+    let legs = Value::Object(legs);
+    evidence("mouse_value_beyond_the_bound", &legs);
+    eprintln!("MOUSE_VALUE_BEYOND_THE_BOUND {legs}");
+    for leg in ["ownedWindow", "devtools"] {
+        let seen = &legs[leg];
+        assert_eq!(
+            seen["wheel"]["error"], "Invalid wheel delta: each axis must be finite and at most 32768",
+            "{leg}: {seen}"
+        );
+        assert_eq!(
+            seen["point"]["error"],
+            "Invalid mouse point: each coordinate must be finite and from 0 to 32768",
+            "{leg}: {seen}"
+        );
+        let (scrolled, events): (f64, Vec<Value>) =
+            serde_json::from_str(seen["refused"].as_str().unwrap()).unwrap();
+        assert_eq!(scrolled, 0.0, "{leg}: {seen}");
+        assert!(events.iter().all(|event| event[0] != "wheel"), "{leg}: {seen}");
+        assert_eq!(seen["turned"]["success"], true, "{leg}: {seen}");
+        assert_eq!(seen["settled"]["success"], true, "{leg}: {seen}");
+    }
 }
 
 /// Keeps `REQUIRES` in one place for the ignore reasons above.

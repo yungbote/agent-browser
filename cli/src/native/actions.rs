@@ -16623,6 +16623,55 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert_eq!(state.mouse_state.buttons, 0);
     }
 
+    /// A mouse event the DevTools leg refuses sends nothing and leaves the
+    /// pointer where the last sent event went, so the next event in place (a
+    /// wheel or a button that names no point) goes there, never to the
+    /// refused point or with the refused press's button held.
+    #[tokio::test]
+    async fn a_refused_devtools_mouse_event_leaves_the_pointer_where_it_was() {
+        const POINT: &str = "Invalid mouse point: each coordinate must be finite and from 0 to 32768";
+        const WHEEL: &str = "Invalid wheel delta: each axis must be finite and at most 32768";
+        let mut state = DaemonState::new();
+        // DevTools never answers: an event that was sent stalls.
+        state.browser = Some(
+            crate::native::browser::tests::test_manager(vec![crate::native::browser::PageInfo {
+                tab_id: 1,
+                label: None,
+                target_id: "target".into(),
+                session_id: "session".into(),
+                url: "https://example.com/".into(),
+                title: String::new(),
+                target_type: "page".into(),
+            }])
+            .await,
+        );
+        for (cmd, words) in [
+            (json!({ "action": "mousemove", "x": 1e9, "y": 10 }), POINT),
+            (
+                json!({ "action": "input_mouse", "type": "mousePressed", "x": 10, "y": -1, "button": "left" }),
+                POINT,
+            ),
+            (
+                json!({ "action": "input_mouse", "type": "mouseWheel", "x": 10, "y": 10, "deltaY": 1e12 }),
+                WHEEL,
+            ),
+        ] {
+            let handled = async {
+                if cmd["action"] == "mousemove" {
+                    handle_mousemove(&cmd, &mut state).await
+                } else {
+                    handle_input_mouse(&cmd, &mut state).await
+                }
+            };
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(5), handled)
+                .await
+                .unwrap_or_else(|_| panic!("sent to DevTools: {cmd}"));
+            assert_eq!(refused.map_err(|error| error.error), Err(words.to_owned()), "{cmd}");
+            let pointer = state.mouse_state;
+            assert_eq!((pointer.x, pointer.y, pointer.buttons), (0.0, 0.0, 0), "{cmd}");
+        }
+    }
+
     #[test]
     fn test_launch_options_from_env_defaults() {
         let guard = EnvGuard::new(&[
