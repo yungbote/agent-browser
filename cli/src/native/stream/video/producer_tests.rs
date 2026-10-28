@@ -748,7 +748,11 @@ async fn constrained_refinement_steps_keep_the_reference_chain_and_new_damage_pr
             other => panic!("the constrained stream ended: {other:?}"),
         };
         decoder.decode(&unit.data);
-        assert_eq!(unit.key, std::mem::take(&mut began), "only an epoch begins with a key unit");
+        assert_eq!(
+            unit.key,
+            std::mem::take(&mut began),
+            "only an epoch begins with a key unit"
+        );
         if unit.quality == Quality::Motion {
             assert!(unit.ts > first.ts);
             return;

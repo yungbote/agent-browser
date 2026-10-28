@@ -3367,8 +3367,10 @@ fn parse_set(rest: &[&str], id: &str) -> Result<Value, ParseError> {
                 })?;
             let mut cmd = json!({ "id": id, "action": "viewport", "width": w, "height": h });
             if let Some(scale) = rest.get(3) {
-                cmd["deviceScaleFactor"] =
-                    json!(finite_float(scale, "set viewport <width> <height> [scale]")?);
+                cmd["deviceScaleFactor"] = json!(finite_float(
+                    scale,
+                    "set viewport <width> <height> [scale]"
+                )?);
             }
             Ok(cmd)
         }

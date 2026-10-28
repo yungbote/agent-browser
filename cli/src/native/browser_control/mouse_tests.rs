@@ -1261,7 +1261,10 @@ fn beyond_the_bound() -> [(Value, &'static str); 5] {
         (moved(1e9, 10.0), POINT),
         (moved(-1.0, 10.0), POINT),
         (press(10.0, 32768.5), POINT),
-        (json!({"type":"mouseWheel","deltaX":0.0,"deltaY":1e12}), WHEEL),
+        (
+            json!({"type":"mouseWheel","deltaX":0.0,"deltaY":1e12}),
+            WHEEL,
+        ),
         (
             json!({"type":"mouseWheel","x":10.0,"y":10.0,"deltaX":-32768.5,"deltaY":0.0}),
             WHEEL,
@@ -1280,7 +1283,11 @@ async fn refuses_beyond_the_bound(fake: &Fake, mut control: BrowserControl) {
             .map_err(|error| error.error);
         assert_eq!(refused, Err(words.to_owned()), "{params}");
     }
-    assert!(fake.helper_inputs().is_empty(), "{:?}", fake.helper_inputs());
+    assert!(
+        fake.helper_inputs().is_empty(),
+        "{:?}",
+        fake.helper_inputs()
+    );
     assert_eq!(fake.page_commands("Input.dispatchMouseEvent"), 0);
 }
 
@@ -1299,7 +1306,8 @@ async fn the_owned_window_refuses_a_mouse_value_beyond_the_bound_before_sending_
 async fn the_devtools_leg_refuses_a_mouse_value_beyond_the_bound_before_sending_anything() {
     let fake = Fake::new().await;
     refuses_beyond_the_bound(&fake, BrowserControl::default()).await;
-    let at_the_bound = json!({"type":"mouseWheel","x":32768.0,"y":0.0,"deltaX":-32768.0,"deltaY":32768.0});
+    let at_the_bound =
+        json!({"type":"mouseWheel","x":32768.0,"y":0.0,"deltaX":-32768.0,"deltaY":32768.0});
     BrowserControl::default()
         .agent_input("input_mouse", at_the_bound, &fake.client, "page")
         .await

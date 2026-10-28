@@ -2090,14 +2090,20 @@ fn e2e_agent_channel_a_mouse_value_beyond_the_bound_refuses_on_both_legs() {
             let reply = channel.run(&host, json!([step(op, arguments)]));
             response(&reply, 0).clone()
         };
-        let opened = run("agent_browser_open", json!({ "url": host.site.url("/pointer") }));
+        let opened = run(
+            "agent_browser_open",
+            json!({ "url": host.site.url("/pointer") }),
+        );
         assert_eq!(opened["success"], true, "{opened}");
         let page = json!({ "script": "JSON.stringify([scrollY, __seen])" });
         let wheel = run("agent_browser_mouse_wheel", json!({ "dy": 1e12 }));
         let point = run("agent_browser_mouse_move", json!({ "x": 1e9, "y": 10 }));
         let refused = run("agent_browser_eval", page.clone())["data"]["result"].clone();
         let turned = run("agent_browser_mouse_wheel", json!({ "dy": 100 }));
-        let settled = run("agent_browser_wait_for_function", json!({ "expression": TURNED }));
+        let settled = run(
+            "agent_browser_wait_for_function",
+            json!({ "expression": TURNED }),
+        );
         let after = run("agent_browser_eval", page)["data"]["result"].clone();
         legs.insert(
             leg.into(),
@@ -2111,7 +2117,8 @@ fn e2e_agent_channel_a_mouse_value_beyond_the_bound_refuses_on_both_legs() {
     for leg in ["ownedWindow", "devtools"] {
         let seen = &legs[leg];
         assert_eq!(
-            seen["wheel"]["error"], "Invalid wheel delta: each axis must be finite and at most 32768",
+            seen["wheel"]["error"],
+            "Invalid wheel delta: each axis must be finite and at most 32768",
             "{leg}: {seen}"
         );
         assert_eq!(
@@ -2122,7 +2129,10 @@ fn e2e_agent_channel_a_mouse_value_beyond_the_bound_refuses_on_both_legs() {
         let (scrolled, events): (f64, Vec<Value>) =
             serde_json::from_str(seen["refused"].as_str().unwrap()).unwrap();
         assert_eq!(scrolled, 0.0, "{leg}: {seen}");
-        assert!(events.iter().all(|event| event[0] != "wheel"), "{leg}: {seen}");
+        assert!(
+            events.iter().all(|event| event[0] != "wheel"),
+            "{leg}: {seen}"
+        );
         assert_eq!(seen["turned"]["success"], true, "{leg}: {seen}");
         assert_eq!(seen["settled"]["success"], true, "{leg}: {seen}");
     }

@@ -16639,7 +16639,8 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     /// refused point or with the refused press's button held.
     #[tokio::test]
     async fn a_refused_devtools_mouse_event_leaves_the_pointer_where_it_was() {
-        const POINT: &str = "Invalid mouse point: each coordinate must be finite and from 0 to 32768";
+        const POINT: &str =
+            "Invalid mouse point: each coordinate must be finite and from 0 to 32768";
         const WHEEL: &str = "Invalid wheel delta: each axis must be finite and at most 32768";
         let mut state = DaemonState::new();
         // DevTools never answers: an event that was sent stalls.
@@ -16676,9 +16677,17 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
             let refused = tokio::time::timeout(std::time::Duration::from_secs(5), handled)
                 .await
                 .unwrap_or_else(|_| panic!("sent to DevTools: {cmd}"));
-            assert_eq!(refused.map_err(|error| error.error), Err(words.to_owned()), "{cmd}");
+            assert_eq!(
+                refused.map_err(|error| error.error),
+                Err(words.to_owned()),
+                "{cmd}"
+            );
             let pointer = state.mouse_state;
-            assert_eq!((pointer.x, pointer.y, pointer.buttons), (0.0, 0.0, 0), "{cmd}");
+            assert_eq!(
+                (pointer.x, pointer.y, pointer.buttons),
+                (0.0, 0.0, 0),
+                "{cmd}"
+            );
         }
     }
 

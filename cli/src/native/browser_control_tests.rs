@@ -285,7 +285,11 @@ async fn a_persons_mouse_value_beyond_the_bound_refuses_in_the_words_every_leg_u
             Err(("browser_control_invalid", words.to_owned())),
             "{event}"
         );
-        assert_eq!(validate_event(&event).unwrap_err().message, words, "{event}");
+        assert_eq!(
+            validate_event(&event).unwrap_err().message,
+            words,
+            "{event}"
+        );
     }
     assert!(browser.commands.try_recv().is_err());
 }
