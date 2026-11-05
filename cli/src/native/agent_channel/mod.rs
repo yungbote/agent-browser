@@ -31,8 +31,10 @@ pub(crate) mod ceiling;
 pub(crate) mod dispatch;
 pub(crate) mod field_state;
 pub(crate) mod frame;
+pub(crate) mod holder;
 pub(crate) mod landed;
 pub(crate) mod ledger;
+pub(crate) mod lifecycle;
 pub(crate) mod observe;
 pub(crate) mod reply;
 pub(crate) mod step;
@@ -116,6 +118,7 @@ impl Identity {
 /// A frame's context for the steps it runs.
 pub(crate) struct FrameContext<'a> {
     pub(crate) channel: ChannelId,
+    pub(crate) ledger: &'a Ledger,
     pub(crate) owner: Option<Owner>,
     pub(crate) binding: &'a Binding,
     /// The Action's private browser directory.
@@ -244,9 +247,20 @@ pub(crate) trait Browser: Sync {
         async {}
     }
 
+    /// A channel-only drain cannot release a window still held by a person
+    /// or an independent native operation. Busy remains draining for retry.
+    fn holder_clear(
+        &self,
+        _ledger: &Ledger,
+        _host: &holder::HostGeneration,
+        _holder: &holder::Holder,
+    ) -> impl Future<Output = Result<holder::Status, &'static str>> + Send {
+        async { Err("This browser does not prove native holder custody.") }
+    }
+
     /// `channel` ended and starts nothing more: the input its steps left
     /// held is released, unless another channel's step acted since.
-    fn end(&self, channel: ChannelId) -> impl Future<Output = ()> + Send;
+    fn end(&self, channel: ChannelId) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 /// The daemon's agent channels and the browser their steps reach.
@@ -256,6 +270,99 @@ pub(crate) struct AgentChannels {
 }
 
 impl AgentChannels {
+    pub(crate) async fn for_daemon(
+        session: &str,
+        namespace: DaemonNamespace,
+        state: Arc<tokio::sync::Mutex<crate::native::actions::DaemonState>>,
+        custody: Arc<crate::native::site_sessions::custody::Custody>,
+    ) -> Result<Arc<Self>, String> {
+        let Some(boot) = lifecycle::boot_from_env().map_err(str::to_owned)? else {
+            return Ok(Self::new(session, namespace, state, custody));
+        };
+        if !cfg!(unix) {
+            return Err("Private browser Host lifecycle requires Unix process credentials.".into());
+        }
+        let endpoint = Endpoint::for_boot(Identity::of_daemon(session, namespace), boot)
+            .map_err(str::to_owned)?;
+        let control = state.lock().await.browser_control.clone();
+        control
+            .lock()
+            .await
+            .bind_holder_ledger(endpoint.ledger.clone())
+            .map_err(str::to_owned)?;
+        Ok(Arc::new(Self {
+            endpoint,
+            browser: dispatch::DaemonBrowser::new(state, custody),
+        }))
+    }
+
+    pub(crate) fn strict_host(&self) -> bool {
+        self.endpoint.boot.is_some()
+    }
+
+    pub(crate) fn bind_control(&self, binding: &holder::Binding) -> Result<(), &'static str> {
+        self.endpoint.check_boot(&binding.host)?;
+        self.endpoint.ledger.binding_status(binding).map(|_| ())
+    }
+
+    /// Raising the existing pending takeover while admission is locked makes
+    /// it visible to the final native custody check before Clean can exist.
+    pub(crate) fn pending_control_acquire(
+        &self,
+        binding: &holder::Binding,
+        operations: &crate::native::playwright::Operations,
+    ) -> Result<crate::native::browser_control::Interruption, &'static str> {
+        self.endpoint.check_boot(&binding.host)?;
+        self.endpoint.ledger.with_active_holder(binding, || {
+            operations.interrupt(crate::native::browser_control::InterruptReason::HumanControl)
+        })
+    }
+
+    pub(crate) async fn lifecycle_request(&self, request: lifecycle::Request) -> Value {
+        use lifecycle::Request;
+        let result = match request {
+            Request::Attach { host } => self
+                .endpoint
+                .check_boot(&host)
+                .and_then(|_| self.endpoint.ledger.attach_host(&host))
+                .map(Some),
+            Request::Status { host } => self.endpoint.check_boot(&host).and_then(|_| {
+                if self.endpoint.ledger.has_host() {
+                    self.endpoint.holder_status(&host).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }),
+            Request::Activate {
+                host,
+                holder,
+                expected_previous_holder_id,
+            } => self
+                .endpoint
+                .check_boot(&host)
+                .and_then(|_| {
+                    self.endpoint.activate_holder(
+                        &host,
+                        &holder,
+                        expected_previous_holder_id.as_deref(),
+                    )
+                })
+                .map(Some),
+            Request::Quiesce { host, holder } => match self.endpoint.check_boot(&host) {
+                Ok(()) => self
+                    .endpoint
+                    .quiesce_holder(&host, &holder, &self.browser)
+                    .await
+                    .map(Some),
+                Err(error) => Err(error),
+            },
+            Request::ControlBind { .. } => {
+                return json!({"success":false,"code":"browser_host_lifecycle_refused","error":"A control binding must open its private connection."})
+            }
+        };
+        self.endpoint.lifecycle_result(result).await
+    }
+
     /// Read-only admission for the toolbox's separate Program socket. The
     /// native lease and channel ledger remain the sole authority owners.
     pub(crate) async fn program_transport(&self, line: &Value) -> Value {
@@ -397,6 +504,7 @@ pub(crate) struct Endpoint {
     ledger: Arc<Ledger>,
     identity: Identity,
     artifact: ArtifactDigest,
+    boot: Option<holder::BootHost>,
 }
 
 impl Endpoint {
@@ -405,7 +513,114 @@ impl Endpoint {
             ledger: Arc::new(Ledger::default()),
             identity,
             artifact: ArtifactDigest::of_executable(),
+            boot: None,
         }
+    }
+
+    /// Mechanical tests inject an already attached Host. The shipping daemon
+    /// only uses immutable boot capture and the authenticated attachment path.
+    #[cfg(test)]
+    pub(crate) fn for_host(
+        identity: Identity,
+        host: holder::HostGeneration,
+    ) -> Result<Self, &'static str> {
+        host.validate()?;
+        if !identity.browser_host
+            || !identity.require_sandbox
+            || identity.session != "browser"
+            || !identity
+                .namespace
+                .serves(Some(&host.profile_id.replace('-', "")))
+        {
+            return Err("The Host generation does not match this daemon's launch identity.");
+        }
+        Ok(Self {
+            ledger: Arc::new(Ledger::for_host(host)),
+            identity,
+            artifact: ArtifactDigest::of_executable(),
+            boot: None,
+        })
+    }
+
+    pub(crate) fn for_boot(
+        identity: Identity,
+        boot: holder::BootHost,
+    ) -> Result<Self, &'static str> {
+        boot.validate()?;
+        if !identity.browser_host
+            || !identity.require_sandbox
+            || identity.session != "browser"
+            || !identity
+                .namespace
+                .serves(Some(&boot.profile_id.replace('-', "")))
+        {
+            return Err("The Host launch identity does not match this daemon's role, profile namespace or sandbox policy.");
+        }
+        let mut endpoint = Self::new(identity);
+        endpoint.boot = Some(boot);
+        Ok(endpoint)
+    }
+
+    fn check_boot(&self, host: &holder::HostGeneration) -> Result<(), &'static str> {
+        host.validate()?;
+        if self.boot.as_ref() != Some(&host.boot()) {
+            return Err("This is not the lifecycle-launched Host generation.");
+        }
+        Ok(())
+    }
+
+    fn features(&self) -> Vec<&'static str> {
+        let mut features = self.identity.features();
+        if self.boot.is_some() {
+            features.push(lifecycle::FEATURE);
+        }
+        features
+    }
+
+    async fn lifecycle_result(&self, result: Result<Option<holder::Status>, &str>) -> Value {
+        let status = match result {
+            Ok(status) => status,
+            Err(error) => {
+                return json!({"success":false,"code":"browser_host_lifecycle_refused","error":error})
+            }
+        };
+        match self.artifact.get().await {
+            Ok(digest) => {
+                json!({"success":true,"data":{"catalog":catalog_identity(),"driverArtifactDigest":digest,"features":self.features(),"status":status}})
+            }
+            Err(_) => {
+                json!({"success":false,"code":"browser_host_lifecycle_refused","error":"The driver could not qualify its executable."})
+            }
+        }
+    }
+
+    pub(crate) fn activate_holder(
+        &self,
+        host: &holder::HostGeneration,
+        holder: &holder::Holder,
+        previous: Option<&str>,
+    ) -> Result<holder::Status, &'static str> {
+        self.ledger.activate_holder(host, holder, previous)
+    }
+
+    pub(crate) fn holder_status(
+        &self,
+        host: &holder::HostGeneration,
+    ) -> Result<holder::Status, &'static str> {
+        self.ledger.holder_status(host)
+    }
+
+    pub(crate) async fn quiesce_holder<B: Browser>(
+        &self,
+        host: &holder::HostGeneration,
+        holder: &holder::Holder,
+        browser: &B,
+    ) -> Result<holder::Status, &'static str> {
+        let status = self.ledger.quiesce_holder(host, holder).await?;
+        if status.error.is_some() || status.phase == Some(holder::Phase::Clean) {
+            return Ok(status);
+        }
+        browser.holder_clear(&self.ledger, host, holder).await
     }
 
     /// An endpoint that states `digest` as its executable's: hashing a test
@@ -454,6 +669,11 @@ impl Endpoint {
         loop {
             let received = loop {
                 tokio::select! {
+                    biased;
+                    _=self.ledger.holder_stopped(session.as_ref().map(|session|session.channel)), if session.is_some()=>{
+                        inbox.close(&self.ledger);
+                        break None;
+                    }
                     received=inbox.next(&self.ledger,browser)=>break received,
                     event=async { events.as_mut().unwrap().recv().await }, if events.is_some()=>{
                         if let Ok((channel,event))=event {
@@ -487,6 +707,9 @@ impl Endpoint {
                     }
                     tokio::select! {
                         biased;
+                        _=self.ledger.holder_stopped(session.as_ref().map(|session|session.channel)), if session.is_some() && !inbox.closed=>{
+                            inbox.close(&self.ledger);
+                        }
                         output=&mut work, if completed.is_none()=> { completed=Some(output); }
                         output=independent.next(), if !independent.is_empty()=> {
                             if let Some(Some((reply,_)))=output {
@@ -544,7 +767,8 @@ impl Endpoint {
         }
         if let Some(session) = session {
             self.ledger.end(session.channel);
-            browser.end(session.channel).await;
+            let outcome = browser.end(session.channel).await;
+            self.ledger.finished_channel(session.channel, outcome);
         }
     }
 
@@ -695,6 +919,17 @@ impl Endpoint {
     async fn hello(&self, id: FrameId, hello: Hello) -> (Value, Option<Session>) {
         let binding = &hello.binding;
         let namespace = &self.identity.namespace;
+        if self.boot.is_some() && !self.ledger.has_host() {
+            return (
+                refusal(
+                    id,
+                    BINDING_REFUSED,
+                    "The lifecycle has not attached this Host's native window.",
+                    false,
+                ),
+                None,
+            );
+        }
         // Only a hello this browser otherwise takes may bind its namespace.
         let ours = binding.session == self.identity.session
             && binding.require_sandbox == self.identity.require_sandbox
@@ -734,12 +969,15 @@ impl Endpoint {
                 )
             }
         };
-        if !self.ledger.open(hello.channel) {
+        if !self
+            .ledger
+            .open_bound(hello.channel, binding.holder.as_ref())
+        {
             return (
                 refusal(
                     id,
                     PROTOCOL_REFUSED,
-                    "This channel id was used before; open every channel with a fresh one.",
+                    "The channel id was used before, or this holder is not active on this Host generation.",
                     false,
                 ),
                 None,
@@ -749,6 +987,7 @@ impl Endpoint {
         if let Some(owner) = hello.owner {
             if self.ledger.register(hello.channel, owner).is_err() {
                 self.ledger.end(hello.channel);
+                self.ledger.finished_channel(hello.channel, Ok(()));
                 return (refusal(id, FENCED, FENCED_MESSAGE, false), None);
             }
         }
@@ -756,7 +995,7 @@ impl Endpoint {
             "protocol": frame::PROTOCOL,
             "catalog": catalog_identity(),
             "driverArtifactDigest": digest,
-            "features": self.identity.features(),
+            "features": self.features(),
             "sessionCustody": site_protocol::VERSION,
             "excludedOps": EXCLUDED_OPS,
             "limits": {
@@ -826,6 +1065,7 @@ impl Endpoint {
         }
         let context = FrameContext {
             channel,
+            ledger: &self.ledger,
             owner,
             binding: &session.binding,
             directory: &frame.directory,

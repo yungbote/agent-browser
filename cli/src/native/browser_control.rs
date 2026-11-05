@@ -42,7 +42,7 @@ pub(crate) const ACTION: &str = "ambit_browser_control";
 const MAX_LEASE_MS: u64 = 30_000;
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
-const MAX_PASTE_REQUEST_BYTES: usize = 6 * MAX_PASTE_BYTES + 8192;
+pub(crate) const MAX_PASTE_REQUEST_BYTES: usize = 6 * MAX_PASTE_BYTES + 8192;
 const MAX_EVENTS: usize = 64;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_PENDING_STREAM_INPUTS: usize = 256;
@@ -98,6 +98,10 @@ pub(crate) struct ControlRequest {
     /// sequence is ordered, so a replayed request still reads as a duplicate.
     #[serde(skip)]
     sign_in: Option<Result<Duration, &'static str>>,
+    /// Installed only by an authenticated private connection after parsing
+    /// the unchanged public command. JSON cannot supply this authority.
+    #[serde(skip)]
+    holder_binding: Option<super::agent_channel::holder::Binding>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -319,6 +323,29 @@ impl ControlRequest {
         &self.controller_id
     }
 
+    pub(crate) fn id(&self) -> &str {
+        self._id.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn acquires(&self) -> bool {
+        self.op == Operation::Acquire
+    }
+
+    pub(crate) fn attenuates(&self) -> bool {
+        matches!(self.op, Operation::Release | Operation::Inspect)
+    }
+
+    pub(crate) fn resizes_window(&self) -> bool {
+        self.events
+            .as_ref()
+            .is_some_and(|events| events.iter().any(|event| event["type"] == "viewport"))
+    }
+
+    pub(crate) fn bind(mut self, binding: super::agent_channel::holder::Binding) -> Self {
+        self.holder_binding = Some(binding);
+        self
+    }
+
     pub(crate) fn releases(&self) -> bool {
         self.op == Operation::Release
     }
@@ -429,6 +456,7 @@ pub(crate) struct BrowserControl {
     /// The pages whose documents record their secret fields, read before
     /// each key the agent sends (`secret_fields`).
     recorders: std::sync::Arc<Recorders>,
+    holder_ledger: Option<std::sync::Arc<super::agent_channel::ledger::Ledger>>,
 }
 
 impl Default for BrowserControl {
@@ -447,6 +475,7 @@ impl Default for BrowserControl {
             interrupts: Interrupts::default(),
             key_sent_at: None,
             recorders: Default::default(),
+            holder_ledger: None,
         }
     }
 }
@@ -538,6 +567,52 @@ async fn neutralize_held(client: &CdpClient, held: &mut HeldInputs) -> Result<()
 }
 
 impl BrowserControl {
+    pub(crate) fn bind_holder_ledger(
+        &mut self,
+        ledger: std::sync::Arc<super::agent_channel::ledger::Ledger>,
+    ) -> Result<(), &'static str> {
+        if let Some(current) = &self.holder_ledger {
+            return if std::sync::Arc::ptr_eq(current, &ledger) {
+                Ok(())
+            } else {
+                Err("The native control gate already has another holder authority.")
+            };
+        }
+        if self.lease.is_some() {
+            return Err("Holder authority must be installed before person custody begins.");
+        }
+        self.holder_ledger = Some(ledger);
+        Ok(())
+    }
+
+    pub(crate) fn admit(&self, request: &ControlRequest) -> Result<(), ControlError> {
+        match (&self.holder_ledger, &request.holder_binding) {
+            (None, None) => Ok(()),
+            (Some(ledger), Some(binding)) => {
+                let admitted = if request.attenuates() {
+                    ledger.binding_status(binding).map(|_| ())
+                } else {
+                    ledger.admit_holder(binding)
+                };
+                admitted.map_err(|_| {
+                    ControlError::new(
+                        "browser_control_stale",
+                        "This connection no longer belongs to the browser's current holder.",
+                    )
+                })
+            }
+            _ => Err(ControlError::new(
+                "browser_control_stale",
+                "Browser Host control requires its private lifecycle-bound connection.",
+            )),
+        }
+    }
+
+    /// Quiescence follows the actual lease owner's release/expiry cleanup,
+    /// never a deadline proxy. A pending takeover also owns native custody.
+    pub(crate) fn holder_has_custody(&self) -> bool {
+        self.lease.is_some() || self.interrupts.takeover()
+    }
     pub(crate) fn set_display(
         &mut self,
         display: Option<std::sync::Arc<super::display::DisplayClient>>,
@@ -1314,6 +1389,12 @@ impl BrowserControl {
         client: &CdpClient,
         session_id: Option<&str>,
     ) -> Result<(), ControlError> {
+        if self.holder_ledger.is_some() {
+            return Err(ControlError::new(
+                "browser_control_stale",
+                "Browser Host input requires its private bound controller connection.",
+            ));
+        }
         if self.display.is_some() {
             return Err(ControlError::invalid(
                 "Native window input requires the current controller and input sequence.",
@@ -1432,6 +1513,7 @@ impl BrowserControl {
         browser: Option<(&CdpClient, &str)>,
         page: Option<super::actions::ControlPage<'_>>,
     ) -> Result<Value, ControlError> {
+        self.admit(&request)?;
         let result = self.execute_operation(request, browser, page).await;
         self.publish_custody();
         Ok(self.acknowledge(result?))
@@ -2008,11 +2090,15 @@ pub(crate) async fn serve_window_input(
     control: &tokio::sync::Mutex<BrowserControl>,
     command: &Value,
     received_at: Instant,
+    binding: Option<&super::agent_channel::holder::Binding>,
 ) -> Option<Value> {
     if !window_input_shape(command) {
         return None;
     }
-    let request = ControlRequest::parse(command).ok()?;
+    let mut request = ControlRequest::parse(command).ok()?;
+    if let Some(binding) = binding {
+        request = request.bind(binding.clone());
+    }
     let mut control = control.lock().await;
     let admitted_at = Instant::now();
     if control

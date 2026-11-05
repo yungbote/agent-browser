@@ -3372,6 +3372,145 @@ struct Prepared {
     lifecycle_relaunched_browser: bool,
 }
 
+/// The one native control dispatch, shared by legacy commands and the
+/// authenticated private provider connection. Authority stays in the typed
+/// request; no JSON field or global context can manufacture it.
+pub(crate) async fn execute_control_request(
+    request: ControlRequest,
+    state: &mut DaemonState,
+) -> Value {
+    let id = request.id().to_owned();
+    let acquires = request.acquires();
+    // Admission also waits for native control custody. It shares the
+    // existing acquire/resize deadline with the operation that follows.
+    let deadline = (acquires || (state.window_display().is_some() && request.resizes_window()))
+        .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+    let control = state.browser_control.clone();
+    let admit = async { control.lock().await.admit(&request) };
+    let admitted = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, admit)
+            .await
+            .unwrap_or_else(|_| Err(browser_control::ControlError::unknown()))
+    } else {
+        admit.await
+    };
+    if let Err(error) = admitted {
+        state.last_command_finished = Some(std::time::Instant::now());
+        return json!({"id":id,"success":false,"code":error.code,"error":error.message});
+    }
+    // The sign-in watchdog runs before any controller operation too.
+    sign_in::maintain(state).await;
+    if request.restarts() {
+        let result = sign_in::restart(state, &request).await;
+        if let (Some(server), Some(display)) =
+            (state.stream_server.as_ref(), state.window_display())
+        {
+            server
+                .presentation
+                .update_surface(&display.surface(), display.window());
+        }
+        state.last_command_finished = Some(std::time::Instant::now());
+        return match result {
+            Ok(data) => success_response(&id, data),
+            Err(refused) => json!({ "id": id, "success": false, "code": refused.error.code,
+                "error": refused.error.message, "reason": refused.reason.token() }),
+        };
+    }
+    if let Some(event) = request.sign_in() {
+        let result = sign_in::enter(state, &request, event).await;
+        if let (Some(server), Some(display)) =
+            (state.stream_server.as_ref(), state.window_display())
+        {
+            server
+                .presentation
+                .update_surface(&display.surface(), display.window());
+        }
+        state.last_command_finished = Some(std::time::Instant::now());
+        return match result {
+            Ok(data) => success_response(&id, data),
+            Err(error) => {
+                json!({ "id": id, "success": false, "code": error.code, "error": error.message })
+            }
+        };
+    }
+    // The owner's release of a sign-in hands the browser back first; the
+    // ordinary release then answers for the ended lease.
+    if request.releases()
+        && state
+            .browser_control
+            .lock()
+            .await
+            .signs_in_for(request.controller_id())
+    {
+        sign_in::hand_back(state).await;
+    }
+    if request.observes_files() {
+        let control = state.browser_control.clone();
+        let result =
+            browser_control::observe_files(&control, request, Some(ControlPage(state))).await;
+        state.last_command_finished = Some(std::time::Instant::now());
+        return match result {
+            Ok(data) => success_response(&id, data),
+            Err(error) => {
+                json!({ "id": id, "success": false, "code": error.code, "error": error.message })
+            }
+        };
+    }
+    let browser = state.browser.as_ref().and_then(|manager| {
+        manager
+            .active_session_id()
+            .ok()
+            .map(|session| (manager.client.clone(), session.to_string()))
+    });
+    let control = state.browser_control.clone();
+    let display = state.window_display();
+    let operation = async {
+        let mut control = control.lock().await;
+        control.set_display(display);
+        control
+            .execute_with_page(
+                request,
+                browser
+                    .as_ref()
+                    .map(|(client, session)| (client.as_ref(), session.as_str())),
+                Some(ControlPage(state)),
+            )
+            .await
+    };
+    // One budget covers the stream gate, draining and held-input cleanup.
+    // Acquisition cannot outlive the ten-second relay after the daemon's
+    // separate two-second wait for current command custody.
+    let result = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, operation)
+            .await
+            .unwrap_or_else(|_| Err(browser_control::ControlError::unknown()))
+    } else {
+        operation.await
+    };
+
+    if result
+        .as_ref()
+        .is_ok_and(|data| data["status"] == "controlled" && acquires)
+    {
+        state.reset_input_state();
+        if let Some(server) = state.stream_server.as_ref() {
+            server.notify_client_changed();
+        }
+    }
+    if let (Some(server), Some(display)) = (state.stream_server.as_ref(), state.window_display()) {
+        server
+            .presentation
+            .update_surface(&display.surface(), display.window());
+    }
+    state.last_command_finished = Some(std::time::Instant::now());
+    match result {
+        Ok(data) => success_response(&id, data),
+        Err(error) => {
+            json!({ "id": id, "success": false, "code": error.code, "error": error.message })
+        }
+    }
+}
+
 /// A command's admission and launch: its answer when it ends here (refused,
 /// awaiting confirmation, or a browser-control request, which has no
 /// operation), else what its operation needs.
@@ -3388,130 +3527,9 @@ async fn prepare_operation(cmd: &Value, state: &mut DaemonState) -> ControlFlow<
     // Product custody is checked before any ordinary command side effect or
     // stream broadcast. The supervisor keeps its existing termination path.
     if action == browser_control::ACTION {
-        let request = match ControlRequest::parse(cmd) {
-            Ok(request) => request,
-            Err(error) => {
-                return ControlFlow::Break(
-                    json!({ "id": id, "success": false, "code": error.code, "error": error.message }),
-                )
-            }
-        };
-        // The sign-in watchdog runs before any controller operation too.
-        sign_in::maintain(state).await;
-        if request.restarts() {
-            let result = sign_in::restart(state, &request).await;
-            if let (Some(server), Some(display)) =
-                (state.stream_server.as_ref(), state.window_display())
-            {
-                server
-                    .presentation
-                    .update_surface(&display.surface(), display.window());
-            }
-            state.last_command_finished = Some(std::time::Instant::now());
-            return ControlFlow::Break(match result {
-                Ok(data) => success_response(&id, data),
-                Err(refused) => json!({ "id": id, "success": false, "code": refused.error.code,
-                    "error": refused.error.message, "reason": refused.reason.token() }),
-            });
-        }
-        if let Some(event) = request.sign_in() {
-            let result = sign_in::enter(state, &request, event).await;
-            if let (Some(server), Some(display)) =
-                (state.stream_server.as_ref(), state.window_display())
-            {
-                server
-                    .presentation
-                    .update_surface(&display.surface(), display.window());
-            }
-            state.last_command_finished = Some(std::time::Instant::now());
-            return ControlFlow::Break(match result {
-                Ok(data) => success_response(&id, data),
-                Err(error) => {
-                    json!({ "id": id, "success": false, "code": error.code, "error": error.message })
-                }
-            });
-        }
-        // The owner's release of a sign-in hands the browser back first; the
-        // ordinary release then answers for the ended lease.
-        if request.releases()
-            && state
-                .browser_control
-                .lock()
-                .await
-                .signs_in_for(request.controller_id())
-        {
-            sign_in::hand_back(state).await;
-        }
-        if request.observes_files() {
-            let control = state.browser_control.clone();
-            let result =
-                browser_control::observe_files(&control, request, Some(ControlPage(state))).await;
-            state.last_command_finished = Some(std::time::Instant::now());
-            return ControlFlow::Break(match result {
-                Ok(data) => success_response(&id, data),
-                Err(error) => {
-                    json!({ "id": id, "success": false, "code": error.code, "error": error.message })
-                }
-            });
-        }
-        let browser = state.browser.as_ref().and_then(|manager| {
-            manager
-                .active_session_id()
-                .ok()
-                .map(|session| (manager.client.clone(), session.to_string()))
-        });
-        let control = state.browser_control.clone();
-        let display = state.window_display();
-        let resizes_window = display.is_some()
-            && cmd["events"]
-                .as_array()
-                .is_some_and(|events| events.iter().any(|event| event["type"] == "viewport"));
-        let operation = async {
-            let mut control = control.lock().await;
-            control.set_display(display);
-            control
-                .execute_with_page(
-                    request,
-                    browser
-                        .as_ref()
-                        .map(|(client, session)| (client.as_ref(), session.as_str())),
-                    Some(ControlPage(state)),
-                )
-                .await
-        };
-        // One budget covers the stream gate, draining and held-input cleanup.
-        // Acquisition cannot outlive the ten-second relay after the daemon's
-        // separate two-second wait for current command custody.
-        let result = if cmd["op"] == "acquire" || resizes_window {
-            tokio::time::timeout(std::time::Duration::from_secs(5), operation)
-                .await
-                .unwrap_or_else(|_| Err(browser_control::ControlError::unknown()))
-        } else {
-            operation.await
-        };
-
-        if result
-            .as_ref()
-            .is_ok_and(|data| data["status"] == "controlled" && cmd["op"] == "acquire")
-        {
-            state.reset_input_state();
-            if let Some(server) = state.stream_server.as_ref() {
-                server.notify_client_changed();
-            }
-        }
-        if let (Some(server), Some(display)) =
-            (state.stream_server.as_ref(), state.window_display())
-        {
-            server
-                .presentation
-                .update_surface(&display.surface(), display.window());
-        }
-        state.last_command_finished = Some(std::time::Instant::now());
-        return ControlFlow::Break(match result {
-            Ok(data) => success_response(&id, data),
-            Err(error) => {
-                json!({ "id": id, "success": false, "code": error.code, "error": error.message })
-            }
+        return ControlFlow::Break(match ControlRequest::parse(cmd) {
+            Ok(request) => execute_control_request(request, state).await,
+            Err(error) => json!({"id":id,"success":false,"code":error.code,"error":error.message}),
         });
     }
     if action != INTERNAL_DAEMON_SHUTDOWN_ACTION {
@@ -14435,15 +14453,15 @@ mod tests {
         let mut state = DaemonState::new();
         let gate = state.browser_control.clone();
         let held = gate.lock().await;
-        let response = Box::pin(execute_command(
+        let response = tokio::time::timeout(std::time::Duration::from_secs(8), Box::pin(execute_command(
             &json!({
                 "action": browser_control::ACTION, "op": "acquire",
                 "controllerId": "aabbccdd-1111-4222-8333-123456789abc",
                 "expiresAt": super::super::stream::timestamp_ms() + 25000,
             }),
             &mut state,
-        ))
-        .await;
+        )))
+        .await.expect("taking native control includes the wait for the stream-input gate in its five-second budget");
         assert_eq!(response["code"], "browser_control_outcome_unknown");
         drop(held);
         assert!(gate.lock().await.agent_error().is_none());
