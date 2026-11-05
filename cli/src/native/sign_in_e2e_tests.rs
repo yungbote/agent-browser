@@ -668,8 +668,18 @@ async fn credential_site() -> (
                 let first = request.lines().next().unwrap_or("");
                 let target = first.split_whitespace().nth(1).unwrap_or("/");
                 let submitted = first.starts_with("POST /signed-in ");
+                let signed_in = request.lines().any(|line| {
+                    line.to_ascii_lowercase().starts_with("cookie:")
+                        && line.contains("ambit_profile_login=nosecret-retained-auth")
+                });
                 let body = if submitted {
                     "<!doctype html><title>Fixture signed in</title><body style='background:#f0fff0'><h1>Signed in</h1><script>requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/settled')))</script>".to_string()
+                } else if target == "/account" {
+                    if signed_in {
+                        "<!doctype html><title>Fixture account</title><body><h1>Signed in</h1><p>Account: fixture</p></body>".to_string()
+                    } else {
+                        "<!doctype html><title>Fixture account</title><body><h1>Sign in required</h1></body>".to_string()
+                    }
                 } else if target == "/" || target == "/?verify" {
                     let metadata = json!({"page":uuid::Uuid::new_v4().to_string(),"load":loads.fetch_add(1,std::sync::atomic::Ordering::SeqCst)+1});
                     let form = "<!doctype html><title>Fixture sign in</title><style>body{font:20px sans-serif}input{display:block;width:400px;height:40px;margin:12px}button{margin:12px}</style><form method=post action=/signed-in><label>Username<input name=username autocomplete=username autofocus></label><label>Password<input name=password type=password autocomplete=current-password></label><button>Sign in</button></form>";
@@ -688,7 +698,12 @@ async fn credential_site() -> (
                 } else {
                     target.into()
                 });
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                let cookie = if submitted {
+                    "Set-Cookie: ambit_profile_login=nosecret-retained-auth; Path=/; HttpOnly; SameSite=Lax\r\n"
+                } else {
+                    ""
+                };
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                 let _ = stream.write_all(response.as_bytes()).await;
             });
         }
@@ -2015,6 +2030,173 @@ async fn e2e_a_signed_in_profile_moves_to_a_fresh_host_and_stays_signed_in() {
         })
     );
     assert_success(&command(&json!({ "action": "close" }), &mut state).await);
+}
+
+/// A real native-input sign-in, its session-only HTTP cookie, and a visible
+/// account page survive graceful export/import into a fresh Host. A separate
+/// fresh profile receives no login. No automation fills the human browser.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn e2e_human_login_survives_profile_checkpoint_and_isolated_profile_stays_signed_out() {
+    const TEST: &str = "native::sign_in_e2e_tests::e2e_human_login_survives_profile_checkpoint_and_isolated_profile_stays_signed_out";
+    const CHILD: &str = "AMBIT_HUMAN_PROFILE_JOURNEY";
+    let Some(scratch) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let scratch = tempfile::Builder::new()
+            .prefix("ab-human-profile-")
+            .tempdir_in(std::env::var_os("TMPDIR").unwrap_or("/var/tmp".into()))
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                TEST,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, scratch.path())
+            .env(crate::native::workspace_role::VARIABLE, "browser_host")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "native human-login journey failed: {status}"
+        );
+        return;
+    };
+    let env = EnvGuard::new(&[
+        "AGENT_BROWSER_WINDOW_STREAM",
+        "DISPLAY",
+        "HOME",
+        "AGENT_BROWSER_NAMESPACE",
+        "AGENT_BROWSER_REQUIRE_SANDBOX",
+    ]);
+    env.set("AGENT_BROWSER_WINDOW_STREAM", "1");
+    env.set("DISPLAY", "");
+    env.remove("AGENT_BROWSER_NAMESPACE");
+    let (url, mut seen, server) = credential_site().await;
+    env.set("AGENT_BROWSER_REQUIRE_SANDBOX", "1");
+    let account = format!("{url}account");
+    let first = scratch.join("first");
+    let restored = scratch.join("restored");
+    let unrelated = scratch.join("unrelated");
+    for home in [&first, &restored, &unrelated] {
+        std::fs::create_dir_all(home).unwrap();
+    }
+    env.set("HOME", first.to_str().unwrap());
+    let mut state = DaemonState::new();
+    assert_success(&command(&json!({"action":"profile_import","fresh":true}), &mut state).await);
+    assert_success(&command(&json!({"action":"navigate","url":url}), &mut state).await);
+    assert!(!ChromeMain::observe(&state).await.has("--no-sandbox"));
+    let automated = automated_form_page(&mut state).await;
+    let center = evaluate(&mut state,"(()=>{const r=document.querySelector('[name=username]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()").await;
+    let (x, y, _) = window_point(
+        &state,
+        center["x"].as_f64().unwrap(),
+        center["y"].as_f64().unwrap(),
+    )
+    .await;
+    let controller = acquire(&mut state).await;
+    let (entered, _) = sign_in(&mut state, &controller, 1, 600_000).await;
+    assert_eq!(assert_success(&entered)["status"], "applied");
+    let person = ChromeMain::observe(&state).await;
+    person.assert_without_automation();
+    assert!(!person.has("--no-sandbox"));
+    let sequence =
+        person_presses_the_username(&mut state, &controller, &mut seen, &automated, (x, y), 2)
+            .await;
+    person_signs_in_on_the_form(
+        &mut state,
+        &controller,
+        &mut seen,
+        &person,
+        sequence,
+        "nosecret-human-profile",
+    )
+    .await;
+    let painted = Instant::now();
+    let signed_in_window = loop {
+        let path = dump_window(&state, "human-profile-signed-in").await;
+        let pixels = image::open(&path).unwrap().to_rgb8();
+        let pixel = pixels.get_pixel(pixels.width() / 2, pixels.height() - 32);
+        if pixel[0] >= 230
+            && pixel[0] <= 250
+            && pixel[1] >= 250
+            && pixel[2] >= 230
+            && pixel[2] <= 250
+        {
+            break path;
+        }
+        assert!(
+            painted.elapsed() < Duration::from_secs(8),
+            "the human login success page did not paint"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(
+        assert_success(&command(&control("release", &controller), &mut state).await)["status"],
+        "released"
+    );
+    assert_success(&command(&json!({"action":"navigate","url":account}), &mut state).await);
+    assert_eq!(
+        evaluate(&mut state, "document.querySelector('h1').textContent").await,
+        "Signed in"
+    );
+    assert!(!ChromeMain::observe(&state).await.has("--no-sandbox"));
+    let archive = scratch.join("profile.tar");
+    let receipt = assert_success(
+        &command(
+            &json!({"action":"profile_export","archive":archive.to_str().unwrap(),"stop":true}),
+            &mut state,
+        )
+        .await,
+    )
+    .clone();
+    drop(state);
+    std::fs::remove_dir_all(&first).unwrap();
+
+    env.set("HOME", restored.to_str().unwrap());
+    let mut state = DaemonState::new();
+    assert_success(
+        &command(
+            &json!({"action":"profile_import","archive":archive.to_str().unwrap()}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(&command(&json!({"action":"navigate","url":account}), &mut state).await);
+    assert_eq!(
+        evaluate(&mut state, "document.querySelector('h1').textContent").await,
+        "Signed in"
+    );
+    evaluate(
+        &mut state,
+        "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",
+    )
+    .await;
+    let restored_window = dump_window(&state, "human-profile-restored").await;
+    assert_success(&command(&json!({"action":"close"}), &mut state).await);
+    drop(state);
+
+    env.set("HOME", unrelated.to_str().unwrap());
+    let mut state = DaemonState::new();
+    assert_success(&command(&json!({"action":"profile_import","fresh":true}), &mut state).await);
+    assert_success(&command(&json!({"action":"navigate","url":account}), &mut state).await);
+    assert_eq!(
+        evaluate(&mut state, "document.querySelector('h1').textContent").await,
+        "Sign in required"
+    );
+    evaluate(
+        &mut state,
+        "new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",
+    )
+    .await;
+    let unrelated_window = dump_window(&state, "human-profile-unrelated").await;
+    assert_success(&command(&json!({"action":"close"}), &mut state).await);
+    println!(
+        "HUMAN_PROFILE_RETENTION {}",
+        json!({"unitBytes":receipt["bytes"],"signedInWindow":signed_in_window,"restoredWindow":restored_window,"unrelatedWindow":unrelated_window,"restored":true,"unrelatedSignedIn":false})
+    );
+    server.abort();
 }
 
 /// The usernames Chrome saved for `realm` in `profile`'s password store
