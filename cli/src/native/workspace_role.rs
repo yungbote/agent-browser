@@ -199,6 +199,64 @@ mod tests {
         "credentials_list",
     ];
 
+    /// Every request field by which the daemon loads or saves saved state
+    /// without a state action, each alone on a command that reads it: the
+    /// restore session's fields, which `--session-name` and `--restore*`
+    /// attach to every command; `storageState`, the state file `--state`
+    /// loads at launch; and `profile`, the profile `--profile` opens at launch.
+    /// `{dir}` is the cell's scratch directory.
+    const STATE_FIELDS: &[(&str, &str, &str, &str)] = &[
+        ("restore_key_field", "session_info", "restoreKey", "fixture"),
+        (
+            "restore_save_field",
+            "session_info",
+            "restoreSave",
+            "always",
+        ),
+        (
+            "restore_check_url_field",
+            "session_info",
+            "restoreCheckUrl",
+            "**/fixture",
+        ),
+        (
+            "restore_check_text_field",
+            "session_info",
+            "restoreCheckText",
+            "fixture",
+        ),
+        (
+            "restore_check_fn_field",
+            "session_info",
+            "restoreCheckFn",
+            "true",
+        ),
+        (
+            "storage_state_field",
+            "launch",
+            "storageState",
+            "{dir}/state.json",
+        ),
+        ("profile_field", "launch", "profile", "{dir}/profile"),
+    ];
+
+    /// Every launch-environment name by which a daemon loads or saves saved
+    /// state for whatever it is asked: the restore session's, the state file
+    /// loaded at launch, the age at which a daemon cleans saved state when it
+    /// starts, and the profile opened at launch. The CLI starts its daemon
+    /// with these from its own flags. `{dir}` is the cell's scratch directory.
+    const STATE_ENVIRONMENT: &[(&str, &str)] = &[
+        ("AGENT_BROWSER_SESSION_NAME", "fixture"),
+        ("AGENT_BROWSER_RESTORE_SAVE", "always"),
+        ("AGENT_BROWSER_RESTORE_CHECK_URL", "**/fixture"),
+        ("AGENT_BROWSER_RESTORE_CHECK_TEXT", "fixture"),
+        ("AGENT_BROWSER_RESTORE_CHECK_FN", "true"),
+        ("AGENT_BROWSER_AUTOSAVE_INTERVAL_MS", "1"),
+        ("AGENT_BROWSER_STATE", "{dir}/state.json"),
+        ("AGENT_BROWSER_STATE_EXPIRE_DAYS", "1"),
+        ("AGENT_BROWSER_PROFILE", "{dir}/profile"),
+    ];
+
     /// The cell of row A-MODEL-CODE-CANNOT-REACH-A-PERSON'S-BROWSER, stage 1:
     /// a withheld operation sent to the command entry is refused with
     /// `browser_operation_rejected` before it touches the browser, in every
@@ -206,14 +264,16 @@ mod tests {
     /// one), `code` and `browser_host`. Each role is its own process, because
     /// the role is fixed once per process. A child prints one line per
     /// operation, so a red run names every operation each role still answers.
-    /// Saved state is also reached without its own action: a request carrying
-    /// the restore key `--session-name` attaches to every command, and a daemon
-    /// started with `AGENT_BROWSER_SESSION_NAME`, which restores and saves that
-    /// session for whatever it is asked. Each role runs one child of each.
+    /// Saved state is also reached without its own action: by a request
+    /// carrying a state input (`STATE_FIELDS`; `session_name_flag` is the
+    /// restore key as `--session-name` sends it), and by a daemon started
+    /// holding one (`STATE_ENVIRONMENT`), which would load or save that state
+    /// for whatever it is asked. Each role runs one child for the operations
+    /// and the fields, and one child per inherited name.
     #[test]
     fn withheld_operations_are_refused_in_every_role() {
         const CHILD: &str = "AMBIT_WITHHELD_TEST_CHILD";
-        const INHERITED: &str = "AMBIT_WITHHELD_TEST_INHERITED_SESSION";
+        const INHERITED: &str = "AMBIT_WITHHELD_TEST_INHERITED_STATE";
         if std::env::var_os(CHILD).is_some() {
             let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
             std::fs::write(
@@ -251,12 +311,26 @@ mod tests {
                     "restoreSave": "auto"
                 }),
             ));
-            if std::env::var_os(INHERITED).is_some() {
-                // This daemon inherited a restore session: one ordinary
-                // request stands for every request it would serve.
+            commands.extend(
+                STATE_FIELDS
+                    .iter()
+                    .map(|(operation, action, field, value)| {
+                        let mut command = serde_json::json!({"id": operation, "action": action});
+                        command[*field] = value.replace("{dir}", &scratch.to_string_lossy()).into();
+                        (operation.to_string(), command)
+                    }),
+            );
+            if let Ok(name) = std::env::var(INHERITED) {
+                // This daemon inherited a state input: one ordinary request
+                // stands for every request it would serve.
+                let operation = format!(
+                    "inherited_{}",
+                    name.trim_start_matches("AGENT_BROWSER_")
+                        .to_ascii_lowercase()
+                );
                 commands = vec![(
-                    "inherited_session_name".to_string(),
-                    serde_json::json!({"id": "inherited_session_name", "action": "session_info"}),
+                    operation.clone(),
+                    serde_json::json!({"id": operation, "action": "session_info"}),
                 )];
             }
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -294,7 +368,11 @@ mod tests {
         let mut failures = Vec::new();
         for (role, inherited) in ["absent", "code", "browser_host"]
             .into_iter()
-            .flat_map(|role| [(role, false), (role, true)])
+            .flat_map(|role| {
+                std::iter::once(None)
+                    .chain(STATE_ENVIRONMENT.iter().map(Some))
+                    .map(move |inherited| (role, inherited))
+            })
         {
             let home = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -316,11 +394,14 @@ mod tests {
                 )
                 .env_remove("AGENT_BROWSER_ENCRYPTION_KEY")
                 .env_remove("AGENT_BROWSER_SESSION")
-                .env_remove("AGENT_BROWSER_SESSION_NAME");
-            if inherited {
+                .env_remove(INHERITED);
+            for (name, _) in STATE_ENVIRONMENT {
+                child.env_remove(name);
+            }
+            if let Some((name, value)) = inherited {
                 child
-                    .env(INHERITED, "1")
-                    .env("AGENT_BROWSER_SESSION_NAME", "fixture");
+                    .env(INHERITED, name)
+                    .env(name, value.replace("{dir}", &home.path().to_string_lossy()));
             }
             if role == "absent" {
                 child.env_remove(VARIABLE);
@@ -334,7 +415,8 @@ mod tests {
             }
             if !output.status.success() {
                 failures.push(format!(
-                    "{role} inherited={inherited}: {stdout} {}",
+                    "{role} inherited={:?}: {stdout} {}",
+                    inherited.map(|(name, _)| name),
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
