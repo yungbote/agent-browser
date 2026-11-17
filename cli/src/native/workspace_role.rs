@@ -206,9 +206,14 @@ mod tests {
     /// one), `code` and `browser_host`. Each role is its own process, because
     /// the role is fixed once per process. A child prints one line per
     /// operation, so a red run names every operation each role still answers.
+    /// Saved state is also reached without its own action: a request carrying
+    /// the restore key `--session-name` attaches to every command, and a daemon
+    /// started with `AGENT_BROWSER_SESSION_NAME`, which restores and saves that
+    /// session for whatever it is asked. Each role runs one child of each.
     #[test]
     fn withheld_operations_are_refused_in_every_role() {
         const CHILD: &str = "AMBIT_WITHHELD_TEST_CHILD";
+        const INHERITED: &str = "AMBIT_WITHHELD_TEST_INHERITED_SESSION";
         if std::env::var_os(CHILD).is_some() {
             let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
             std::fs::write(
@@ -235,6 +240,25 @@ mod tests {
                     serde_json::json!({"id": action, "action": action, "name": "fixture"}),
                 )
             }));
+            // An ordinary command as `--session-name fixture` sends it
+            // (main.rs, attach_restore_config_to_command).
+            commands.push((
+                "session_name_flag".to_string(),
+                serde_json::json!({
+                    "id": "session_name_flag",
+                    "action": "session_info",
+                    "restoreKey": "fixture",
+                    "restoreSave": "auto"
+                }),
+            ));
+            if std::env::var_os(INHERITED).is_some() {
+                // This daemon inherited a restore session: one ordinary
+                // request stands for every request it would serve.
+                commands = vec![(
+                    "inherited_session_name".to_string(),
+                    serde_json::json!({"id": "inherited_session_name", "action": "session_info"}),
+                )];
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -268,7 +292,10 @@ mod tests {
             return;
         }
         let mut failures = Vec::new();
-        for role in ["absent", "code", "browser_host"] {
+        for (role, inherited) in ["absent", "code", "browser_host"]
+            .into_iter()
+            .flat_map(|role| [(role, false), (role, true)])
+        {
             let home = tempfile::tempdir().unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args([
@@ -290,6 +317,11 @@ mod tests {
                 .env_remove("AGENT_BROWSER_ENCRYPTION_KEY")
                 .env_remove("AGENT_BROWSER_SESSION")
                 .env_remove("AGENT_BROWSER_SESSION_NAME");
+            if inherited {
+                child
+                    .env(INHERITED, "1")
+                    .env("AGENT_BROWSER_SESSION_NAME", "fixture");
+            }
             if role == "absent" {
                 child.env_remove(VARIABLE);
             } else {
@@ -302,7 +334,7 @@ mod tests {
             }
             if !output.status.success() {
                 failures.push(format!(
-                    "{role}: {stdout} {}",
+                    "{role} inherited={inherited}: {stdout} {}",
                     String::from_utf8_lossy(&output.stderr)
                 ));
             }
