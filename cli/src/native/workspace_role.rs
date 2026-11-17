@@ -146,4 +146,156 @@ mod tests {
             );
         }
     }
+
+    /// Every operation the host's catalog withholds by name (backend
+    /// src/agent-workspaces/workspace-mcp/intrinsic-browser-catalog.ts,
+    /// `WITHHELD_TOOLS`), as this driver's own CLI form of that tool
+    /// (`crate::mcp::call_tool`) sends it. `{dir}` is the cell's scratch
+    /// directory.
+    const WITHHELD_TOOLS: &[(&str, &str)] = &[
+        ("agent_browser_cookies_get", "cookies get"),
+        ("agent_browser_cookies_set", "cookies set fixture 1"),
+        ("agent_browser_cookies_set_curl", "cookies set --curl {dir}/cookies.json"),
+        ("agent_browser_cookies_clear", "cookies clear"),
+        ("agent_browser_storage_get", "storage local get"),
+        ("agent_browser_storage_set", "storage local set fixture 1"),
+        ("agent_browser_storage_clear", "storage local clear"),
+        ("agent_browser_state_save", "state save {dir}/state.json"),
+        ("agent_browser_state_load", "state load {dir}/state.json"),
+        ("agent_browser_state_show", "state show fixture.json"),
+        ("agent_browser_state_list", "state list"),
+        ("agent_browser_state_clean", "state clean --older-than 1"),
+        ("agent_browser_state_clear", "state clear --all"),
+        ("agent_browser_state_rename", "state rename fixture renamed"),
+        (
+            "agent_browser_auth_save",
+            "auth save fixture --url https://example.com --username person --password fixture",
+        ),
+        ("agent_browser_auth_login", "auth login fixture"),
+        ("agent_browser_auth_show", "auth show fixture"),
+        ("agent_browser_auth_list", "auth list"),
+        ("agent_browser_auth_delete", "auth delete fixture"),
+        ("agent_browser_set_credentials", "set credentials person fixture"),
+        ("agent_browser_network_har_start", "network har start"),
+        ("agent_browser_network_har_stop", "network har stop"),
+        ("agent_browser_trace_start", "trace start"),
+        ("agent_browser_trace_stop", "trace stop"),
+        ("agent_browser_profiler_start", "profiler start"),
+        ("agent_browser_profiler_stop", "profiler stop"),
+    ];
+
+    /// The vault's own actions: no catalog tool sends them, and each serves
+    /// the same stored passwords as `auth_*`.
+    const VAULT_ACTIONS: &[&str] = &[
+        "credentials_set",
+        "credentials_get",
+        "credentials_delete",
+        "credentials_list",
+    ];
+
+    /// The cell of row A-MODEL-CODE-CANNOT-REACH-A-PERSON'S-BROWSER, stage 1:
+    /// a withheld operation sent to the command entry is refused with
+    /// `browser_operation_rejected` before it touches the browser, in every
+    /// role a daemon can start in: unset (a code workspace, as the host starts
+    /// one), `code` and `browser_host`. Each role is its own process, because
+    /// the role is fixed once per process. A child prints one line per
+    /// operation, so a red run names every operation each role still answers.
+    #[test]
+    fn withheld_operations_are_refused_in_every_role() {
+        const CHILD: &str = "AMBIT_WITHHELD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+            std::fs::write(
+                scratch.join("cookies.json"),
+                r#"[{"name":"fixture","value":"1","domain":"example.com"}]"#,
+            )
+            .unwrap();
+            let flags = crate::flags::parse_flags(&[]);
+            let mut commands: Vec<(String, serde_json::Value)> = WITHHELD_TOOLS
+                .iter()
+                .map(|(tool, form)| {
+                    let form = form.replace("{dir}", &scratch.to_string_lossy());
+                    let args: Vec<String> = form.split_whitespace().map(String::from).collect();
+                    let command = crate::commands::parse_command(&args, &flags)
+                        .unwrap_or_else(|error| panic!("{tool}: `{form}` does not parse: {error:?}"));
+                    (tool.to_string(), command)
+                })
+                .collect();
+            commands.extend(VAULT_ACTIONS.iter().map(|action| {
+                (
+                    action.to_string(),
+                    serde_json::json!({"id": action, "action": action, "name": "fixture"}),
+                )
+            }));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let admitted: Vec<String> = runtime.block_on(async {
+                let mut admitted = Vec::new();
+                for (operation, command) in &commands {
+                    let mut state = super::super::actions::DaemonState::new();
+                    let response =
+                        Box::pin(super::super::actions::execute_command(command, &mut state)).await;
+                    let refused = response["success"] == false
+                        && response["code"] == "browser_operation_rejected"
+                        && state.browser.is_none();
+                    println!(
+                        "cell {} {operation} {} {}",
+                        std::env::var(CHILD).unwrap(),
+                        command["action"].as_str().unwrap_or_default(),
+                        if refused { "REFUSED" } else { "ANSWERED" },
+                    );
+                    if !refused {
+                        admitted.push(format!("{operation}: {response}"));
+                    }
+                }
+                admitted
+            });
+            assert!(
+                !scratch.join("state.json").exists(),
+                "no saved state was written"
+            );
+            assert!(admitted.is_empty(), "answered: {admitted:#?}");
+            return;
+        }
+        let mut failures = Vec::new();
+        for role in ["absent", "code", "browser_host"] {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "native::workspace_role::tests::withheld_operations_are_refused_in_every_role",
+                "--exact",
+                "--nocapture",
+            ]);
+            child
+                .env(CHILD, role)
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env("XDG_STATE_HOME", home.path().join("state"))
+                .env("AGENT_BROWSER_SOCKET_DIR", home.path().join("sockets"))
+                .env("AGENT_BROWSER_EXECUTABLE_PATH", home.path().join("no-browser"))
+                .env_remove("AGENT_BROWSER_ENCRYPTION_KEY")
+                .env_remove("AGENT_BROWSER_SESSION")
+                .env_remove("AGENT_BROWSER_SESSION_NAME");
+            if role == "absent" {
+                child.env_remove(VARIABLE);
+            } else {
+                child.env(VARIABLE, role);
+            }
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines().filter(|line| line.starts_with("cell ")) {
+                println!("{line}");
+            }
+            if !output.status.success() {
+                failures.push(format!(
+                    "{role}: {stdout} {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }
