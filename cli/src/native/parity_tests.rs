@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use super::actions::{execute_command, DaemonState};
+use super::actions::{execute_command, execute_command_as_host, DaemonState};
 
 const ENCRYPTION_KEY_ENV: &str = "AGENT_BROWSER_ENCRYPTION_KEY";
 
@@ -403,9 +403,11 @@ async fn test_all_documented_actions_are_handled() {
         let cmd = minimal_command(action, &id);
         // Generous: `launch` starts a real browser, and the slowest CI target
         // (x86_64-apple-darwin) runs this suite about 3x slower than aarch64.
+        // Dispatch is what this checks, so a withheld action runs as the
+        // host's own caller would, past the entry that refuses everyone else.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            execute_command(&cmd, &mut state),
+            execute_command_as_host(&cmd, &mut state),
         )
         .await
         .unwrap_or_else(|_| panic!("Action '{}' timed out", action));
@@ -433,7 +435,7 @@ async fn test_all_documented_actions_are_handled() {
 #[tokio::test]
 async fn test_success_response_format() {
     let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_list", "id": "fmt-1" });
+    let cmd = json!({ "action": "session_info", "id": "fmt-1" });
     let result = execute_command(&cmd, &mut state).await;
 
     assert_eq!(result["success"], true);
@@ -461,7 +463,7 @@ async fn test_error_response_format() {
 async fn test_state_list_without_browser() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_list", "id": "nb-1" });
-    let result = execute_command(&cmd, &mut state).await;
+    let result = execute_command_as_host(&cmd, &mut state).await;
 
     assert_eq!(result["success"], true);
     assert!(result["data"]["files"].is_array());
@@ -471,7 +473,7 @@ async fn test_state_list_without_browser() {
 async fn test_credentials_list_without_browser() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "credentials_list", "id": "nb-2" });
-    let result = execute_command(&cmd, &mut state).await;
+    let result = execute_command_as_host(&cmd, &mut state).await;
 
     assert_eq!(result["success"], true);
     assert!(result["data"]["credentials"].is_array() || result["data"]["profiles"].is_array());
@@ -533,7 +535,7 @@ async fn test_har_start_stop_without_browser() {
     // no browser is present, the result depends on Chrome availability: success
     // if Chrome is found (CI), failure if not. Both outcomes are valid.
     let cmd = json!({ "action": "har_start", "id": "har-1" });
-    let result = execute_command(&cmd, &mut state).await;
+    let result = execute_command_as_host(&cmd, &mut state).await;
     let success = result["success"].as_bool().unwrap_or(false);
     if success {
         assert!(state.har_recording);
@@ -546,7 +548,7 @@ async fn test_har_start_stop_without_browser() {
 async fn test_state_clean_action() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 30 });
-    let result = execute_command(&cmd, &mut state).await;
+    let result = execute_command_as_host(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
 }
 
@@ -770,7 +772,7 @@ async fn test_pin_tab_command_field_enables_strict_binding() {
     let mut state = DaemonState::new();
     assert!(!state.pin_tab, "pin_tab should default to false");
 
-    let cmd = json!({ "action": "state_list", "id": "pin-1", "pinTab": true });
+    let cmd = json!({ "action": "session_info", "id": "pin-1", "pinTab": true });
     let result = execute_command(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
     assert!(state.pin_tab, "pinTab command field should enable pin_tab");
@@ -821,12 +823,12 @@ async fn test_pin_tab_false_disables_pin_in_running_daemon() {
     let (_guard, _dir) = pin_tab_env("parity-pin-disable-live");
     let mut state = DaemonState::new();
 
-    let cmd = json!({ "action": "state_list", "id": "pin-on", "pinTab": true });
+    let cmd = json!({ "action": "session_info", "id": "pin-on", "pinTab": true });
     let result = execute_command(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
     assert!(state.pin_tab);
 
-    let cmd = json!({ "action": "state_list", "id": "pin-off", "pinTab": false });
+    let cmd = json!({ "action": "session_info", "id": "pin-off", "pinTab": false });
     let result = execute_command(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
     assert!(
@@ -855,7 +857,7 @@ async fn test_pin_tab_false_disables_persisted_pin_across_restart() {
     // attached, so the disable survives another restart.
     let mut state = DaemonState::new();
     assert!(state.pin_tab, "sticky pin should be restored");
-    let cmd = json!({ "action": "state_list", "id": "pin-off", "pinTab": false });
+    let cmd = json!({ "action": "session_info", "id": "pin-off", "pinTab": false });
     let result = execute_command(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
     assert!(!state.pin_tab);
@@ -875,12 +877,12 @@ async fn test_pin_tab_false_disables_persisted_pin_across_restart() {
 async fn test_pin_tab_absent_keeps_current_state() {
     let (_guard, _dir) = pin_tab_env("parity-pin-absent");
     let mut state = DaemonState::new();
-    let cmd = json!({ "action": "state_list", "id": "pin-on", "pinTab": true });
+    let cmd = json!({ "action": "session_info", "id": "pin-on", "pinTab": true });
     execute_command(&cmd, &mut state).await;
     assert!(state.pin_tab);
 
     // A command without the pinTab field must not reset the sticky pin.
-    let cmd = json!({ "action": "state_list", "id": "no-field" });
+    let cmd = json!({ "action": "session_info", "id": "no-field" });
     let result = execute_command(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
     assert!(state.pin_tab, "absent pinTab must leave the pin enabled");

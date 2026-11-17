@@ -550,7 +550,7 @@ agent-browser network route '*' --resource-type image,font --body '' # Stub imag
 
 ## Environment Variables
 
-`AMBIT_WORKSPACE_ROLE` is reserved for the platform's workspace manifest (`code` or `browser_host`; absent is standalone). It is fixed at daemon startup, invalid values refuse startup, and a browser host never runs local Playwright/Node programs. It grants no site access and is not a model or launch argument.
+`AMBIT_WORKSPACE_ROLE` is reserved for the platform's workspace manifest (`code` or `browser_host`; absent is standalone). It is fixed at daemon startup, invalid values refuse startup, and a browser host never runs local Playwright/Node programs. It grants no site access and is not a model or launch argument. In every role, standalone included, `cookies`, `storage`, `state`, `auth`, `credentials`, `set credentials`, `network har`, `trace` and `profiler` are refused with `browser_operation_rejected`: the browser keeps a person's sign-ins, and a person signs in themselves.
 
 ```bash
 AGENT_BROWSER_SESSION="mysession"            # Default session name

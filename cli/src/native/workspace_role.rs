@@ -155,7 +155,10 @@ mod tests {
     const WITHHELD_TOOLS: &[(&str, &str)] = &[
         ("agent_browser_cookies_get", "cookies get"),
         ("agent_browser_cookies_set", "cookies set fixture 1"),
-        ("agent_browser_cookies_set_curl", "cookies set --curl {dir}/cookies.json"),
+        (
+            "agent_browser_cookies_set_curl",
+            "cookies set --curl {dir}/cookies.json",
+        ),
         ("agent_browser_cookies_clear", "cookies clear"),
         ("agent_browser_storage_get", "storage local get"),
         ("agent_browser_storage_set", "storage local set fixture 1"),
@@ -175,7 +178,10 @@ mod tests {
         ("agent_browser_auth_show", "auth show fixture"),
         ("agent_browser_auth_list", "auth list"),
         ("agent_browser_auth_delete", "auth delete fixture"),
-        ("agent_browser_set_credentials", "set credentials person fixture"),
+        (
+            "agent_browser_set_credentials",
+            "set credentials person fixture",
+        ),
         ("agent_browser_network_har_start", "network har start"),
         ("agent_browser_network_har_stop", "network har stop"),
         ("agent_browser_trace_start", "trace start"),
@@ -216,8 +222,10 @@ mod tests {
                 .map(|(tool, form)| {
                     let form = form.replace("{dir}", &scratch.to_string_lossy());
                     let args: Vec<String> = form.split_whitespace().map(String::from).collect();
-                    let command = crate::commands::parse_command(&args, &flags)
-                        .unwrap_or_else(|error| panic!("{tool}: `{form}` does not parse: {error:?}"));
+                    let command =
+                        crate::commands::parse_command(&args, &flags).unwrap_or_else(|error| {
+                            panic!("{tool}: `{form}` does not parse: {error:?}")
+                        });
                     (tool.to_string(), command)
                 })
                 .collect();
@@ -275,7 +283,10 @@ mod tests {
                 .env("XDG_DATA_HOME", home.path().join("data"))
                 .env("XDG_STATE_HOME", home.path().join("state"))
                 .env("AGENT_BROWSER_SOCKET_DIR", home.path().join("sockets"))
-                .env("AGENT_BROWSER_EXECUTABLE_PATH", home.path().join("no-browser"))
+                .env(
+                    "AGENT_BROWSER_EXECUTABLE_PATH",
+                    home.path().join("no-browser"),
+                )
                 .env_remove("AGENT_BROWSER_ENCRYPTION_KEY")
                 .env_remove("AGENT_BROWSER_SESSION")
                 .env_remove("AGENT_BROWSER_SESSION_NAME");

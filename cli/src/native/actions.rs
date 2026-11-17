@@ -2863,7 +2863,28 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     execute_command_received(cmd, state, std::time::Instant::now()).await
 }
 
+/// Every request enters here. What the host withholds is refused before the
+/// command touches the browser, in every role: no request is the host's
+/// (`withheld`).
 pub(crate) async fn execute_command_received(
+    cmd: &Value,
+    state: &mut DaemonState,
+    received_at: std::time::Instant,
+) -> Value {
+    if let Some(refusal) = cmd["action"].as_str().and_then(super::withheld::refusal) {
+        return error_response(cmd["id"].as_str().unwrap_or_default(), refusal);
+    }
+    execute_command_past_withheld(cmd, state, received_at).await
+}
+
+/// Runs a withheld operation as the host's own caller would. No process holds
+/// that caller at this generation, so only tests of these operations do.
+#[cfg(test)]
+pub(crate) async fn execute_command_as_host(cmd: &Value, state: &mut DaemonState) -> Value {
+    execute_command_past_withheld(cmd, state, std::time::Instant::now()).await
+}
+
+async fn execute_command_past_withheld(
     cmd: &Value,
     state: &mut DaemonState,
     received_at: std::time::Instant,
@@ -18166,7 +18187,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_base64: false,
         });
 
-        let result = execute_command(
+        let result = execute_command_as_host(
             &json!({
                 "action": "har_stop",
                 "id": "har-stop-1",
@@ -18306,7 +18327,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "password": "pass",
             "id": "c1"
         });
-        let result = execute_command(&set_cmd, &mut state).await;
+        let result = execute_command_as_host(&set_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         let get_cmd = json!({
@@ -18314,12 +18335,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "name": "test-cred-action",
             "id": "c2"
         });
-        let result = execute_command(&get_cmd, &mut state).await;
+        let result = execute_command_as_host(&get_cmd, &mut state).await;
         assert_eq!(result["success"], true);
         assert_eq!(result["data"]["username"], "user");
 
         let list_cmd = json!({ "action": "credentials_list", "id": "c3" });
-        let result = execute_command(&list_cmd, &mut state).await;
+        let result = execute_command_as_host(&list_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         let del_cmd = json!({
@@ -18327,7 +18348,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "name": "test-cred-action",
             "id": "c4"
         });
-        let result = execute_command(&del_cmd, &mut state).await;
+        let result = execute_command_as_host(&del_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         // SAFETY: AUTH_TEST_MUTEX serializes all test access so no concurrent mutation.
@@ -18341,7 +18362,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     async fn test_state_list_via_actions() {
         let mut state = DaemonState::new();
         let cmd = json!({ "action": "state_list", "id": "s1" });
-        let result = execute_command(&cmd, &mut state).await;
+        let result = execute_command_as_host(&cmd, &mut state).await;
         assert_eq!(result["success"], true);
         assert!(result["data"]["files"].is_array());
     }

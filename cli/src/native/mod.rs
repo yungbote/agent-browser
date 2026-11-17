@@ -71,6 +71,7 @@ pub(crate) mod viewport_screenshot;
 pub mod webdriver;
 #[allow(dead_code)]
 pub mod webmcp;
+pub(crate) mod withheld;
 pub(crate) mod workspace_role;
 
 #[cfg(test)]
