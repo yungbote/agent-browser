@@ -11,6 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+mod teardown;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const SESSION: &str = "supervised";
 
@@ -108,17 +110,7 @@ impl Drop for Fixture {
     /// A daemon a failing test left running is stopped, and closes its
     /// browser, rather than outliving the test.
     fn drop(&mut self) {
-        let Some(pid) = fs::read_to_string(self.path("pid"))
-            .ok()
-            .and_then(|pid| pid.trim().parse::<i32>().ok())
-        else {
-            return;
-        };
-        let ours = fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|cmdline| cmdline.split(|byte| *byte == 0).next() == Some(BIN.as_bytes()));
-        if ours {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
+        teardown::stop_daemons(self.0.path());
     }
 }
 
@@ -856,20 +848,6 @@ fn concurrent_foreground_starts_leave_exactly_one_owner() {
 #[test]
 fn ordinary_clients_still_start_and_restart_background_daemons() {
     let fixture = Fixture::new();
-    // The fixture's socket directory is the sole authority for this process.
-    struct Cleanup<'a>(&'a Fixture);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            if let Ok(pid) = fs::read_to_string(self.0.path("pid")) {
-                if let Ok(pid) = pid.parse::<i32>() {
-                    unsafe {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
-                }
-            }
-        }
-    }
-    let _cleanup = Cleanup(&fixture);
     let first = fixture.run(&["--json", "inspect"]);
     assert!(first.status.success(), "{first:?}");
     let first_pid = fixture.pid();
