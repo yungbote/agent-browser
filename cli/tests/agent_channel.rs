@@ -274,7 +274,7 @@ impl Host {
             .arg(self.path(config))
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
-            .env("AGENT_BROWSER_IDLE_TIMEOUT", "120s")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "120000")
             .env("AGENT_BROWSER_WINDOW_STREAM", "1")
             .env("DISPLAY", "")
             .env("NO_COLOR", "1")

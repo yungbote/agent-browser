@@ -78,7 +78,7 @@ impl Host {
             .arg(self.path("config.json"))
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
-            .env("AGENT_BROWSER_IDLE_TIMEOUT", "20s")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "20000")
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
