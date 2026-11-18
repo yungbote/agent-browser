@@ -257,6 +257,79 @@ mod tests {
         ("AGENT_BROWSER_PROFILE", "{dir}/profile"),
     ];
 
+    /// The session and namespace a cell's daemon serves, which a host's
+    /// request and an agent channel's hello name.
+    const BINDING: &str = "cell";
+    const CHANNEL: &str = "1d2c3b4a-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+    const ACTION_ID: &str = "0c3e5a4f-2d1b-4e6a-9c8d-7b6a5f4e3d2c";
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    /// The agent channel's ordinary step: it reads the page, so it brings up
+    /// the browser first.
+    const CHANNEL_STEP: &str = "agent_browser_get_title";
+
+    /// One `CHANNEL_STEP` sent over the agent channel as a host sends it (its
+    /// hello, then a sequence), to a fresh daemon state of this process: the
+    /// step's native response, and whether a browser came up.
+    async fn over_agent_channel(directory: &std::path::Path) -> (serde_json::Value, bool) {
+        use super::super::agent_channel::{dispatch::DaemonBrowser, Endpoint, Identity, ACTION};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let state = super::super::actions::DaemonState::new();
+        let identity = Identity::of_daemon(&state.session_id, state.namespace.clone());
+        let hello = serde_json::json!({"action": ACTION, "type": "hello", "id": 1,
+            "protocol": 1, "channel": CHANNEL, "binding": {"version": 1, "namespace": BINDING,
+                "session": identity.session, "requireSandbox": identity.require_sandbox,
+                "browserHost": identity.browser_host}});
+        let sequence = serde_json::json!({"action": ACTION, "type": "sequence", "id": 2,
+            "actionId": ACTION_ID, "ownerGeneration": "1", "directory": directory,
+            "steps": [{"op": CHANNEL_STEP, "arguments": {}}]});
+        let custody = state.site_custody.clone();
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let browser = DaemonBrowser::new(state.clone(), custody);
+        let endpoint = Endpoint::with_digest(identity, DIGEST);
+        let idle = super::super::stream::IdleActivity::new();
+        let (host, daemon) = tokio::io::duplex(1 << 20);
+        let (lines, mut writer) = tokio::io::split(host);
+        let (read, mut write) = tokio::io::split(daemon);
+        let mut reader = tokio::io::BufReader::new(read);
+        let (mut pending, mut partial) = (std::collections::VecDeque::new(), Vec::new());
+        let served = endpoint.serve(
+            &browser,
+            &idle,
+            format!("{hello}\n"),
+            &mut reader,
+            &mut write,
+            &mut pending,
+            &mut partial,
+        );
+        let host = async move {
+            let mut lines = tokio::io::BufReader::new(lines).lines();
+            let admitted = lines.next_line().await.unwrap().expect("a hello reply");
+            writer
+                .write_all(format!("{sequence}\n").as_bytes())
+                .await
+                .unwrap();
+            let replied = lines.next_line().await.unwrap().expect("a sequence reply");
+            drop(writer);
+            (admitted, replied)
+        };
+        let ((), (admitted, replied)) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                tokio::join!(served, host)
+            })
+            .await
+            .expect("the agent channel answers in time");
+        let admitted: serde_json::Value = serde_json::from_str(&admitted).unwrap();
+        assert_eq!(
+            admitted["success"], true,
+            "the hello is this daemon's: {admitted}"
+        );
+        let replied: serde_json::Value = serde_json::from_str(&replied).unwrap();
+        let response = replied["steps"][0]["result"]["structuredContent"]["response"].clone();
+        assert!(response.is_object(), "the step ran: {replied}");
+        let launched = state.lock().await.browser.is_some();
+        (response, launched)
+    }
+
     /// The cell of row A-MODEL-CODE-CANNOT-REACH-A-PERSON'S-BROWSER, stage 1:
     /// a withheld operation sent to the command entry is refused with
     /// `browser_operation_rejected` before it touches the browser, in every
@@ -266,10 +339,13 @@ mod tests {
     /// operation, so a red run names every operation each role still answers.
     /// Saved state is also reached without its own action: by a request
     /// carrying a state input (`STATE_FIELDS`; `session_name_flag` is the
-    /// restore key as `--session-name` sends it), and by a daemon started
+    /// restore key as `--session-name` sends it), by the same field inside the
+    /// launch a host's request carries (`feedback_*`: the daemon runs that
+    /// launch before the request's own command), and by a daemon started
     /// holding one (`STATE_ENVIRONMENT`), which would load or save that state
-    /// for whatever it is asked. Each role runs one child for the operations
-    /// and the fields, and one child per inherited name.
+    /// for whatever it is asked, on the command socket and over the agent
+    /// channel (`*_over_agent_channel`). Each role runs one child for the
+    /// operations and the fields, and one child per inherited name.
     #[test]
     fn withheld_operations_are_refused_in_every_role() {
         const CHILD: &str = "AMBIT_WITHHELD_TEST_CHILD";
@@ -320,19 +396,48 @@ mod tests {
                         (operation.to_string(), command)
                     }),
             );
-            if let Ok(name) = std::env::var(INHERITED) {
-                // This daemon inherited a state input: one ordinary request
-                // stands for every request it would serve.
-                let operation = format!(
+            commands.extend(STATE_FIELDS.iter().map(|(operation, _, field, value)| {
+                let mut launch = serde_json::json!({"action": "launch"});
+                launch[*field] = value.replace("{dir}", &scratch.to_string_lossy()).into();
+                let operation = format!("feedback_{operation}");
+                let mut command =
+                    serde_json::json!({"id": operation, "action": "navigate", "url": "about:blank"});
+                command[super::super::feedback::REQUEST_FIELD] = serde_json::json!({
+                    "namespace": BINDING, "session": BINDING,
+                    "captureDirectory": scratch.join("captures"), "timeoutMs": 10_000,
+                    "expectedObservation": null, "launch": launch });
+                (operation, command)
+            }));
+            let inherited = std::env::var(INHERITED).ok().map(|name| {
+                format!(
                     "inherited_{}",
                     name.trim_start_matches("AGENT_BROWSER_")
                         .to_ascii_lowercase()
-                );
+                )
+            });
+            if let Some(operation) = &inherited {
+                // This daemon inherited a state input: one ordinary request
+                // stands for every request it would serve, on the command
+                // socket here and over the agent channel below.
                 commands = vec![(
                     operation.clone(),
                     serde_json::json!({"id": operation, "action": "session_info"}),
                 )];
             }
+            let role = std::env::var(CHILD).unwrap();
+            // A cell's line; what it answered, unless it was refused before
+            // any browser came up.
+            let cell =
+                |operation: &str, sent: &str, response: &serde_json::Value, launched: bool| {
+                    let refused = response["success"] == false
+                        && response["code"] == "browser_operation_rejected"
+                        && !launched;
+                    println!(
+                        "cell {role} {operation} {sent} {}",
+                        if refused { "REFUSED" } else { "ANSWERED" },
+                    );
+                    (!refused).then(|| format!("{operation}: {response}"))
+                };
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -343,18 +448,15 @@ mod tests {
                     let mut state = super::super::actions::DaemonState::new();
                     let response =
                         Box::pin(super::super::actions::execute_command(command, &mut state)).await;
-                    let refused = response["success"] == false
-                        && response["code"] == "browser_operation_rejected"
-                        && state.browser.is_none();
-                    println!(
-                        "cell {} {operation} {} {}",
-                        std::env::var(CHILD).unwrap(),
-                        command["action"].as_str().unwrap_or_default(),
-                        if refused { "REFUSED" } else { "ANSWERED" },
-                    );
-                    if !refused {
-                        admitted.push(format!("{operation}: {response}"));
-                    }
+                    let sent = command["action"].as_str().unwrap_or_default();
+                    admitted.extend(cell(operation, sent, &response, state.browser.is_some()));
+                }
+                if let Some(operation) = &inherited {
+                    let directory = scratch.join("channel");
+                    std::fs::create_dir_all(&directory).unwrap();
+                    let (response, launched) = Box::pin(over_agent_channel(&directory)).await;
+                    let operation = format!("{operation}_over_agent_channel");
+                    admitted.extend(cell(&operation, CHANNEL_STEP, &response, launched));
                 }
                 admitted
             });
@@ -392,8 +494,9 @@ mod tests {
                     "AGENT_BROWSER_EXECUTABLE_PATH",
                     home.path().join("no-browser"),
                 )
+                .env("AGENT_BROWSER_SESSION", BINDING)
+                .env("AGENT_BROWSER_NAMESPACE", BINDING)
                 .env_remove("AGENT_BROWSER_ENCRYPTION_KEY")
-                .env_remove("AGENT_BROWSER_SESSION")
                 .env_remove(INHERITED);
             for (name, _) in STATE_ENVIRONMENT {
                 child.env_remove(name);
