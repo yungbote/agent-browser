@@ -428,7 +428,7 @@ mod tests {
             // A cell's line; what it answered, unless it was refused before
             // any browser came up.
             let cell =
-                |operation: &str, sent: &str, response: &serde_json::Value, launched: bool| {
+                move |operation: &str, sent: &str, response: &serde_json::Value, launched: bool| {
                     let refused = response["success"] == false
                         && response["code"] == "browser_operation_rejected"
                         && !launched;
@@ -438,11 +438,10 @@ mod tests {
                     );
                     (!refused).then(|| format!("{operation}: {response}"))
                 };
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let admitted: Vec<String> = runtime.block_on(async {
+            // The requests run on the stack the daemon gives its tasks, not
+            // on libtest's: the agent channel's path outgrows the smaller one
+            // in an unoptimized build (`RUNTIME_STACK_BYTES`).
+            crate::test_utils::e2e(move || async move {
                 let mut admitted = Vec::new();
                 for (operation, command) in &commands {
                     let mut state = super::super::actions::DaemonState::new();
@@ -458,13 +457,12 @@ mod tests {
                     let operation = format!("{operation}_over_agent_channel");
                     admitted.extend(cell(&operation, CHANNEL_STEP, &response, launched));
                 }
-                admitted
+                assert!(
+                    !scratch.join("state.json").exists(),
+                    "no saved state was written"
+                );
+                assert!(admitted.is_empty(), "answered: {admitted:#?}");
             });
-            assert!(
-                !scratch.join("state.json").exists(),
-                "no saved state was written"
-            );
-            assert!(admitted.is_empty(), "answered: {admitted:#?}");
             return;
         }
         let mut failures = Vec::new();
