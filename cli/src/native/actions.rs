@@ -2863,30 +2863,10 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
     execute_command_received(cmd, state, std::time::Instant::now()).await
 }
 
-/// Every request enters here. What the host withholds is refused before the
-/// command touches the browser, in every role: a withheld operation, a
-/// request carrying a state input, and every request to a daemon started
-/// holding one. No request is the host's (`withheld`).
+/// A request of the command socket, or the agent channel's session step. What
+/// the host withholds is refused where the request's operation is admitted
+/// (`prepare_operation`), as on every other path to an operation.
 pub(crate) async fn execute_command_received(
-    cmd: &Value,
-    state: &mut DaemonState,
-    received_at: std::time::Instant,
-) -> Value {
-    if let Some(refusal) = super::withheld::request_refusal(cmd) {
-        return error_response(cmd["id"].as_str().unwrap_or_default(), refusal);
-    }
-    execute_command_past_withheld(cmd, state, received_at).await
-}
-
-/// Runs a withheld operation, or a request carrying a state input, as the
-/// host's own caller would. No process holds that caller at this generation,
-/// so only tests of these operations do.
-#[cfg(test)]
-pub(crate) async fn execute_command_as_host(cmd: &Value, state: &mut DaemonState) -> Value {
-    execute_command_past_withheld(cmd, state, std::time::Instant::now()).await
-}
-
-async fn execute_command_past_withheld(
     cmd: &Value,
     state: &mut DaemonState,
     received_at: std::time::Instant,
@@ -2949,6 +2929,14 @@ async fn execute_command_past_withheld(
     super::feedback::attach(&request, &mut response, state, started).await;
     name_cancelled_chooser(&mut response, state);
     response
+}
+
+/// Runs a withheld operation, or one carrying a state input, as the host's
+/// own caller would. No process holds that caller at this generation, so only
+/// tests of these operations do (`withheld::as_host`).
+#[cfg(test)]
+pub(crate) async fn execute_command_as_host(cmd: &Value, state: &mut DaemonState) -> Value {
+    super::withheld::as_host(execute_command(cmd, state)).await
 }
 
 /// Names in a command's data the file chooser cancelled since the last
@@ -3397,7 +3385,10 @@ struct Prepared {
 
 /// A command's admission and launch: its answer when it ends here (refused,
 /// awaiting confirmation, or a browser-control request, which has no
-/// operation), else what its operation needs.
+/// operation), else what its operation needs. Every operation is admitted
+/// here, whichever path brought it (the command socket, the launch a host's
+/// request carries, the agent channel), so what the host withholds is refused
+/// here first (`withheld`).
 async fn prepare_operation(cmd: &Value, state: &mut DaemonState) -> ControlFlow<Value, Prepared> {
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
@@ -3405,6 +3396,9 @@ async fn prepare_operation(cmd: &Value, state: &mut DaemonState) -> ControlFlow<
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    if let Some(refusal) = super::withheld::request_refusal(cmd) {
+        return ControlFlow::Break(error_response(&id, refusal));
+    }
 
     let cmd_start = std::time::Instant::now();
 

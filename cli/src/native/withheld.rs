@@ -3,23 +3,41 @@
 //! keeps or types a password, or records a capture that holds request headers
 //! and cookies. The host's catalog withholds the same operations by tool name
 //! (backend `intrinsic-browser-catalog.ts`, `WITHHELD_TOOLS`); this driver
-//! refuses them at its command entry, in every role and whoever started the
-//! daemon, because any process of the workspace can reach that entry.
+//! refuses them in every role and whoever started the daemon, because any
+//! process of the workspace can reach the daemon. The refusal is drawn where
+//! every operation is admitted (`actions::prepare_operation`), whichever path
+//! brought it: a request on the command socket, the launch a host's request
+//! carries, or a step on the agent channel.
 //!
 //! Saved state is also reached without a state action, by a state input: a
 //! request field or a launch-environment name that makes the daemon load or
 //! save a restore session, a state file or a profile. The CLI's
 //! `--session-name`, `--restore*`, `--state` and `--profile` arrive as these.
-//! A request carrying one is refused as the state actions are, and a daemon
-//! started holding one refuses every request, because it would load or save
-//! that state for whatever it is asked.
+//! An operation carrying one is refused as the state actions are, and a
+//! daemon started holding one refuses every operation, because it would load
+//! or save that state for whatever it is asked. A request that runs no
+//! operation (the session theme) is answered, as is one another gate refuses
+//! first.
 //!
 //! No request is the host's at this generation: the host calls none of these
 //! operations and sets none of these inputs. Admitting the host's own caller
 //! belongs where it first calls one, the browser host that keeps a person's
-//! profile.
+//! profile. Only the test build has that caller (`as_host`).
 
 use serde_json::Value;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The host's own caller, held by the tests of the withheld operations.
+    static HOST_CALLER: ();
+}
+
+/// Runs `operation` as the host's own caller: nothing it sends from this task
+/// is refused here. A task it spawns is not that caller.
+#[cfg(test)]
+pub(crate) async fn as_host<F: std::future::Future>(operation: F) -> F::Output {
+    HOST_CALLER.scope((), operation).await
+}
 
 /// What a withheld operation would hand its caller, as the catalog names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,9 +112,14 @@ fn holds_state_input() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
-/// The refusal a request is answered with, or `None` when it reaches nothing
-/// this driver withholds.
+/// The refusal an operation is answered with at its admission, or `None` when
+/// it reaches nothing this driver withholds or, in the test build only, its
+/// caller is the host's (`as_host`).
 pub(crate) fn request_refusal(cmd: &Value) -> Option<&'static str> {
+    #[cfg(test)]
+    if HOST_CALLER.try_with(|_| ()).is_ok() {
+        return None;
+    }
     class_of(cmd, holds_state_input()).map(|class| match class {
         Withheld::SiteState => "browser_operation_rejected: This browser keeps the person's sign-ins and site data. It does not read or set cookies, site storage or saved browser state on request.",
         Withheld::Credentials => "browser_operation_rejected: This browser does not keep or type passwords. A person signs in to a site themselves.",
@@ -124,6 +147,24 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_hosts_own_task_is_its_caller() {
+        let cmd = json!({"action": "cookies_get"});
+        let spawned = as_host(async {
+            assert_eq!(request_refusal(&cmd), None);
+            let cmd = cmd.clone();
+            tokio::spawn(async move { request_refusal(&cmd) })
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(
+            spawned.is_some(),
+            "a task the host spawns is not its caller"
+        );
+        assert!(request_refusal(&cmd).is_some());
     }
 
     #[test]
