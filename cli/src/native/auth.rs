@@ -386,25 +386,23 @@ pub fn auth_show(name: &str) -> Result<Value, String> {
     }))
 }
 
+/// A test's encryption key, set until the guard drops. The guard holds the
+/// lock every test that reads or writes the process environment holds, so
+/// no other test changes HOME, where the store lives, while it runs.
 #[cfg(test)]
-pub(crate) static AUTH_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn test_encryption_key() -> crate::test_utils::EnvGuard<'static> {
+    let env = crate::test_utils::EnvGuard::new(&[ENCRYPTION_KEY_ENV]);
+    env.set(ENCRYPTION_KEY_ENV, &"a".repeat(64));
+    env
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn with_test_key<F: FnOnce()>(f: F) {
-        let _lock = AUTH_TEST_MUTEX.lock().unwrap();
-        let original = std::env::var(ENCRYPTION_KEY_ENV).ok();
-        let test_key = "a".repeat(64);
-        // SAFETY: TEST_MUTEX serializes all test access so no concurrent mutation.
-        unsafe { std::env::set_var(ENCRYPTION_KEY_ENV, &test_key) };
+        let _key = test_encryption_key();
         f();
-        // SAFETY: TEST_MUTEX serializes all test access so no concurrent mutation.
-        match original {
-            Some(val) => unsafe { std::env::set_var(ENCRYPTION_KEY_ENV, val) },
-            None => unsafe { std::env::remove_var(ENCRYPTION_KEY_ENV) },
-        }
     }
 
     #[test]

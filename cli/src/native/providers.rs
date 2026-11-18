@@ -898,9 +898,14 @@ mod tests {
     #[test]
     fn test_agentcore_env_defaults() {
         // Test that default values are used when env vars not set
-        std::env::remove_var("AGENTCORE_REGION");
-        std::env::remove_var("AGENTCORE_BROWSER_ID");
-        std::env::remove_var("AGENTCORE_SESSION_TIMEOUT");
+        let env = EnvGuard::new(&[
+            "AGENTCORE_REGION",
+            "AGENTCORE_BROWSER_ID",
+            "AGENTCORE_SESSION_TIMEOUT",
+        ]);
+        env.remove("AGENTCORE_REGION");
+        env.remove("AGENTCORE_BROWSER_ID");
+        env.remove("AGENTCORE_SESSION_TIMEOUT");
 
         // These would be used in connect() - just verify they don't panic
         let region = std::env::var("AGENTCORE_REGION")

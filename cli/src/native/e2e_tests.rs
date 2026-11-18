@@ -3316,10 +3316,9 @@ async fn e2e_lightpanda_auto_launch_can_open_page() {
         _ => return,
     };
 
-    let prev_engine = std::env::var("AGENT_BROWSER_ENGINE").ok();
-    let prev_path = std::env::var("AGENT_BROWSER_EXECUTABLE_PATH").ok();
-    std::env::set_var("AGENT_BROWSER_ENGINE", "lightpanda");
-    std::env::set_var("AGENT_BROWSER_EXECUTABLE_PATH", &lightpanda_bin);
+    let env = EnvGuard::new(&["AGENT_BROWSER_ENGINE", "AGENT_BROWSER_EXECUTABLE_PATH"]);
+    env.set("AGENT_BROWSER_ENGINE", "lightpanda");
+    env.set("AGENT_BROWSER_EXECUTABLE_PATH", &lightpanda_bin);
 
     let mut state = DaemonState::new();
 
@@ -3333,14 +3332,7 @@ async fn e2e_lightpanda_auto_launch_can_open_page() {
     .await
     .expect("Lightpanda auto-launch should not hang");
 
-    match prev_engine {
-        Some(value) => std::env::set_var("AGENT_BROWSER_ENGINE", value),
-        None => std::env::remove_var("AGENT_BROWSER_ENGINE"),
-    }
-    match prev_path {
-        Some(value) => std::env::set_var("AGENT_BROWSER_EXECUTABLE_PATH", value),
-        None => std::env::remove_var("AGENT_BROWSER_EXECUTABLE_PATH"),
-    }
+    drop(env);
 
     assert_success(&resp);
     assert_eq!(get_data(&resp)["url"], "https://example.com/");
