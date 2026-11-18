@@ -91,6 +91,7 @@ impl Sessions {
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("AGENT_BROWSER_NAMESPACE")
             .env_remove("AGENT_BROWSER_PIN_TAB")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", teardown::IDLE_BACKSTOP_MS)
             .env("NO_COLOR", "1");
         cmd
     }
@@ -149,10 +150,15 @@ impl Sessions {
 }
 
 impl Drop for Sessions {
-    /// A test stops the daemons of its sessions and waits for them to end.
+    /// A test stops the daemons of its sessions: on Unix by signal, elsewhere
+    /// by closing each session.
     fn drop(&mut self) {
         #[cfg(unix)]
         teardown::stop_daemons(self.socket_dir.path());
+        #[cfg(not(unix))]
+        for session in ["pin-tab-cli-host", "pin-tab-cli-victim"] {
+            let _ = self.command(session).arg("close").output();
+        }
     }
 }
 
