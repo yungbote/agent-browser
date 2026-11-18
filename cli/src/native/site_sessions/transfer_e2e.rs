@@ -879,7 +879,7 @@ async fn e2e_site_state_partition_restart_child() {
     let port = std::env::var("AMBIT_NATIVE_RESTART_PORT").unwrap();
     let other = format!("http://localhost:{port}");
     let mut daemon = crate::native::actions::DaemonState::new();
-    let launched=Box::pin(crate::native::actions::execute_command(&json!({"action":"launch","headless":true,"profile":path,"executablePath":std::env::var("AMBIT_TEST_CHROME_EXECUTABLE").unwrap_or("/usr/bin/google-chrome".into())}),&mut daemon)).await;
+    let launched=Box::pin(crate::native::actions::execute_command_as_host(&json!({"action":"launch","headless":true,"profile":path,"executablePath":std::env::var("AMBIT_TEST_CHROME_EXECUTABLE").unwrap_or("/usr/bin/google-chrome".into())}),&mut daemon)).await;
     assert_eq!(launched["success"], true);
     let browser = daemon.browser.as_mut().unwrap();
     let client = browser.client.clone();

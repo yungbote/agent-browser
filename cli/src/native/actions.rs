@@ -2864,21 +2864,23 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
 }
 
 /// Every request enters here. What the host withholds is refused before the
-/// command touches the browser, in every role: no request is the host's
-/// (`withheld`).
+/// command touches the browser, in every role: a withheld operation, a
+/// request carrying a state input, and every request to a daemon started
+/// holding one. No request is the host's (`withheld`).
 pub(crate) async fn execute_command_received(
     cmd: &Value,
     state: &mut DaemonState,
     received_at: std::time::Instant,
 ) -> Value {
-    if let Some(refusal) = cmd["action"].as_str().and_then(super::withheld::refusal) {
+    if let Some(refusal) = super::withheld::request_refusal(cmd) {
         return error_response(cmd["id"].as_str().unwrap_or_default(), refusal);
     }
     execute_command_past_withheld(cmd, state, received_at).await
 }
 
-/// Runs a withheld operation as the host's own caller would. No process holds
-/// that caller at this generation, so only tests of these operations do.
+/// Runs a withheld operation, or a request carrying a state input, as the
+/// host's own caller would. No process holds that caller at this generation,
+/// so only tests of these operations do.
 #[cfg(test)]
 pub(crate) async fn execute_command_as_host(cmd: &Value, state: &mut DaemonState) -> Value {
     execute_command_past_withheld(cmd, state, std::time::Instant::now()).await
@@ -15504,7 +15506,7 @@ mod tests {
             "restoreKey": "new-key"
         });
 
-        let resp = execute_command(&cmd, &mut state).await;
+        let resp = execute_command_as_host(&cmd, &mut state).await;
 
         assert_eq!(resp["success"], true);
         assert_eq!(resp["data"]["confirmation_required"], true);
@@ -17505,38 +17507,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
     }
 
     #[tokio::test]
-    async fn test_allowed_domains_reject_env_profile_during_auto_launch() {
-        let guard = EnvGuard::new(&[
-            "AGENT_BROWSER_ALLOWED_DOMAINS",
-            "AGENT_BROWSER_PROFILE",
-            "AGENT_BROWSER_ARGS",
-            "AGENT_BROWSER_CDP",
-            "AGENT_BROWSER_AUTO_CONNECT",
-            "AGENT_BROWSER_PROVIDER",
-        ]);
-        guard.set("AGENT_BROWSER_ALLOWED_DOMAINS", "example.com");
-        guard.set("AGENT_BROWSER_PROFILE", "/tmp/agent-browser-profile");
-        guard.remove("AGENT_BROWSER_ARGS");
-        guard.remove("AGENT_BROWSER_CDP");
-        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
-        guard.remove("AGENT_BROWSER_PROVIDER");
-
-        let mut state = DaemonState::new();
-        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
-
-        assert!(error.contains("--profile"), "got: {}", error);
-        assert!(
-            error.contains("restore existing pages"),
-            "unexpected error: {}",
-            error
-        );
-        assert!(
-            state.browser.is_none(),
-            "auto_launch should reject before launching Chrome"
-        );
-    }
-
-    #[tokio::test]
     async fn test_allowed_domains_reject_env_profile_args_during_auto_launch() {
         let guard = EnvGuard::new(&[
             "AGENT_BROWSER_ALLOWED_DOMAINS",
@@ -17568,68 +17538,6 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"data":{}}'
         assert!(
             state.browser.is_none(),
             "auto_launch should reject raw profile args before launching Chrome"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_allowed_domains_reject_env_restore_during_auto_launch() {
-        let guard = EnvGuard::new(&[
-            "AGENT_BROWSER_ALLOWED_DOMAINS",
-            "AGENT_BROWSER_PROFILE",
-            "AGENT_BROWSER_ARGS",
-            "AGENT_BROWSER_STATE",
-            "AGENT_BROWSER_SESSION_NAME",
-            "AGENT_BROWSER_CDP",
-            "AGENT_BROWSER_AUTO_CONNECT",
-            "AGENT_BROWSER_PROVIDER",
-        ]);
-        guard.set("AGENT_BROWSER_ALLOWED_DOMAINS", "example.com");
-        guard.set("AGENT_BROWSER_SESSION_NAME", "saved-session");
-        guard.remove("AGENT_BROWSER_PROFILE");
-        guard.remove("AGENT_BROWSER_ARGS");
-        guard.remove("AGENT_BROWSER_STATE");
-        guard.remove("AGENT_BROWSER_CDP");
-        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
-        guard.remove("AGENT_BROWSER_PROVIDER");
-
-        let mut state = DaemonState::new();
-        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
-
-        assert!(error.contains("--restore"), "got: {}", error);
-        assert!(
-            state.browser.is_none(),
-            "auto_launch should reject restore replay before launching Chrome"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_allowed_domains_reject_env_storage_state_during_auto_launch() {
-        let guard = EnvGuard::new(&[
-            "AGENT_BROWSER_ALLOWED_DOMAINS",
-            "AGENT_BROWSER_PROFILE",
-            "AGENT_BROWSER_ARGS",
-            "AGENT_BROWSER_STATE",
-            "AGENT_BROWSER_SESSION_NAME",
-            "AGENT_BROWSER_CDP",
-            "AGENT_BROWSER_AUTO_CONNECT",
-            "AGENT_BROWSER_PROVIDER",
-        ]);
-        guard.set("AGENT_BROWSER_ALLOWED_DOMAINS", "example.com");
-        guard.set("AGENT_BROWSER_STATE", "/tmp/agent-browser-state.json");
-        guard.remove("AGENT_BROWSER_PROFILE");
-        guard.remove("AGENT_BROWSER_ARGS");
-        guard.remove("AGENT_BROWSER_SESSION_NAME");
-        guard.remove("AGENT_BROWSER_CDP");
-        guard.remove("AGENT_BROWSER_AUTO_CONNECT");
-        guard.remove("AGENT_BROWSER_PROVIDER");
-
-        let mut state = DaemonState::new();
-        let error = auto_launch(&mut state, Vec::new()).await.unwrap_err();
-
-        assert!(error.contains("--state/storageState"), "got: {}", error);
-        assert!(
-            state.browser.is_none(),
-            "auto_launch should reject storage state replay before launching Chrome"
         );
     }
 

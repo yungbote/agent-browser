@@ -2989,7 +2989,7 @@ async fn create_restore_state_with_cookie(
 ) {
     let mut state = DaemonState::new();
 
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "1",
             "action": "navigate",
@@ -7735,7 +7735,7 @@ async fn e2e_profile_cookie_persistence() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -7790,7 +7790,7 @@ async fn e2e_profile_cookie_persistence() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -12517,7 +12517,7 @@ async fn e2e_state_flag_restores_cookies() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -12579,7 +12579,7 @@ async fn e2e_state_flag_missing_file_fails_launch() {
 
     let mut state = DaemonState::new();
 
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "10",
             "action": "launch",
@@ -12629,7 +12629,7 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
 
     let mut state = DaemonState::new();
 
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "10",
             "action": "launch",
@@ -12664,7 +12664,7 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
         "first storageState should be applied on the initial launch"
     );
 
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "13",
             "action": "launch",
@@ -12781,7 +12781,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         let mut state = DaemonState::new();
 
         // Navigate without explicit launch — triggers auto_launch
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({ "id": "10", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
@@ -12806,7 +12806,8 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
                 .collect::<Vec<_>>()
         );
 
-        let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+        let resp =
+            execute_command_as_host(&json!({ "id": "99", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12830,14 +12831,14 @@ async fn e2e_session_name_auto_restores_cookies() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({ "id": "1", "action": "launch", "headless": true }),
             &mut state,
         )
         .await;
         assert_success(&resp);
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({ "id": "2", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
@@ -12860,7 +12861,8 @@ async fn e2e_session_name_auto_restores_cookies() {
         assert_success(&resp);
 
         // close triggers auto-save when session_name is set
-        let resp = execute_command(&json!({ "id": "5", "action": "close" }), &mut state).await;
+        let resp =
+            execute_command_as_host(&json!({ "id": "5", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12870,7 +12872,7 @@ async fn e2e_session_name_auto_restores_cookies() {
         let mut state = DaemonState::new();
 
         // Navigate without explicit launch — triggers auto_launch → try_auto_restore_state
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({ "id": "10", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
@@ -12894,7 +12896,8 @@ async fn e2e_session_name_auto_restores_cookies() {
                 .collect::<Vec<_>>()
         );
 
-        let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+        let resp =
+            execute_command_as_host(&json!({ "id": "99", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12933,7 +12936,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -12977,7 +12980,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -13045,7 +13048,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -13140,7 +13143,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -13208,7 +13211,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "1",
                 "action": "navigate",
@@ -13236,7 +13239,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
             resp
         );
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "3",
                 "action": "navigate",
@@ -13248,7 +13251,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "4",
                 "action": "navigate",
@@ -13285,7 +13288,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "navigate",
@@ -13332,7 +13335,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "1",
                 "action": "navigate",
@@ -13370,7 +13373,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command(
+        let resp = execute_command_as_host(
             &json!({
                 "id": "10",
                 "action": "navigate",
@@ -13434,7 +13437,7 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
         .expect("second restore key should have saved state");
 
     let mut state = DaemonState::new();
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "10",
             "action": "navigate",
@@ -13458,7 +13461,7 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
         cookies
     );
 
-    let resp = execute_command(
+    let resp = execute_command_as_host(
         &json!({
             "id": "20",
             "action": "navigate",

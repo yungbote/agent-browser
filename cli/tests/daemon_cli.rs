@@ -703,13 +703,7 @@ fn a_batch_command_that_reads_stdin_gets_it() {
     let chrome = std::env::var("AGENT_BROWSER_TEST_CHROME")
         .expect("set AGENT_BROWSER_TEST_CHROME inside an isolated runtime");
     let fixture = Fixture::new();
-    fixture.config(
-        &serde_json::json!({
-            "executablePath": chrome,
-            "profile": fixture.0.path().join("profile"),
-        })
-        .to_string(),
-    );
+    fixture.config(&serde_json::json!({ "executablePath": chrome }).to_string());
     let opened = fixture.run(&["--json", "open", "data:text/html,<title>Ready</title>"]);
     assert!(opened.status.success(), "Chrome launch failed: {opened:?}");
     let batch = fixture.run_with_stdin(&["--json", "batch", "eval --stdin"], "document.title");
@@ -1136,23 +1130,22 @@ for argument do
     --user-data-dir=*) profile="${argument#*=}" ;;
   esac
 done
-mkdir -p "$profile"
-printf '%s\n' "$$" >> "$profile/startup-pids"
+printf '%s\n' "$profile" > "${0%/*}/startup-profile"
+printf '%s\n' "$$" >> "${0%/*}/startup-pids"
 sleep 60 &
 wait
 "#,
     )
     .unwrap();
     fs::set_permissions(&chrome, fs::Permissions::from_mode(0o700)).unwrap();
-    let profile = fixture.0.path().join("profile");
     fixture.config(
         &serde_json::json!({
             "executablePath": chrome,
-            "profile": profile,
             "idleTimeout": "0",
         })
         .to_string(),
     );
+    let startup_pids = fixture.0.path().join("startup-pids");
     let daemon = fixture.start(&[]);
     let navigation = Process(Some(
         fixture
@@ -1162,7 +1155,7 @@ wait
     ));
     let deadline = Instant::now() + Duration::from_secs(5);
     let browser_pid = loop {
-        if let Ok(pids) = fs::read_to_string(profile.join("startup-pids")) {
+        if let Ok(pids) = fs::read_to_string(&startup_pids) {
             if let Some(pid) = pids
                 .lines()
                 .next()
@@ -1175,7 +1168,10 @@ wait
         thread::sleep(Duration::from_millis(10));
     };
     let _cleanup = BrowserGroup(browser_pid);
-    assert!(!profile.join("DevToolsActivePort").exists());
+    let profile = fs::read_to_string(fixture.0.path().join("startup-profile")).unwrap();
+    assert!(!std::path::Path::new(profile.trim_end())
+        .join("DevToolsActivePort")
+        .exists());
     let stopped = Instant::now();
     daemon.signal(libc::SIGTERM);
     let output = daemon.finish();
@@ -1200,10 +1196,7 @@ wait
         "launching Chrome helpers survived"
     );
     assert_eq!(
-        fs::read_to_string(profile.join("startup-pids"))
-            .unwrap()
-            .lines()
-            .count(),
+        fs::read_to_string(&startup_pids).unwrap().lines().count(),
         1,
         "canceled launch must not retry"
     );
@@ -1237,22 +1230,17 @@ fn foreground_signal_stops_blocked_navigation_and_owned_chrome() {
         }
     }
 
-    for (signal, restore) in [
-        (libc::SIGTERM, false),
-        (libc::SIGHUP, false),
-        (libc::SIGTERM, true),
-    ] {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
         let fixture = Fixture::new();
-        let profile = fixture.0.path().join("profile");
-        let mut config = serde_json::json!({
+        // An inert switch marks this test's Chrome among the container's
+        // processes; the driver keeps its own profile.
+        let owner_arg = format!("--ambit-test-owner={}", fixture.0.path().display());
+        let config = serde_json::json!({
             "executablePath": chrome,
-            "profile": profile,
+            "args": owner_arg,
             "idleTimeout": "0",
             "requireSandbox": true,
         });
-        if restore {
-            config["restore"] = serde_json::json!(format!("shutdown-proof-{}", std::process::id()));
-        }
         fixture.config(&config.to_string());
         let daemon = fixture.start(&[]);
         let opened = fixture.run(&[
@@ -1263,7 +1251,6 @@ fn foreground_signal_stops_blocked_navigation_and_owned_chrome() {
         ]);
         assert!(opened.status.success(), "Chrome launch failed: {opened:?}");
 
-        let profile_arg = format!("--user-data-dir={}", profile.display());
         let browser_pid = fs::read_dir("/proc")
             .unwrap()
             .flatten()
@@ -1271,7 +1258,7 @@ fn foreground_signal_stops_blocked_navigation_and_owned_chrome() {
                 let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
                 let command = fs::read(entry.path().join("cmdline")).ok()?;
                 let args: Vec<_> = command.split(|byte| *byte == 0).collect();
-                (args.contains(&profile_arg.as_bytes())
+                (args.contains(&owner_arg.as_bytes())
                     && !args.iter().any(|arg| arg.starts_with(b"--type=")))
                 .then_some(pid)
             })
@@ -1344,16 +1331,10 @@ fn foreground_signal_stops_blocked_navigation_and_owned_chrome() {
             surviving_helpers.is_empty(),
             "Chrome helpers survived: {surviving_helpers:?}"
         );
-        if restore {
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("1s termination grace period"),
-                "{output:?}"
-            );
-        }
         drop(release_tx);
         server_thread.join().unwrap();
         eprintln!(
-            "signal={signal} restore={restore} shutdown_ms={} owned_chrome_reaped=true",
+            "signal={signal} shutdown_ms={} owned_chrome_reaped=true",
             elapsed.as_millis()
         );
     }

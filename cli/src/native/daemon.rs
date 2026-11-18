@@ -20,7 +20,6 @@ use super::agent_channel::{self, AgentChannels};
 use super::browser_control::{serve_window_input, BrowserControl, InterruptReason};
 use super::cdp::client::CdpClient;
 use super::playwright::Operations;
-use super::state;
 use super::stream::{ClosedReason, IdleActivity, StreamServer};
 use crate::connection::{DaemonSession, INTERNAL_DAEMON_SHUTDOWN_ACTION};
 
@@ -89,14 +88,6 @@ async fn run_daemon(session: &str, mode: DaemonMode) -> Result<(), String> {
     // profile, which holds that browser's cookies; the next run's removes it.
     if let Some(run) = super::cdp::profiles::machine_run() {
         super::cdp::profiles::sweep_left(&env::temp_dir(), run);
-    }
-
-    if let Ok(days_str) = env::var("AGENT_BROWSER_STATE_EXPIRE_DAYS") {
-        if let Ok(days) = days_str.parse::<u64>() {
-            if days > 0 {
-                let _ = state::state_clean(days);
-            }
-        }
     }
 
     let mut stream_client: Option<Arc<RwLock<Option<Arc<CdpClient>>>>> = None;
