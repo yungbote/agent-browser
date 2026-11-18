@@ -80,7 +80,7 @@ impl Host {
             .arg(self.path("config.json"))
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "20000")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", teardown::IDLE_BACKSTOP_MS)
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -182,7 +182,7 @@ impl Host {
 }
 
 impl Drop for Host {
-    /// A test stops the daemons its calls started and waits for them to end.
+    /// A test stops the daemons its calls started.
     fn drop(&mut self) {
         #[cfg(unix)]
         teardown::stop_daemons(&self.path("sockets"));

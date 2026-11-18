@@ -276,7 +276,7 @@ impl Host {
             .arg(self.path(config))
             .env("AGENT_BROWSER_SOCKET_DIR", self.path("sockets"))
             .env("AGENT_BROWSER_NO_WEBMCP", "1")
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "120000")
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", teardown::IDLE_BACKSTOP_MS)
             .env("AGENT_BROWSER_WINDOW_STREAM", "1")
             .env("DISPLAY", "")
             .env("NO_COLOR", "1")
@@ -377,8 +377,8 @@ impl Host {
 }
 
 impl Drop for Host {
-    /// A test stops the daemons its calls started and waits for them to end:
-    /// a pooled host's, bound or not, and any of its thread's own.
+    /// A test stops the daemons its calls started: a pooled host's, bound or
+    /// not, and any of its thread's own.
     fn drop(&mut self) {
         teardown::stop_daemons(&self.path("sockets"));
     }

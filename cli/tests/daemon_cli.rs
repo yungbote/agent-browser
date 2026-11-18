@@ -25,8 +25,17 @@ impl Fixture {
         fixture
     }
 
+    /// The settings every process of the fixture reads. A cell that sets no
+    /// idle timeout, here or by flag, runs its daemons under the teardown's
+    /// backstop.
     fn config(&self, value: &str) {
-        fs::write(self.0.path().join("settings.json"), value).unwrap();
+        let mut config: Value = serde_json::from_str(value).unwrap();
+        config
+            .as_object_mut()
+            .unwrap()
+            .entry("idleTimeout")
+            .or_insert(Value::from(teardown::IDLE_BACKSTOP_MS));
+        fs::write(self.0.path().join("settings.json"), config.to_string()).unwrap();
     }
 
     fn path(&self, extension: &str) -> std::path::PathBuf {
