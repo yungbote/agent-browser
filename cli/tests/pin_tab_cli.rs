@@ -8,6 +8,8 @@ use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 
+mod teardown;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 
 struct TestServer {
@@ -73,14 +75,12 @@ impl Drop for TestServer {
 
 struct Sessions {
     socket_dir: TempDir,
-    names: Vec<&'static str>,
 }
 
 impl Sessions {
     fn new() -> Self {
         Self {
             socket_dir: TempDir::new().unwrap(),
-            names: vec!["pin-tab-cli-host", "pin-tab-cli-victim"],
         }
     }
 
@@ -149,10 +149,10 @@ impl Sessions {
 }
 
 impl Drop for Sessions {
+    /// A test stops the daemons of its sessions and waits for them to end.
     fn drop(&mut self) {
-        for session in &self.names {
-            let _ = self.command(session).arg("close").output();
-        }
+        #[cfg(unix)]
+        teardown::stop_daemons(self.socket_dir.path());
     }
 }
 
