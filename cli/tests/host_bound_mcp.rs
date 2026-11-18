@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
+mod teardown;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 
 struct Host {
@@ -180,69 +182,11 @@ impl Host {
 }
 
 impl Drop for Host {
-    /// A test stops the daemon its calls started, a failed test's included,
-    /// and waits for it to end, so none outlives the test. SIGTERM closes
-    /// its browser as the host's close does; a close sent through the
-    /// binding would start a daemon when the session's own is already on
-    /// its way out.
+    /// A test stops the daemons its calls started and waits for them to end.
     fn drop(&mut self) {
         #[cfg(unix)]
-        stop_daemon(
-            &self.path("sockets/namespaces/host-mcp-test/run"),
-            "browser",
-        );
+        teardown::stop_daemons(&self.path("sockets"));
     }
-}
-
-/// Stops the daemon that owns `session` in its socket directory `run` by
-/// the pid it published, and waits for it to end: SIGTERM, then SIGKILL if
-/// it still owns the session ten seconds later. A daemon takes the
-/// session's lock before it publishes its pid or binds its socket and holds
-/// it until it gives the session up; the operating system releases it
-/// however the daemon ends. So a daemon not yet listening is stopped too,
-/// and a pid is signalled only while its daemon holds the lock.
-#[cfg(unix)]
-fn stop_daemon(run: &Path, session: &str) {
-    let Ok(lock) = fs::File::open(run.join(format!("{session}.lock"))) else {
-        return;
-    };
-    let owned = || lock.try_lock().is_err();
-    let published = || {
-        fs::read_to_string(run.join(format!("{session}.pid")))
-            .ok()
-            .and_then(|pid| pid.trim().parse::<i32>().ok())
-    };
-    // The owner publishes its pid just after it takes the lock.
-    let mut pid = None;
-    within(5, || {
-        pid = published();
-        pid.is_some() || !owned()
-    });
-    let Some(pid) = pid.filter(|_| owned()) else {
-        return;
-    };
-    let signal = |number| unsafe { libc::kill(pid, number) } == 0;
-    signal(libc::SIGTERM);
-    if !within(10, || !owned()) {
-        signal(libc::SIGKILL);
-        within(5, || !owned());
-    }
-    // Its process ends just after it gives the session up.
-    within(5, || !signal(0));
-}
-
-/// Polls `done` until it holds or `seconds` have passed; whether it held.
-#[cfg(unix)]
-fn within(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    while !done() {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    true
 }
 
 #[test]

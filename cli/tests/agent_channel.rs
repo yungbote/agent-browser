@@ -22,6 +22,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
+mod teardown;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-browser");
 const NAMESPACE: &str = "3f2a9c1e5b7d4e6f8a0b1c2d3e4f5a6b";
 /// The host's config, and a pooled browser's thread's: the one its runners
@@ -375,24 +377,10 @@ impl Host {
 }
 
 impl Drop for Host {
-    /// The host ends its session through its binding, as it began it: the
-    /// daemon closes its browser and exits. A CLI with other launch settings
-    /// would restart that daemon instead of closing it.
-    /// A pooled host closes through its thread's config first: once bound,
-    /// the browser refuses its worker's.
+    /// A test stops the daemons its calls started and waits for them to end:
+    /// a pooled host's, bound or not, and any of its thread's own.
     fn drop(&mut self) {
-        for config in [THREAD_CONFIG, CONFIG] {
-            if !self.path(config).exists() {
-                continue;
-            }
-            let Ok(mut child) = self.client_of(config).spawn() else {
-                continue;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "{}", tool_call("agent_browser_close", json!({})));
-            }
-            let _ = child.wait_with_output();
-        }
+        teardown::stop_daemons(&self.path("sockets"));
     }
 }
 
