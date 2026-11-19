@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 
-use super::actions::{execute_command, execute_command_as_host, DaemonState};
+use super::actions::{execute_command, execute_command_past_table, DaemonState};
 
 const ENCRYPTION_KEY_ENV: &str = "AGENT_BROWSER_ENCRYPTION_KEY";
 
@@ -407,7 +407,7 @@ async fn test_all_documented_actions_are_handled() {
         // host's own caller would, past the entry that refuses everyone else.
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(60),
-            execute_command_as_host(&cmd, &mut state),
+            execute_command_past_table(&cmd, &mut state),
         )
         .await
         .unwrap_or_else(|_| panic!("Action '{}' timed out", action));
@@ -463,7 +463,7 @@ async fn test_error_response_format() {
 async fn test_state_list_without_browser() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_list", "id": "nb-1" });
-    let result = execute_command_as_host(&cmd, &mut state).await;
+    let result = execute_command_past_table(&cmd, &mut state).await;
 
     assert_eq!(result["success"], true);
     assert!(result["data"]["files"].is_array());
@@ -473,7 +473,7 @@ async fn test_state_list_without_browser() {
 async fn test_credentials_list_without_browser() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "credentials_list", "id": "nb-2" });
-    let result = execute_command_as_host(&cmd, &mut state).await;
+    let result = execute_command_past_table(&cmd, &mut state).await;
 
     assert_eq!(result["success"], true);
     assert!(result["data"]["credentials"].is_array() || result["data"]["profiles"].is_array());
@@ -535,7 +535,7 @@ async fn test_har_start_stop_without_browser() {
     // no browser is present, the result depends on Chrome availability: success
     // if Chrome is found (CI), failure if not. Both outcomes are valid.
     let cmd = json!({ "action": "har_start", "id": "har-1" });
-    let result = execute_command_as_host(&cmd, &mut state).await;
+    let result = execute_command_past_table(&cmd, &mut state).await;
     let success = result["success"].as_bool().unwrap_or(false);
     if success {
         assert!(state.har_recording);
@@ -548,7 +548,7 @@ async fn test_har_start_stop_without_browser() {
 async fn test_state_clean_action() {
     let mut state = DaemonState::new();
     let cmd = json!({ "action": "state_clean", "id": "clean-1", "days": 30 });
-    let result = execute_command_as_host(&cmd, &mut state).await;
+    let result = execute_command_past_table(&cmd, &mut state).await;
     assert_eq!(result["success"], true);
 }
 

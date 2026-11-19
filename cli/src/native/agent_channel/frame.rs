@@ -85,7 +85,6 @@ pub(crate) enum Frame {
     Sequence(Sequence),
     OpStatus(OpStatus),
     Site(crate::native::site_sessions::protocol::Request),
-    Program(Owner, crate::native::playwright::remote::Request),
     Files(
         Owner,
         Option<Vec<crate::native::playwright::files::Receipt>>,
@@ -239,15 +238,6 @@ impl Frame {
                 crate::native::site_sessions::protocol::Request::read(kind, members)
                     .map_err(|message| invalid(message.into()))?,
             ),
-            kind if crate::native::playwright::remote::is_kind(kind) => {
-                let text = |key: &str| line[key].as_str().map(str::to_owned);
-                let owned = owner(text("actionId"), text("ownerGeneration"))
-                    .map_err(invalid)?.ok_or_else(|| invalid("A remote program frame needs its Action and owner generation.".into()))?;
-                let mut members = members;
-                members.as_object_mut().unwrap().remove("actionId");
-                members.as_object_mut().unwrap().remove("ownerGeneration");
-                Frame::Program(owned, crate::native::playwright::remote::Request::read(kind, members).map_err(invalid)?)
-            }
             "action.files"|"action.files.release"=>{
                 let has_files=members.get("files").is_some();
                 let wire:ActionFilesWire=serde_json::from_value(members).map_err(|_|invalid("The native Action file frame is invalid.".into()))?;
@@ -809,60 +799,20 @@ mod tests {
         assert_eq!(refused(line(ownerless.take())).id, Some(9));
     }
 
+    /// No frame runs a program: each kind the removed relay served is an
+    /// unknown frame, refused before any session reads it.
     #[test]
-    fn remote_program_frames_accept_only_the_host_transport_contract() {
+    fn no_program_frame_parses() {
         let program = "6b87fd14-4712-45e1-829e-95ee008fd783";
         for frame in [
             json!({"type":"program.open","id":2,"programId":program,"timeoutMs":1}),
-            json!({"type":"program.open","id":3,"programId":program,"timeoutMs":120000,"targetId":"tab"}),
             json!({"type":"program.close","id":4,"programId":program,"reason":"complete"}),
-            json!({"type":"program.close","id":5,"programId":program,"reason":"cancel"}),
-            json!({"type":"program.close","id":6,"programId":program,"reason":"timeout"}),
             json!({"type":"program.status","id":7,"programId":program}),
             json!({"type":"program.files","id":12,"programId":program,"files":[]}),
-            json!({"type":"program.files","id":13,"programId":program,"files":[{"path":"/workspace/.ambit/browser/staged/fixture.txt","byteSize":0,"contentRef":format!("sha256:{}","0".repeat(64))}]}),
         ] {
             let mut frame = frame;
             frame["actionId"] = json!(ACTION);
             frame["ownerGeneration"] = json!("1");
-            assert!(Frame::parse(&line(frame.clone())).is_ok(), "{frame}");
-        }
-        for extra in [
-            json!({"timeoutMs":0}),
-            json!({"timeoutMs":120001}),
-            json!({"timeoutMs":1.5}),
-            json!({"programId":"00000000-0000-0000-0000-000000000000"}),
-            json!({"programId":"6B87FD14-4712-45E1-829E-95EE008FD783"}),
-            json!({"targetId":""}),
-            json!({"targetId":42}),
-            json!({"code":"return 1"}),
-            json!({"environment":{}}),
-            json!({"artifactsDir":"/host"}),
-        ] {
-            let mut frame = json!({"type":"program.open","id":8,"programId":program,"timeoutMs":1000,"actionId":ACTION,"ownerGeneration":"1"});
-            frame
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(Frame::parse(&line(frame.clone())).is_err(), "{frame}");
-        }
-        for frame in [
-            json!({"type":"program.close","id":9,"programId":program,"reason":"retry"}),
-            json!({"type":"program.status","id":10,"programId":program,"endpoint":"ws://foreign"}),
-        ] {
-            assert!(Frame::parse(&line(frame.clone())).is_err(), "{frame}");
-        }
-        for extra in [
-            json!({}),
-            json!({"actionId":ACTION}),
-            json!({"actionId":ACTION,"ownerGeneration":"0"}),
-            json!({"actionId":"x","ownerGeneration":"1"}),
-        ] {
-            let mut frame = json!({"type":"program.status","id":11,"programId":program});
-            frame
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
             assert!(Frame::parse(&line(frame.clone())).is_err(), "{frame}");
         }
     }

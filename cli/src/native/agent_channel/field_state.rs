@@ -693,7 +693,9 @@ pub(crate) async fn read_many(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::actions::{close_current_browser, execute_command, execute_command_as_host};
+    use crate::native::actions::{
+        close_current_browser, execute_command, execute_command_past_table,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // All values in this module are deliberate nosecret fixtures. No real
@@ -796,7 +798,7 @@ mod tests {
         let site = Site::start().await;
         let profile = tempfile::TempDir::new().unwrap();
         let mut state = DaemonState::new();
-        let launched = execute_command_as_host(
+        let launched = execute_command_past_table(
             &json!({"action":"launch", "headless":true,
                 "profile":profile.path().join("chrome").to_string_lossy()}),
             &mut state,
@@ -932,7 +934,7 @@ mod tests {
         let other = Site::start().await;
         let profile = tempfile::TempDir::new().unwrap();
         let mut state = DaemonState::new();
-        let launched = execute_command_as_host(
+        let launched = execute_command_past_table(
             &json!({"action":"launch", "headless":true,
             "profile":profile.path().join("chrome").to_string_lossy()}),
             &mut state,

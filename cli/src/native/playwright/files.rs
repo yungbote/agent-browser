@@ -14,7 +14,7 @@ const ROOT: &str = "/workspace/.ambit/browser/staged";
 const REFUSED: &str = "The browser file has no current, exact host staging receipt.";
 
 /// One host-admitted operation's staging identity, whether that operation is
-/// a native upload or a remote program. It confers no authority by itself.
+/// a native upload. It confers no authority by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Scope(uuid::Uuid);
 impl Scope {

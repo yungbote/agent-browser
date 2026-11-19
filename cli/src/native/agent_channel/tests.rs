@@ -18,27 +18,6 @@ const CHANNEL_B: &str = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c22";
 const CHANNEL_C: &str = "5b0c0b1e-6f0a-4c1c-9d59-0e3f2b7a9c33";
 const ACTION: &str = "8c1f0e2a-3b4c-4d5e-8f60-718293a4b5c6";
 
-#[test]
-fn program_transport_admission_has_only_exact_native_owner_coordinates() {
-    let valid = json!({"action":PROGRAM_ACTION,"protocol":1,"channel":CHANNEL_A,
-        "actionId":ACTION,"ownerGeneration":"9223372036854775807",
-        "programId":"01234567-89ab-4cde-8fab-0123456789ab"});
-    assert!(ProgramTransportWire::read(valid.clone()).is_ok());
-    for (field, invalid) in [
-        ("protocol", json!(2)),
-        ("action", json!("launch")),
-        ("channel", json!("00000000-0000-0000-0000-000000000000")),
-        ("ownerGeneration", json!("01")),
-        ("ownerGeneration", json!("9223372036854775808")),
-        ("programId", json!("not-a-program")),
-        ("endpoint", json!("ws://127.0.0.1:19/arbitrary")),
-    ] {
-        let mut request = valid.clone();
-        request[field] = invalid;
-        assert!(ProgramTransportWire::read(request).is_err(), "{field}");
-    }
-}
-
 /// A browser whose steps do what the test says: `agent_browser_get_url`
 /// fails, `agent_browser_wait_ms` waits for the test's go-ahead, and
 /// `agent_browser_get_html` answers with as many bytes as its selector says.
@@ -91,22 +70,6 @@ impl Browser for Scripted {
             Some(files) => json!({"actionId":owner.action.to_string(),"registered":files.len()}),
             None => json!({"actionId":owner.action.to_string(),"released":true}),
         })
-    }
-    async fn program_request(
-        &self,
-        _: ChannelId,
-        _: Owner,
-        request: crate::native::playwright::remote::Request,
-        _: &Ledger,
-    ) -> Result<Value, String> {
-        match request {
-            crate::native::playwright::remote::Request::Status { .. }
-            | crate::native::playwright::remote::Request::Close { .. } => {
-                self.go.notify_one();
-                Ok(json!({"state":"closed","nativeInputSettled":true}))
-            }
-            _ => Err("The scripted browser serves only the tested metadata request.".into()),
-        }
     }
     fn custody_events(&self) -> Option<tokio::sync::broadcast::Receiver<(ChannelId, Value)>> {
         self.custody.as_ref().map(|events| events.subscribe())
@@ -1336,10 +1299,10 @@ async fn a_hello_answers_the_catalog_the_driver_digest_and_the_channels_bounds()
 }
 
 /// A browser host's daemon adds what only that role serves: its profile
-/// custody (C-CD-P) and the private Program transport. A conversation's
-/// daemon lists neither, so a host sends neither to it.
+/// custody (C-CD-P). A conversation's daemon does not list it, so a host
+/// does not send it there. Neither lists a program relay.
 #[tokio::test]
-async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transport() {
+async fn only_a_browser_hosts_hello_lists_profile_custody() {
     let browser = Arc::new(Scripted::default());
     let (_conversation, reply) = Host::hello(&endpoint_role(false), &browser, json!({})).await;
     assert_eq!(
@@ -1360,8 +1323,7 @@ async fn only_a_browser_hosts_hello_lists_profile_custody_and_the_program_transp
             "credential",
             "fieldState",
             "inputTargets",
-            "profile",
-            "browser-program-relay-v1"
+            "profile"
         ]),
         "{reply}"
     );
@@ -1930,7 +1892,7 @@ async fn a_paused_sequence_emits_need_and_accepts_the_reply_without_command_dead
 }
 
 #[tokio::test]
-async fn immutable_host_binding_gates_custody_and_remote_programs() {
+async fn immutable_host_binding_gates_custody_and_no_frame_runs_a_program() {
     let browser = Arc::new(Scripted::default());
     let forged = json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}});
     let (_, denied) = Host::hello(&endpoint(), &browser, forged.clone()).await;
@@ -1944,26 +1906,7 @@ async fn immutable_host_binding_gates_custody_and_remote_programs() {
         .await;
     assert_eq!(standalone.reply().await["success"], false);
     standalone.send(json!({"type":"program.status","id":3,"programId":"6b87fd14-4712-45e1-829e-95ee008fd783","actionId":ACTION,"ownerGeneration":"1"})).await;
-    assert_eq!(standalone.reply().await["code"], "agent_channel_binding");
-}
-
-#[tokio::test]
-async fn remote_status_settles_independently_beside_an_unanswered_sequence() {
-    let endpoint = endpoint_role(true);
-    let browser = Arc::new(Scripted::default());
-    let (_directory, path) = directory();
-    let (mut host,hello)=Host::hello(&endpoint,&browser,json!({"binding":{"version":1,"namespace":"thread","session":"browser","requireSandbox":true,"browserHost":true}})).await;
-    assert_eq!(hello["success"], true);
-    host.send(sequence(2, "41", json!([wait()]), &path)).await;
-    browser.started.notified().await;
-    host.send(json!({"type":"program.status","id":3,"programId":"6b87fd14-4712-45e1-829e-95ee008fd783","actionId":ACTION,"ownerGeneration":"41"})).await;
-    let reply = host.reply().await;
-    assert_eq!(
-        reply["id"], 3,
-        "metadata must settle without waiting behind sequence2"
-    );
-    assert_eq!(reply["data"]["nativeInputSettled"], true);
-    assert_eq!(host.reply().await["id"], 2);
+    assert_eq!(standalone.reply().await["code"], "agent_channel_protocol");
 }
 
 #[tokio::test]

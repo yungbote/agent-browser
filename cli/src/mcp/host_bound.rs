@@ -43,6 +43,11 @@ const HOST_ARGUMENTS: &[&str] = &[
 /// it is dispatched: opening background tabs is an agent operation.
 const HOST_CALLED: &[&str] = &[TOOL_SET_THEME, TOOL_OPEN_MANY];
 
+/// The tools whose call runs a caller's script in the browser (the class
+/// table's `Script`, `native::withheld`), marked in the descriptor so a host
+/// reads which tools a browser host refuses from this driver alone.
+const SCRIPT: &[&str] = &[TOOL_EVAL, TOOL_RUN_PLAYWRIGHT, TOOL_WAIT_FOR_FUNCTION];
+
 /// Session operations: each acts on the running session as it is. It never
 /// starts a daemon or sends launch settings, and it is neither agent input
 /// nor an observation, so it captures no host feedback.
@@ -161,6 +166,9 @@ fn build_tools() -> Vec<Value> {
         }
         if HOST_CALLED.contains(&name.as_str()) {
             tool["_meta"] = json!({ "io.ambit/browser": { "caller": "host" } });
+        }
+        if SCRIPT.contains(&name.as_str()) {
+            tool["_meta"]["io.ambit/browser"]["script"] = json!(true);
         }
     }
     tools.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
@@ -589,6 +597,60 @@ mod tests {
         Value::Object(arguments)
     }
 
+    /// Every tool of the profile with the command its call sends, parsed as
+    /// the daemon receives it from the arguments its schema requires.
+    fn tool_commands() -> Vec<(&'static str, Value)> {
+        let flags = parse_flags_from_config(&[], Config::default());
+        catalog()
+            .iter()
+            .map(|tool| {
+                let name = tool["name"].as_str().unwrap();
+                let mut arguments = schema_arguments(&tool["inputSchema"]);
+                // The parser needs more than these schemas require.
+                match name {
+                    TOOL_DIFF_SCREENSHOT => arguments["baseline"] = json!("/workspace/base.png"),
+                    TOOL_RECORD_START | TOOL_RECORD_RESTART => {
+                        arguments["path"] = json!("/workspace/a.webm")
+                    }
+                    _ => {}
+                }
+                let invocation = prepare_tool(name, &arguments)
+                    .unwrap_or_else(|error| panic!("{name} {arguments}: {error:?}"));
+                let command = parse_command_with_input(
+                    &invocation.command_args,
+                    &flags,
+                    invocation.stdin_body.as_deref(),
+                )
+                .unwrap_or_else(|error| panic!("{name} {arguments}: {}", error.format()));
+                (name, command)
+            })
+            .collect()
+    }
+
+    /// Every tool of the profile sends an operation the class table names
+    /// (`native::withheld`), and the descriptor marks a tool `script` exactly
+    /// when that operation is the table's `Script`: a host reads which tools
+    /// a browser host refuses from this mark, never from a list of its own.
+    /// A session operation (the theme) runs no operation the table admits.
+    #[test]
+    fn the_script_mark_is_the_class_tables() {
+        use crate::native::withheld::{class, Class};
+        for (name, command) in tool_commands() {
+            if SESSION_OPERATIONS.contains(&name) {
+                continue;
+            }
+            let class =
+                class(command["action"].as_str().unwrap_or_default()).unwrap_or_else(|| {
+                    panic!("{name} sends an operation the table does not name: {command}")
+                });
+            let marked = tool(name).unwrap()["_meta"]["io.ambit/browser"]["script"] == true;
+            assert_eq!(marked, class == Class::Script, "{name}: {command}");
+        }
+        for name in SCRIPT {
+            assert!(tool(name).is_some(), "{name} is in the profile");
+        }
+    }
+
     /// Every tool in the host catalog, as the daemon receives it: only input
     /// that goes to the focused element (a dialog answer included), the
     /// pointer or a point no image fences, and a program, which can send any
@@ -619,25 +681,7 @@ mod tests {
         for name in implicit {
             assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
         }
-        for tool in &tools {
-            let name = tool["name"].as_str().unwrap();
-            let mut arguments = schema_arguments(&tool["inputSchema"]);
-            // The parser needs more than these schemas require.
-            match name {
-                TOOL_DIFF_SCREENSHOT => arguments["baseline"] = json!("/workspace/base.png"),
-                TOOL_RECORD_START | TOOL_RECORD_RESTART => {
-                    arguments["path"] = json!("/workspace/a.webm")
-                }
-                _ => {}
-            }
-            let invocation = prepare_tool(name, &arguments)
-                .unwrap_or_else(|error| panic!("{name} {arguments}: {error:?}"));
-            let command = parse_command_with_input(
-                &invocation.command_args,
-                &flags,
-                invocation.stdin_body.as_deref(),
-            )
-            .unwrap_or_else(|error| panic!("{name} {arguments}: {}", error.format()));
+        for (name, command) in tool_commands() {
             assert_eq!(
                 held(&command),
                 implicit.contains(&name),

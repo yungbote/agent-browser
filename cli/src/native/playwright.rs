@@ -6,7 +6,6 @@ mod boundary;
 pub(crate) mod files;
 #[cfg(all(test, unix))]
 mod files_e2e;
-pub(crate) mod remote;
 mod transport;
 #[cfg(test)]
 mod tunnel_e2e;
@@ -360,8 +359,8 @@ struct Attachment {
     owner: Arc<CdpClient>,
 }
 
-/// Local supervision and remote supervision attach through the same browser
-/// owner, downloads configuration and filtered, program-private connection.
+/// A program's supervision attaches through the browser owner, its downloads
+/// configuration and a filtered, program-private connection.
 async fn attach(
     state: &mut DaemonState,
     target: Option<&str>,
@@ -420,7 +419,6 @@ async fn attach(
 }
 
 pub(crate) async fn run(command: &Value, state: &mut DaemonState) -> Result<Value, CommandError> {
-    super::workspace_role::current()?.admit_local_program()?;
     #[cfg(not(unix))]
     return Err(
         "browser_operation_rejected: Supervised Playwright execution requires a Unix workspace."

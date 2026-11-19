@@ -58,6 +58,7 @@ use super::webdriver::backend::{BrowserBackend, WebDriverBackend, WEBDRIVER_UNSU
 use super::webdriver::ios;
 use super::webdriver::safari;
 use super::webmcp;
+use super::withheld::Path;
 
 /// Wait strategy used by `auth_login` when navigating to the login page.
 ///
@@ -2857,29 +2858,22 @@ fn policy_actions_for_command(
     actions
 }
 
-/// The optional host observation stays inside the caller's command mutex.
-/// It cannot turn a known primary outcome into a capture failure.
+/// A request on the command socket. The optional host observation stays
+/// inside the caller's command mutex. It cannot turn a known primary outcome
+/// into a capture failure.
 pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
-    execute_command_received(cmd, state, std::time::Instant::now()).await
+    execute_command_received(cmd, state, std::time::Instant::now(), Path::Socket).await
 }
 
-/// A request of the command socket, or the agent channel's session step. What
-/// the host withholds is refused where the request's operation is admitted
-/// (`prepare_operation`), as on every other path to an operation.
+/// A request that arrived on `path`: the command socket's, or the agent
+/// channel's session step. Its operation is admitted by the class table where
+/// every operation is (`prepare_operation`), as on every other path.
 pub(crate) async fn execute_command_received(
     cmd: &Value,
     state: &mut DaemonState,
     received_at: std::time::Instant,
+    path: Path,
 ) -> Value {
-    let role = match super::workspace_role::current() {
-        Ok(role) => role,
-        Err(error) => return error_response(cmd["id"].as_str().unwrap_or_default(), error),
-    };
-    if cmd["action"] == "run_playwright" {
-        if let Err(error) = role.admit_local_program() {
-            return error_response(cmd["id"].as_str().unwrap_or_default(), error);
-        }
-    }
     if let Some(refusal) = state.playwright_operations.command_refusal(cmd) {
         return refusal;
     }
@@ -2899,7 +2893,7 @@ pub(crate) async fn execute_command_received(
         return response;
     }
     let Some(value) = cmd.get(super::feedback::REQUEST_FIELD) else {
-        let mut response = Box::pin(execute_command_inner(cmd, state)).await;
+        let mut response = Box::pin(execute_command_inner(cmd, state, path)).await;
         if response["success"] == true
             && matches!(cmd["action"].as_str(), Some("snapshot" | "screenshot"))
         {
@@ -2924,6 +2918,7 @@ pub(crate) async fn execute_command_received(
         state,
         received_at,
         &mut super::feedback::ImageFence(&request),
+        path,
     )
     .await;
     super::feedback::attach(&request, &mut response, state, started).await;
@@ -2931,12 +2926,15 @@ pub(crate) async fn execute_command_received(
     response
 }
 
-/// Runs a withheld operation, or one carrying a state input, as the host's
-/// own caller would. No process holds that caller at this generation, so only
-/// tests of these operations do (`withheld::as_host`).
+/// Runs `cmd` past the class table, as no request can: the tests of an
+/// operation the table refuses on every path (or of a state input) reach its
+/// handler this way, on a daemon state no window or program holds.
 #[cfg(test)]
-pub(crate) async fn execute_command_as_host(cmd: &Value, state: &mut DaemonState) -> Value {
-    super::withheld::as_host(execute_command(cmd, state)).await
+pub(crate) async fn execute_command_past_table(cmd: &Value, state: &mut DaemonState) -> Value {
+    match Box::pin(prepare_admitted(cmd, state)).await {
+        ControlFlow::Continue(prepared) => Box::pin(run_operation(cmd, state, prepared)).await,
+        ControlFlow::Break(answered) => answered,
+    }
 }
 
 /// Names in a command's data the file chooser cancelled since the last
@@ -2998,13 +2996,15 @@ async fn navigation_pending(state: &mut DaemonState) -> bool {
 /// secret field the command may name (`secret_fields`), then the operation,
 /// under the host deadline, after the launch the request carries and the
 /// command's own admission and launch, on the browser the fence then met
-/// (`HostFence::browser_ready`). `cmd` still carries the host's request.
+/// (`HostFence::browser_ready`). `cmd` still carries the host's request,
+/// which arrived on `path`.
 pub(crate) async fn run_host_command(
     cmd: &Value,
     request: &super::feedback::FeedbackRequest,
     state: &mut DaemonState,
     received_at: std::time::Instant,
     fence: &mut impl HostFence,
+    path: Path,
 ) -> Value {
     if let Some(refusal) = state.playwright_operations.command_refusal(cmd) {
         return refusal;
@@ -3056,13 +3056,13 @@ pub(crate) async fn run_host_command(
             }) {
                 let mut launch = launch.clone();
                 launch["id"] = command["id"].clone();
-                let response = Box::pin(execute_command_inner(&launch, state)).await;
+                let response = Box::pin(execute_command_inner(&launch, state, path)).await;
                 if response["success"] != true {
                     return response;
                 }
                 request_launched = response["data"]["reused"] != true;
             }
-            let prepared = match Box::pin(prepare_operation(&command, state)).await {
+            let prepared = match Box::pin(prepare_operation(&command, state, path)).await {
                 ControlFlow::Continue(prepared) => prepared,
                 ControlFlow::Break(answered) => return answered,
             };
@@ -3366,8 +3366,8 @@ fn dispatch_command<'a>(
 /// browser that died, or of one whose restore key changed) or reused. The
 /// second runs the operation on that browser. A host command's fence meets
 /// the browser between them (`HostFence::browser_ready`).
-async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
-    match Box::pin(prepare_operation(cmd, state)).await {
+async fn execute_command_inner(cmd: &Value, state: &mut DaemonState, path: Path) -> Value {
+    match Box::pin(prepare_operation(cmd, state, path)).await {
         ControlFlow::Continue(prepared) => Box::pin(run_operation(cmd, state, prepared)).await,
         ControlFlow::Break(answered) => answered,
     }
@@ -3387,18 +3387,32 @@ struct Prepared {
 /// awaiting confirmation, or a browser-control request, which has no
 /// operation), else what its operation needs. Every operation is admitted
 /// here, whichever path brought it (the command socket, the launch a host's
-/// request carries, the agent channel), so what the host withholds is refused
-/// here first (`withheld`).
-async fn prepare_operation(cmd: &Value, state: &mut DaemonState) -> ControlFlow<Value, Prepared> {
+/// request carries, the agent channel): first by the class table, in the
+/// daemon's role on that path (`withheld`).
+async fn prepare_operation(
+    cmd: &Value,
+    state: &mut DaemonState,
+    path: Path,
+) -> ControlFlow<Value, Prepared> {
+    let id = cmd["id"].as_str().unwrap_or_default();
+    let refusal = match super::workspace_role::current() {
+        Ok(role) => super::withheld::refusal(cmd, role, path),
+        Err(error) => Some(error),
+    };
+    if let Some(refusal) = refusal {
+        return ControlFlow::Break(error_response(id, refusal));
+    }
+    Box::pin(prepare_admitted(cmd, state)).await
+}
+
+/// A command's admission past the class table, and its launch.
+async fn prepare_admitted(cmd: &Value, state: &mut DaemonState) -> ControlFlow<Value, Prepared> {
     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let id = cmd
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if let Some(refusal) = super::withheld::request_refusal(cmd) {
-        return ControlFlow::Break(error_response(&id, refusal));
-    }
 
     let cmd_start = std::time::Instant::now();
 
@@ -15500,7 +15514,7 @@ mod tests {
             "restoreKey": "new-key"
         });
 
-        let resp = execute_command_as_host(&cmd, &mut state).await;
+        let resp = execute_command_past_table(&cmd, &mut state).await;
 
         assert_eq!(resp["success"], true);
         assert_eq!(resp["data"]["confirmation_required"], true);
@@ -18089,7 +18103,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             response_body_base64: false,
         });
 
-        let result = execute_command_as_host(
+        let result = execute_command_past_table(
             &json!({
                 "action": "har_stop",
                 "id": "har-stop-1",
@@ -18145,11 +18159,10 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
         let cmd = json!({ "action": "unknown_action_xyz", "id": "test-1" });
         let result = execute_command(&cmd, &mut state).await;
         assert_eq!(result["success"], false);
-        let error_msg = result["error"].as_str().unwrap();
+        assert_eq!(result["code"], "browser_operation_rejected", "{result}");
         assert!(
-            error_msg.contains("Not yet implemented") || error_msg.contains("Auto-launch failed"),
-            "Unexpected error: {}",
-            error_msg
+            state.browser.is_none(),
+            "an unnamed operation launches nothing"
         );
     }
 
@@ -18229,7 +18242,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "password": "pass",
             "id": "c1"
         });
-        let result = execute_command_as_host(&set_cmd, &mut state).await;
+        let result = execute_command_past_table(&set_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         let get_cmd = json!({
@@ -18237,12 +18250,12 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "name": "test-cred-action",
             "id": "c2"
         });
-        let result = execute_command_as_host(&get_cmd, &mut state).await;
+        let result = execute_command_past_table(&get_cmd, &mut state).await;
         assert_eq!(result["success"], true);
         assert_eq!(result["data"]["username"], "user");
 
         let list_cmd = json!({ "action": "credentials_list", "id": "c3" });
-        let result = execute_command_as_host(&list_cmd, &mut state).await;
+        let result = execute_command_past_table(&list_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         let del_cmd = json!({
@@ -18250,7 +18263,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "name": "test-cred-action",
             "id": "c4"
         });
-        let result = execute_command_as_host(&del_cmd, &mut state).await;
+        let result = execute_command_past_table(&del_cmd, &mut state).await;
         assert_eq!(result["success"], true);
 
         // SAFETY: AUTH_TEST_MUTEX serializes all test access so no concurrent mutation.
@@ -18264,7 +18277,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
     async fn test_state_list_via_actions() {
         let mut state = DaemonState::new();
         let cmd = json!({ "action": "state_list", "id": "s1" });
-        let result = execute_command_as_host(&cmd, &mut state).await;
+        let result = execute_command_past_table(&cmd, &mut state).await;
         assert_eq!(result["success"], true);
         assert!(result["data"]["files"].is_array());
     }
@@ -18756,7 +18769,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             expected_observation: None,
             launch: None,
         };
-        let command = json!({"id":"ready","action":"test_operation_must_not_execute"});
+        let command = json!({"id":"ready","action":"title"});
         let mut fence = ReadyFence {
             admitted: false,
             ready: 0,
@@ -18768,6 +18781,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &mut state,
             std::time::Instant::now(),
             &mut fence,
+            Path::Socket,
         )
         .await;
         assert_eq!(refused["code"], "test_admission");
@@ -18782,6 +18796,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &mut state,
             std::time::Instant::now(),
             &mut fence,
+            Path::Socket,
         )
         .await;
         assert_eq!(refused["success"], false);
@@ -18799,6 +18814,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &mut state,
             std::time::Instant::now(),
             &mut fence,
+            Path::Socket,
         )
         .await;
         assert_eq!(refused["success"], false);
@@ -18811,6 +18827,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &mut state,
             std::time::Instant::now(),
             &mut fence,
+            Path::Socket,
         )
         .await;
         assert_eq!(refused["code"], "test_browser_ready");
@@ -18839,6 +18856,7 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             &mut state,
             std::time::Instant::now(),
             &mut fence,
+            Path::Socket,
         )
         .await;
         assert_eq!(refused["code"], "command_outcome_unknown");
@@ -18874,7 +18892,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             reads: false,
             asked: 0,
         };
-        let refused = run_host_command(&named, &request, &mut state, now(), &mut unfenced).await;
+        let refused = run_host_command(
+            &named,
+            &request,
+            &mut state,
+            now(),
+            &mut unfenced,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(refused["code"], "browser_controlled_by_user", "{refused}");
         assert_eq!(refused["id"], "n");
         assert_eq!(unfenced.asked, 0);
@@ -18888,10 +18914,26 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             .cancel_native_input()
             .await
             .unwrap();
-        let refused = run_host_command(&point, &request, &mut state, now(), &mut unfenced).await;
+        let refused = run_host_command(
+            &point,
+            &request,
+            &mut state,
+            now(),
+            &mut unfenced,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(refused["code"], "browser_observation_required", "{refused}");
         assert_eq!(unfenced.asked, 0);
-        let refused = run_host_command(&named, &request, &mut state, now(), &mut unfenced).await;
+        let refused = run_host_command(
+            &named,
+            &request,
+            &mut state,
+            now(),
+            &mut unfenced,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(refused["error"], "fenced", "{refused}");
         assert_eq!(unfenced.asked, 1);
         let mut fenced = RefusingFence {
@@ -18899,7 +18941,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             reads: true,
             asked: 0,
         };
-        let refused = run_host_command(&point, &request, &mut state, now(), &mut fenced).await;
+        let refused = run_host_command(
+            &point,
+            &request,
+            &mut state,
+            now(),
+            &mut fenced,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(refused["error"], "fenced", "{refused}");
         assert_eq!(fenced.asked, 1);
     }
@@ -18956,12 +19006,21 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             json!({ "id": "k", "action": "keyboard", "subaction": "type", "text": "x" }),
         ] {
             command[request_field] = json!({});
-            let refused = run_host_command(&command, &request, &mut state, now(), &mut blind).await;
+            let refused = run_host_command(
+                &command,
+                &request,
+                &mut state,
+                now(),
+                &mut blind,
+                Path::Socket,
+            )
+            .await;
             assert_eq!(refused["code"], "browser_navigation_pending", "{refused}");
         }
         assert_eq!(blind.asked, 0);
         let tab = json!({ "id": "t", "action": "press", "key": "Tab", request_field: {} });
-        let fenced = run_host_command(&tab, &request, &mut state, now(), &mut blind).await;
+        let fenced =
+            run_host_command(&tab, &request, &mut state, now(), &mut blind, Path::Socket).await;
         assert_eq!(fenced["error"], "fenced", "{fenced}");
         assert_eq!(blind.asked, 1);
     }
@@ -19019,13 +19078,29 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             json!({ "frameId": "T1", "navigationType": "differentDocument" }),
         );
         let mut reading = fence(true);
-        let refused = run_host_command(&named, &request, &mut state, now(), &mut reading).await;
+        let refused = run_host_command(
+            &named,
+            &request,
+            &mut state,
+            now(),
+            &mut reading,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(refused["code"], "browser_navigation_pending", "{refused}");
         assert_eq!(refused["id"], "n");
         assert_eq!(refused["data"], json!({}));
         assert_eq!(reading.asked, 0);
         let mut blind = fence(false);
-        let fenced = run_host_command(&named, &request, &mut state, now(), &mut blind).await;
+        let fenced = run_host_command(
+            &named,
+            &request,
+            &mut state,
+            now(),
+            &mut blind,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(fenced["error"], "fenced", "{fenced}");
         assert_eq!(blind.asked, 1);
 
@@ -19033,7 +19108,15 @@ printf '%s' '{"protocol":"agent-browser.plugin.v1","success":true,"browser":{"cd
             "Page.frameNavigated",
             json!({ "frame": { "id": "T1", "loaderId": "L2", "url": "https://shop.example/next" } }),
         );
-        let fenced = run_host_command(&named, &request, &mut state, now(), &mut reading).await;
+        let fenced = run_host_command(
+            &named,
+            &request,
+            &mut state,
+            now(),
+            &mut reading,
+            Path::Socket,
+        )
+        .await;
         assert_eq!(fenced["error"], "fenced", "{fenced}");
         assert_eq!(reading.asked, 1);
     }

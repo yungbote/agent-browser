@@ -34,6 +34,7 @@ use crate::native::browser_control::paced;
 use crate::native::documents;
 use crate::native::error_pages::ERROR_PAGE;
 use crate::native::feedback::{self, FeedbackRequest, REQUEST_FIELD};
+use crate::native::withheld::Path;
 
 const DIALOG_OPEN: &str = "browser_dialog_open";
 const CONTROLLED: &str = "browser_controlled_by_user";
@@ -41,7 +42,6 @@ const CONTROLLED: &str = "browser_controlled_by_user";
 /// The daemon's browser, reached under its command custody.
 pub(crate) struct DaemonBrowser {
     custody: Arc<crate::native::site_sessions::custody::Custody>,
-    programs: crate::native::playwright::remote::Programs,
     state: Arc<Mutex<DaemonState>>,
     recorders: Recorders,
     /// The channel whose step acted last: the input its steps left held is
@@ -50,25 +50,12 @@ pub(crate) struct DaemonBrowser {
 }
 
 impl DaemonBrowser {
-    pub(crate) async fn program_transport(
-        &self,
-        channel: ChannelId,
-        owner: super::frame::Owner,
-        program: crate::native::playwright::remote::ProgramId,
-        ledger: &super::ledger::Ledger,
-    ) -> Result<Value, String> {
-        self.programs
-            .transport(channel, owner, program, ledger)
-            .await
-    }
-
     pub(crate) fn new(
         state: Arc<Mutex<DaemonState>>,
         custody: Arc<crate::native::site_sessions::custody::Custody>,
     ) -> Self {
         Self {
             custody,
-            programs: crate::native::playwright::remote::Programs::default(),
             state,
             recorders: Recorders::default(),
             actor: StdMutex::new(None),
@@ -103,7 +90,13 @@ impl DaemonBrowser {
             // The theme is session state: it passes no window, custody or
             // observation gate, in every browser state.
             Dispatch::Session => {
-                return execute_command_received(&step.call.command, state, frame.received_at).await
+                return execute_command_received(
+                    &step.call.command,
+                    state,
+                    frame.received_at,
+                    Path::Channel,
+                )
+                .await
             }
             Dispatch::Agent { launch } => launch,
         };
@@ -131,7 +124,15 @@ impl DaemonBrowser {
                     "code": "browser_feedback_invalid", "error": error })
             }
         };
-        run_host_command(&command, &request, state, frame.received_at, fence).await
+        run_host_command(
+            &command,
+            &request,
+            state,
+            frame.received_at,
+            fence,
+            Path::Channel,
+        )
+        .await
     }
 
     /// The step's landing, from the end of its operation: the wait without
@@ -354,50 +355,8 @@ impl Browser for DaemonBrowser {
             Ok(json!({"actionId":owner.action.to_string(),"released":true}))
         }
     }
-    async fn program_request(
-        &self,
-        channel: ChannelId,
-        owner: super::frame::Owner,
-        request: crate::native::playwright::remote::Request,
-        ledger: &super::ledger::Ledger,
-    ) -> Result<Value, String> {
-        if matches!(
-            &request,
-            crate::native::playwright::remote::Request::Open { .. }
-        ) && !self.custody.admits_channel(channel).await
-        {
-            return Err(
-                "This channel needs its host's site custody offer before using the browser.".into(),
-            );
-        }
-        if matches!(
-            &request,
-            crate::native::playwright::remote::Request::Open { .. }
-        ) {
-            let state = self.state.lock().await;
-            if let Some(browser) = &state.browser {
-                let sessions = browser
-                    .tab_list()
-                    .iter()
-                    .filter_map(|tab| {
-                        tab["targetId"]
-                            .as_str()
-                            .and_then(|target| browser.client.session_for_target(target))
-                    })
-                    .collect();
-                self.custody
-                    .browser_ready(browser.client.clone(), sessions)
-                    .await
-                    .map_err(str::to_owned)?;
-            }
-        }
-        self.programs
-            .request_current(&self.state, channel, owner, request, Some(ledger))
-            .await
-    }
-    async fn fence_program(&self, owner: super::frame::Owner) {
+    async fn fence_files(&self, owner: super::frame::Owner) {
         self.custody.files().fence(owner);
-        self.programs.fence(owner).await;
     }
     async fn site_request(
         &self,
@@ -632,7 +591,6 @@ impl Browser for DaemonBrowser {
     }
 
     async fn end(&self, channel: ChannelId) {
-        self.programs.end(channel).await;
         self.custody.end(channel).await;
         // Custody is held throughout: no step starts while the input its
         // channel left held is settled.
@@ -726,7 +684,6 @@ mod tests {
         let browser = DaemonBrowser {
             custody: Custody::with_files(files.clone()),
             state: state.clone(),
-            programs: Default::default(),
             recorders: Default::default(),
             actor: Default::default(),
         };

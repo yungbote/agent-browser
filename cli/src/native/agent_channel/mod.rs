@@ -50,7 +50,6 @@ use crate::native::stream::IdleActivity;
 
 /// The daemon action the toolbox's agent route names on every line.
 pub(crate) const ACTION: &str = "ambit_browser_agent";
-pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 
 /// What this daemon adds to the operations it runs: the motion layer's
 /// glide, key cadence, per-sample interruption and end-of-travel hit test;
@@ -63,10 +62,10 @@ pub(crate) const PROGRAM_ACTION: &str = "ambit_browser_program";
 pub(crate) const FEATURES: &[&str] = &["motion", "credential", "fieldState", "inputTargets"];
 
 /// What a browser host's daemon serves beside those, and no other: the
-/// host's whole profile in custody (`profile import|export|forget`, C-CD-P)
-/// and the private Program transport. A host sends either only to a daemon
-/// whose hello lists it.
-const HOST_FEATURES: &[&str] = &["profile", "browser-program-relay-v1"];
+/// host's whole profile in custody (`profile import|export|forget`, C-CD-P).
+/// A host sends it only to a daemon whose hello lists it. No program runs in
+/// a browser host: its hello lists no program relay.
+const HOST_FEATURES: &[&str] = &["profile"];
 
 /// Frames written and unanswered that the toolbox allows.
 const MAX_IN_FLIGHT: usize = 4;
@@ -192,16 +191,7 @@ pub(crate) trait Browser: Sync {
     ) -> impl Future<Output = Result<Value, String>> + Send {
         async { Err("This browser does not serve native Action staging.".into()) }
     }
-    fn program_request(
-        &self,
-        _channel: ChannelId,
-        _owner: Owner,
-        _request: crate::native::playwright::remote::Request,
-        _ledger: &Ledger,
-    ) -> impl Future<Output = Result<Value, String>> + Send {
-        async { Err("This browser does not serve remote programs.".into()) }
-    }
-    fn fence_program(&self, _owner: Owner) -> impl Future<Output = ()> + Send {
+    fn fence_files(&self, _owner: Owner) -> impl Future<Output = ()> + Send {
         async {}
     }
     fn site_request(
@@ -256,26 +246,6 @@ pub(crate) struct AgentChannels {
 }
 
 impl AgentChannels {
-    /// Read-only admission for the toolbox's separate Program socket. The
-    /// native lease and channel ledger remain the sole authority owners.
-    pub(crate) async fn program_transport(&self, line: &Value) -> Value {
-        let parsed = ProgramTransportWire::read(line.clone());
-        let result = match parsed {
-            Ok((channel, owner, program)) => {
-                self.browser
-                    .program_transport(channel, owner, program, &self.endpoint.ledger)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(data) => json!({"success":true,"data":data,"error":null}),
-            Err(_) => {
-                json!({"success":false,"data":null,"error":"This Program transport is unavailable for the current Action channel.","code":"browser_program_refused"})
-            }
-        }
-    }
-
     /// The channels of the daemon for `session`, serving `namespace`, whose
     /// command custody is `state`.
     pub(crate) fn new(
@@ -306,41 +276,6 @@ impl AgentChannels {
         self.endpoint
             .serve(&self.browser, idle, first, reader, writer, pending, partial)
             .await
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ProgramTransportWire {
-    action: String,
-    protocol: u32,
-    channel: String,
-    program_id: String,
-    action_id: String,
-    owner_generation: String,
-}
-
-impl ProgramTransportWire {
-    fn read(
-        value: Value,
-    ) -> Result<
-        (
-            ChannelId,
-            Owner,
-            crate::native::playwright::remote::ProgramId,
-        ),
-        String,
-    > {
-        let wire: Self =
-            serde_json::from_value(value).map_err(|_| "Invalid Program transport request.")?;
-        if wire.action != PROGRAM_ACTION || wire.protocol != 1 {
-            return Err("Unsupported Program transport protocol.".into());
-        }
-        Ok((
-            ChannelId::parse(&wire.channel).ok_or("Invalid originating channel.")?,
-            Owner::parse(wire.action_id, wire.owner_generation)?,
-            crate::native::playwright::remote::ProgramId::parse(&wire.program_id)?,
-        ))
     }
 }
 
@@ -576,7 +511,7 @@ impl Endpoint {
                 let result = self.hello(id, hello).await;
                 if result.1.is_some() {
                     if let Some(owner) = owner {
-                        browser.fence_program(owner).await;
+                        browser.fence_files(owner).await;
                     }
                 }
                 result
@@ -604,7 +539,7 @@ impl Endpoint {
             ),
             (Frame::OpStatus(query), Some(session)) => {
                 if self.ledger.register(session.channel, query.owner).is_ok() {
-                    browser.fence_program(query.owner).await;
+                    browser.fence_files(query.owner).await;
                 }
                 (self.op_status(session, id, query).await, None)
             }
@@ -623,33 +558,6 @@ impl Endpoint {
                 };
                 (reply, None)
             }
-            (Frame::Program(owner, request), Some(session)) => {
-                let reply = if !session.binding.browser_host {
-                    refusal(
-                        id,
-                        BINDING_REFUSED,
-                        "Remote programs require this daemon's immutable browser-host role.",
-                        false,
-                    )
-                } else if self.ledger.register(session.channel, owner).is_err() {
-                    refusal(id, FENCED, FENCED_MESSAGE, false)
-                } else {
-                    browser.fence_program(owner).await;
-                    match browser
-                        .program_request(session.channel, owner, request, &self.ledger)
-                        .await
-                    {
-                        Ok(data) => json!({"id":id,"success":true,"data":data}),
-                        Err(error) => {
-                            let code = crate::native::browser::error_code(&error)
-                                .unwrap_or(REJECTED)
-                                .to_owned();
-                            refusal(id, &code, error, false)
-                        }
-                    }
-                };
-                (reply, None)
-            }
             (Frame::Files(owner, files), Some(session)) => {
                 let reply = if !session.binding.browser_host {
                     refusal(
@@ -661,7 +569,7 @@ impl Endpoint {
                 } else if self.ledger.register(session.channel, owner).is_err() {
                     refusal(id, FENCED, FENCED_MESSAGE, false)
                 } else {
-                    browser.fence_program(owner).await;
+                    browser.fence_files(owner).await;
                     match browser
                         .action_files(session.channel, owner, files, &self.ledger)
                         .await
@@ -807,7 +715,7 @@ impl Endpoint {
                 self.ledger.not_started(channel, id, Some(owner));
                 return refusal(id, FENCED, FENCED_MESSAGE, true);
             }
-            browser.fence_program(owner).await;
+            browser.fence_files(owner).await;
         }
         let steps = match step::prepare(&session.flags, &frame.steps) {
             Ok(steps) => steps,

@@ -17,8 +17,8 @@ use super::stream::ClosedReason;
 use crate::test_utils::EnvGuard;
 
 use super::actions::{
-    close_current_browser, execute_command, execute_command_as_host, maybe_autosave_restore_state,
-    DaemonState,
+    close_current_browser, execute_command, execute_command_past_table,
+    maybe_autosave_restore_state, DaemonState,
 };
 
 #[track_caller]
@@ -2956,7 +2956,7 @@ async fn create_storage_state_with_cookie(path: &str, cookie_name: &str, cookie_
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "3",
             "action": "cookies_set",
@@ -2971,7 +2971,7 @@ async fn create_storage_state_with_cookie(path: &str, cookie_name: &str, cookie_
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "4", "action": "state_save", "path": path }),
         &mut state,
     )
@@ -2989,7 +2989,7 @@ async fn create_restore_state_with_cookie(
 ) {
     let mut state = DaemonState::new();
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "1",
             "action": "navigate",
@@ -3001,7 +3001,7 @@ async fn create_restore_state_with_cookie(
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "2",
             "action": "cookies_set",
@@ -4268,7 +4268,7 @@ async fn e2e_cookies() {
     assert_success(&resp);
 
     // Set cookie
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "3",
             "action": "cookies_set",
@@ -4282,7 +4282,8 @@ async fn e2e_cookies() {
 
     // Get cookies
     let resp =
-        execute_command_as_host(&json!({ "id": "4", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "4", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     let found = cookies
@@ -4292,12 +4293,14 @@ async fn e2e_cookies() {
 
     // Clear cookies
     let resp =
-        execute_command_as_host(&json!({ "id": "5", "action": "cookies_clear" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "5", "action": "cookies_clear" }), &mut state)
+            .await;
     assert_success(&resp);
 
     // Verify cleared
     let resp =
-        execute_command_as_host(&json!({ "id": "6", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "6", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     let found = cookies.iter().any(|c| c["name"] == "test_cookie");
@@ -4331,7 +4334,7 @@ async fn e2e_storage() {
     assert_success(&resp);
 
     // Set local storage
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "3", "action": "storage_set", "type": "local", "key": "mykey", "value": "myvalue" }),
         &mut state,
     )
@@ -4339,7 +4342,7 @@ async fn e2e_storage() {
     assert_success(&resp);
 
     // Get local storage key
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "4", "action": "storage_get", "type": "local", "key": "mykey" }),
         &mut state,
     )
@@ -4348,7 +4351,7 @@ async fn e2e_storage() {
     assert_eq!(get_data(&resp)["value"], "myvalue");
 
     // Get all local storage
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "5", "action": "storage_get", "type": "local" }),
         &mut state,
     )
@@ -4357,7 +4360,7 @@ async fn e2e_storage() {
     assert_eq!(get_data(&resp)["data"]["mykey"], "myvalue");
 
     // Clear
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "6", "action": "storage_clear", "type": "local" }),
         &mut state,
     )
@@ -4365,7 +4368,7 @@ async fn e2e_storage() {
     assert_success(&resp);
 
     // Verify cleared
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "7", "action": "storage_get", "type": "local" }),
         &mut state,
     )
@@ -6126,7 +6129,7 @@ async fn e2e_state_management() {
     assert_success(&resp);
 
     // Set some storage
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "3", "action": "storage_set", "type": "local", "key": "persist_key", "value": "persist_val" }),
         &mut state,
     )
@@ -6138,7 +6141,7 @@ async fn e2e_state_management() {
         .join("agent-browser-e2e-state.json")
         .to_string_lossy()
         .to_string();
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "4", "action": "state_save", "path": &tmp_state }),
         &mut state,
     )
@@ -6147,7 +6150,7 @@ async fn e2e_state_management() {
     assert!(std::path::Path::new(&tmp_state).exists());
 
     // State show
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "5", "action": "state_show", "path": &tmp_state }),
         &mut state,
     )
@@ -6158,7 +6161,7 @@ async fn e2e_state_management() {
 
     // State list
     let resp =
-        execute_command_as_host(&json!({ "id": "6", "action": "state_list" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "6", "action": "state_list" }), &mut state).await;
     assert_success(&resp);
     assert!(get_data(&resp)["files"].is_array());
 
@@ -6194,7 +6197,7 @@ async fn e2e_save_state_cross_domain() {
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "3", "action": "cookies_set",
             "name": "domainA_cookie", "value": "from_httpbin"
@@ -6204,7 +6207,7 @@ async fn e2e_save_state_cross_domain() {
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "4", "action": "storage_set",
             "type": "local", "key": "domainA_key", "value": "domainA_val"
@@ -6222,7 +6225,7 @@ async fn e2e_save_state_cross_domain() {
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "6", "action": "cookies_set",
             "name": "domainB_cookie", "value": "from_example"
@@ -6232,7 +6235,7 @@ async fn e2e_save_state_cross_domain() {
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "7", "action": "storage_set",
             "type": "local", "key": "domainB_key", "value": "domainB_val"
@@ -6247,7 +6250,7 @@ async fn e2e_save_state_cross_domain() {
         .join("agent-browser-e2e-cross-domain-state.json")
         .to_string_lossy()
         .to_string();
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({ "id": "8", "action": "state_save", "path": &tmp_state }),
         &mut state,
     )
@@ -7477,10 +7480,7 @@ async fn e2e_error_handling() {
     )
     .await;
     assert_eq!(resp["success"], false);
-    assert!(resp["error"]
-        .as_str()
-        .unwrap()
-        .contains("Not yet implemented"));
+    assert_eq!(resp["code"], "browser_operation_rejected", "{resp}");
 
     // Missing required parameter
     let resp = execute_command(
@@ -7735,7 +7735,7 @@ async fn e2e_profile_cookie_persistence() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -7754,7 +7754,7 @@ async fn e2e_profile_cookie_persistence() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -7771,7 +7771,7 @@ async fn e2e_profile_cookie_persistence() {
 
         // Verify cookie is set
         let resp =
-            execute_command_as_host(&json!({ "id": "4", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "4", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -7790,7 +7790,7 @@ async fn e2e_profile_cookie_persistence() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -7810,7 +7810,7 @@ async fn e2e_profile_cookie_persistence() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -8708,7 +8708,7 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
     .await;
     assert_success(&launch);
 
-    let save = execute_command_as_host(
+    let save = execute_command_past_table(
         &json!({
             "id": "2",
             "action": "auth_save",
@@ -8722,7 +8722,7 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
     .await;
     assert_success(&save);
 
-    let login = execute_command_as_host(
+    let login = execute_command_past_table(
         &json!({ "id": "3", "action": "auth_login", "name": profile_name.clone() }),
         &mut state,
     )
@@ -8746,7 +8746,7 @@ async fn e2e_auth_login_waits_for_delayed_spa_form_render() {
     assert_eq!(result["search"], "");
     assert_eq!(result["submitted"], true);
 
-    let _ = execute_command_as_host(
+    let _ = execute_command_past_table(
         &json!({ "id": "5", "action": "auth_delete", "name": profile_name }),
         &mut state,
     )
@@ -12410,7 +12410,7 @@ async fn e2e_tab_new_inherits_http_credentials_on_first_load() {
     .await;
     assert_success(&resp);
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "2", "action": "credentials",
             "username": "tab-user", "password": "tab-password",
@@ -12486,7 +12486,7 @@ async fn e2e_state_flag_restores_cookies() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -12501,7 +12501,7 @@ async fn e2e_state_flag_restores_cookies() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "4", "action": "state_save", "path": &state_path }),
             &mut state,
         )
@@ -12517,7 +12517,7 @@ async fn e2e_state_flag_restores_cookies() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -12537,7 +12537,7 @@ async fn e2e_state_flag_restores_cookies() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -12579,7 +12579,7 @@ async fn e2e_state_flag_missing_file_fails_launch() {
 
     let mut state = DaemonState::new();
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "10",
             "action": "launch",
@@ -12629,7 +12629,7 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
 
     let mut state = DaemonState::new();
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "10",
             "action": "launch",
@@ -12654,7 +12654,8 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
     assert_success(&resp);
 
     let resp =
-        execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     assert!(
@@ -12664,7 +12665,7 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
         "first storageState should be applied on the initial launch"
     );
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "13",
             "action": "launch",
@@ -12690,7 +12691,8 @@ async fn e2e_storage_state_launch_restarts_clean_browser() {
     assert_success(&resp);
 
     let resp =
-        execute_command_as_host(&json!({ "id": "15", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "15", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     assert!(
@@ -12745,7 +12747,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -12760,7 +12762,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "4", "action": "state_save", "path": &state_path }),
             &mut state,
         )
@@ -12781,7 +12783,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         let mut state = DaemonState::new();
 
         // Navigate without explicit launch — triggers auto_launch
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "10", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
@@ -12789,7 +12791,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "11", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "11", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -12807,7 +12809,7 @@ async fn e2e_state_env_restores_cookies_on_auto_launch() {
         );
 
         let resp =
-            execute_command_as_host(&json!({ "id": "99", "action": "close" }), &mut state).await;
+            execute_command_past_table(&json!({ "id": "99", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12831,21 +12833,21 @@ async fn e2e_session_name_auto_restores_cookies() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "1", "action": "launch", "headless": true }),
             &mut state,
         )
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "2", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -12862,7 +12864,7 @@ async fn e2e_session_name_auto_restores_cookies() {
 
         // close triggers auto-save when session_name is set
         let resp =
-            execute_command_as_host(&json!({ "id": "5", "action": "close" }), &mut state).await;
+            execute_command_past_table(&json!({ "id": "5", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12872,7 +12874,7 @@ async fn e2e_session_name_auto_restores_cookies() {
         let mut state = DaemonState::new();
 
         // Navigate without explicit launch — triggers auto_launch → try_auto_restore_state
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "10", "action": "navigate", "url": "https://example.com" }),
             &mut state,
         )
@@ -12880,7 +12882,7 @@ async fn e2e_session_name_auto_restores_cookies() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -12897,7 +12899,7 @@ async fn e2e_session_name_auto_restores_cookies() {
         );
 
         let resp =
-            execute_command_as_host(&json!({ "id": "99", "action": "close" }), &mut state).await;
+            execute_command_past_table(&json!({ "id": "99", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
 
@@ -12936,7 +12938,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -12955,7 +12957,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -12980,7 +12982,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -13001,7 +13003,7 @@ async fn e2e_restore_loads_during_explicit_launch_before_navigation() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -13048,7 +13050,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "1",
                 "action": "launch",
@@ -13067,7 +13069,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -13143,7 +13145,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "launch",
@@ -13164,7 +13166,7 @@ async fn e2e_periodic_autosave_survives_abrupt_browser_exit() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "12", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();
@@ -13211,7 +13213,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
     {
         let mut state = DaemonState::new();
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "1",
                 "action": "navigate",
@@ -13239,7 +13241,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
             resp
         );
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "navigate",
@@ -13251,7 +13253,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "4",
                 "action": "navigate",
@@ -13288,7 +13290,7 @@ async fn e2e_restore_preserves_cookie_login_after_close_and_reopen() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "navigate",
@@ -13335,7 +13337,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "1",
                 "action": "navigate",
@@ -13347,7 +13349,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "2",
                 "action": "cookies_set",
@@ -13373,7 +13375,7 @@ async fn e2e_restore_validation_failure_does_not_overwrite_state() {
 
     {
         let mut state = DaemonState::new();
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "10",
                 "action": "navigate",
@@ -13437,7 +13439,7 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
         .expect("second restore key should have saved state");
 
     let mut state = DaemonState::new();
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "10",
             "action": "navigate",
@@ -13450,7 +13452,8 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
     assert_success(&resp);
 
     let resp =
-        execute_command_as_host(&json!({ "id": "11", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "11", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     assert!(
@@ -13461,7 +13464,7 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
         cookies
     );
 
-    let resp = execute_command_as_host(
+    let resp = execute_command_past_table(
         &json!({
             "id": "20",
             "action": "navigate",
@@ -13475,7 +13478,8 @@ async fn e2e_restore_key_switch_reloads_instead_of_reusing_live_browser() {
     assert_eq!(get_data(&resp)["lifecycle"]["relaunchedBrowser"], true);
 
     let resp =
-        execute_command_as_host(&json!({ "id": "21", "action": "cookies_get" }), &mut state).await;
+        execute_command_past_table(&json!({ "id": "21", "action": "cookies_get" }), &mut state)
+            .await;
     assert_success(&resp);
     let cookies = get_data(&resp)["cookies"].as_array().unwrap();
     assert!(
@@ -13530,7 +13534,7 @@ async fn e2e_explicit_state_load_restores_cookies() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({
                 "id": "3",
                 "action": "cookies_set",
@@ -13545,7 +13549,7 @@ async fn e2e_explicit_state_load_restores_cookies() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "4", "action": "state_save", "path": &state_path }),
             &mut state,
         )
@@ -13567,7 +13571,7 @@ async fn e2e_explicit_state_load_restores_cookies() {
         .await;
         assert_success(&resp);
 
-        let resp = execute_command_as_host(
+        let resp = execute_command_past_table(
             &json!({ "id": "11", "action": "state_load", "path": &state_path }),
             &mut state,
         )
@@ -13582,7 +13586,7 @@ async fn e2e_explicit_state_load_restores_cookies() {
         assert_success(&resp);
 
         let resp =
-            execute_command_as_host(&json!({ "id": "13", "action": "cookies_get" }), &mut state)
+            execute_command_past_table(&json!({ "id": "13", "action": "cookies_get" }), &mut state)
                 .await;
         assert_success(&resp);
         let cookies = get_data(&resp)["cookies"].as_array().unwrap();

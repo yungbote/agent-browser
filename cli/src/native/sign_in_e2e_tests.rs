@@ -958,7 +958,7 @@ async fn e2e_new_profile_credential_save_preference_preserves_human_signin() {
     )
     .unwrap();
     assert_success(
-        &Box::pin(super::actions::execute_command_as_host(
+        &Box::pin(super::actions::execute_command_past_table(
             &json!({"action":"launch","headless":true,"profile":selected.path().to_string_lossy()}),
             &mut state,
         ))

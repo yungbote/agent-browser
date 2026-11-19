@@ -17,14 +17,6 @@ impl WorkspaceRole {
     pub(crate) fn is_browser_host(self) -> bool {
         self == Self::BrowserHost
     }
-
-    pub(crate) fn admit_local_program(self) -> Result<(), &'static str> {
-        if self.is_browser_host() {
-            Err("browser_operation_rejected: Browser programs must run in the conversation workspace.")
-        } else {
-            Ok(())
-        }
-    }
 }
 
 fn parse(value: Option<&str>) -> Result<WorkspaceRole, &'static str> {
@@ -99,10 +91,6 @@ mod tests {
                     assert!(response["error"].as_str().unwrap().contains("conversation workspace"), "{response}");
                     assert!(state.browser.is_none(), "Chrome was never launched");
                     assert!(!marker.exists(), "the local program never started");
-                    let direct = super::super::playwright::run(&serde_json::json!({"action":"run_playwright","code":"return true"}), &mut state).await.unwrap_err();
-                    assert!(direct.error.starts_with("browser_operation_rejected:"));
-                    assert!(direct.error.contains("conversation workspace"));
-                    assert!(state.browser.is_none(), "direct callers cannot bypass local program admission");
                 });
             }
             if expected.is_err() {

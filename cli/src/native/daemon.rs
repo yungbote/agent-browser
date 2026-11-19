@@ -21,6 +21,7 @@ use super::browser_control::{serve_window_input, BrowserControl, InterruptReason
 use super::cdp::client::CdpClient;
 use super::playwright::Operations;
 use super::stream::{ClosedReason, IdleActivity, StreamServer};
+use super::withheld::Path;
 use crate::connection::{DaemonSession, INTERNAL_DAEMON_SHUTDOWN_ACTION};
 
 /// Foreground daemons retain the invoking PID and stderr for a process supervisor.
@@ -507,14 +508,6 @@ async fn handle_connection<S>(
                     return;
                 }
 
-                if action == agent_channel::PROGRAM_ACTION {
-                    let response = agents.program_transport(&cmd).await;
-                    let mut encoded = serde_json::to_vec(&response).unwrap_or_default();
-                    encoded.push(b'\n');
-                    let _ = writer.write_all(&encoded).await;
-                    return;
-                }
-
                 // A person's window input never waits for command custody.
                 if let Some(response) =
                     serve_window_input(&browser_control, &cmd, received_at).await
@@ -541,7 +534,8 @@ async fn handle_connection<S>(
                 let mut response = match admitted {
                     Ok(mut s) => {
                         let mut response = if action == "run_playwright" {
-                            let execution = execute_command_received(&cmd, &mut s, received_at);
+                            let execution =
+                                execute_command_received(&cmd, &mut s, received_at, Path::Socket);
                             tokio::pin!(execution);
                             tokio::select! {
                                 biased;
@@ -553,7 +547,7 @@ async fn handle_connection<S>(
                                 response = &mut execution => response,
                             }
                         } else {
-                            execute_command_received(&cmd, &mut s, received_at).await
+                            execute_command_received(&cmd, &mut s, received_at, Path::Socket).await
                         };
                         // Refresh while command custody is still held.
                         idle_activity.mark();
