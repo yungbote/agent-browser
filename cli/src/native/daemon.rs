@@ -1057,6 +1057,7 @@ mod tests {
             &json!({"action":"navigate","url":"data:text/html,<title>Untouched</title>"}),
             &mut initial,
             std::time::Instant::now(),
+            Path::Socket,
         ))
         .await;
         assert_eq!(opened["success"], true, "{opened}");
@@ -1130,6 +1131,7 @@ mod tests {
             &json!({"action":"navigate","url":"data:text/html,<title>Custody</title>"}),
             &mut initial,
             std::time::Instant::now(),
+            Path::Socket,
         ))
         .await;
         assert_eq!(opened["success"], true, "{opened}");

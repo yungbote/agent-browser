@@ -439,7 +439,6 @@ impl Endpoint {
                                 if inbox.frames.back().is_some_and(|received| match &received.frame {
                                     Ok((_,Frame::Site(_)))=>true,
                                     Ok((_,Frame::Files(_,_)))=>true,
-                                    Ok((_,Frame::Program(_,request)))=>request.independent(),
                                     _=>false,
                                 }) && independent.len()<MAX_IN_FLIGHT {
                                     let received=inbox.frames.pop_back().unwrap();
@@ -583,7 +582,6 @@ impl Endpoint {
             (Frame::Sequence(_), None)
             | (Frame::OpStatus(_), None)
             | (Frame::Site(_), None)
-            | (Frame::Program(_, _), None)
             | (Frame::Files(_, _), None) => (
                 refusal(
                     id,

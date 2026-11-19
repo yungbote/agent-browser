@@ -1,7 +1,6 @@
 //! Real Chrome requests are the file boundary, including page-script loads.
 
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
