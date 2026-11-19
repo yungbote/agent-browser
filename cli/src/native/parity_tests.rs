@@ -363,6 +363,10 @@ fn minimal_command(action: &str, id: &str) -> Value {
 
 #[tokio::test]
 async fn test_all_documented_actions_are_handled() {
+    // `state_save` writes test-parity-state.json in the working directory
+    // (`.enc` appended under a key) and `state_clear` removes that plain name:
+    // with no key the test removes what it wrote.
+    let _no_key = super::auth::test_no_encryption_key();
     let mut state = DaemonState::new();
     state.default_timeout_ms = 100;
 

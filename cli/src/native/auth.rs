@@ -396,6 +396,16 @@ pub(crate) fn test_encryption_key() -> crate::test_utils::EnvGuard<'static> {
     env
 }
 
+/// No encryption key until the guard drops, under the same lock: what a test
+/// saves through the store is plaintext under the name it gave, whatever key
+/// the process or another test holds.
+#[cfg(test)]
+pub(crate) fn test_no_encryption_key() -> crate::test_utils::EnvGuard<'static> {
+    let env = crate::test_utils::EnvGuard::new(&[ENCRYPTION_KEY_ENV]);
+    env.remove(ENCRYPTION_KEY_ENV);
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
