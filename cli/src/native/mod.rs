@@ -75,6 +75,8 @@ pub(crate) mod withheld;
 pub(crate) mod workspace_role;
 
 #[cfg(test)]
+mod class_table_tests;
+#[cfg(test)]
 mod e2e_tests;
 #[cfg(test)]
 mod parity_tests;
